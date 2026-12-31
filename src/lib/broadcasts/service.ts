@@ -72,6 +72,7 @@ import {
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
   markDeliveryUnknown,
+  recordSynchronousSmtpBounce,
   DELIVERY_SOURCES,
   DELIVERY_STATUSES,
   type DeliveryTransitionResult,
@@ -1264,25 +1265,41 @@ async function processRecipient(
   } catch (err: any) {
     // ONLY actual provider/network call errors reach here.
     // The provider did NOT accept the message — safe to classify as failure.
-    const errorCode = classifySendError(err);
-    // Phase 11 audit — CAS EVIDENCE (no empty catch):
-    // Attempt the queued → failed transition and consume the evidence. If the
-    // CAS lost, log the canonical state — do NOT pretend the delivery was
-    // marked failed. If the DB write threw, log a safe structured error.
+    let errorCode = classifySendError(err);
+    // Synchronous SMTP bounce (RFC 5321 5xx/4xx reject): record a real bounce
+    // event on the delivery state machine. A hard (5xx) reject suppresses the
+    // contact's address exactly like an async provider bounce webhook would.
+    // When the event is recorded, the EmailDelivery is `bounced`/`deferred` and
+    // markDeliveryFailed is skipped (it would lose the CAS on the
+    // already-transitioned row).
+    const smtpBounceRecorded = await recordSynchronousSmtpBounce(
+      recipient.userId,
+      delivery,
+      err,
+    );
     let deliveryFailEvidence: DeliveryTransitionResult | null = null;
-    try {
-      deliveryFailEvidence = await markDeliveryFailed(recipient.userId, delivery.id, errorCode);
-    } catch (dbErr) {
-      console.error("[broadcast] safe_error_code: delivery_mark_failed_error", {
-        deliveryId: delivery.id,
-        errorCode,
-      });
+    if (!smtpBounceRecorded.recorded) {
+      // Phase 11 audit — CAS EVIDENCE (no empty catch):
+      // Attempt the queued → failed transition and consume the evidence. If the
+      // CAS lost, log the canonical state — do NOT pretend the delivery was
+      // marked failed. If the DB write threw, log a safe structured error.
+      try {
+        deliveryFailEvidence = await markDeliveryFailed(recipient.userId, delivery.id, errorCode);
+      } catch (dbErr) {
+        console.error("[broadcast] safe_error_code: delivery_mark_failed_error", {
+          deliveryId: delivery.id,
+          errorCode,
+        });
+      }
+      if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
+        console.error("[broadcast] safe_error_code: delivery_cas_lost", {
+          deliveryId: delivery.id,
+          canonicalStatus: deliveryFailEvidence.currentStatus,
+        });
+      }
     }
-    if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
-      console.error("[broadcast] safe_error_code: delivery_cas_lost", {
-        deliveryId: delivery.id,
-        canonicalStatus: deliveryFailEvidence.currentStatus,
-      });
+    if (smtpBounceRecorded.bounceType) {
+      errorCode = smtpBounceRecorded.bounceType === "hard" ? "bounce_hard" : "bounce_soft";
     }
     const failWon = await markRecipientFailedFromDispatching(recipientId, workerId, errorCode);
     if (failWon) result.failed++;

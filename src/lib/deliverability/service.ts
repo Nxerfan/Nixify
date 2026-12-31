@@ -969,6 +969,119 @@ export async function ingestProviderEvent(opts: IngestProviderEventInput): Promi
 }
 
 /**
+ * Record a SYNCHRONOUS SMTP bounce on a delivery row.
+ *
+ * When the SMTP provider rejects a message at send time (RFC 5321), the
+ * SmtpEmailProvider throws a ProviderError carrying a coarse `smtpBounceType`
+ * ("hard" for 5xx permanent rejects, "soft" for 4xx transient). This helper
+ * turns that classification into a REAL provider bounce event through the
+ * same `ingestProviderEvent` state machine used by async webhooks:
+ *
+ *   - hard  → EmailDelivery queued → bounced + SuppressionEntry(hard_bounce)
+ *   - soft  → EmailDelivery queued → deferred (no suppression)
+ *
+ * The providerEventId is deterministic (`smtp-reject:<delivery UUID>`) so a
+ * retried send on the same delivery row cannot double-record the bounce.
+ *
+ * NEVER THROWS — on any DB failure it returns `{ recorded: false }` so the
+ * caller falls back to its existing markDeliveryFailed path. The bounce
+ * classification is still returned so error codes stay accurate.
+ */
+export async function recordSynchronousSmtpBounce(
+  userId: number,
+  delivery: { id: number; deliveryId: string },
+  error: unknown,
+): Promise<{ recorded: boolean; bounceType: "hard" | "soft" | null }> {
+  const bounceType = extractSmtpBounceType(error);
+  if (!bounceType) {
+    return { recorded: false, bounceType: null };
+  }
+  try {
+    const result = await ingestProviderEvent({
+      userId,
+      provider: "smtp",
+      deliveryId: delivery.deliveryId,
+      providerEventId: `smtp-reject:${delivery.deliveryId}`,
+      type: PROVIDER_EVENT_TYPES.BOUNCED,
+      bounceType,
+      occurredAt: new Date(),
+      safeMetadata: { source: "smtp_synchronous" },
+    });
+    return {
+      recorded: result.status === "applied" || result.status === "duplicate",
+      bounceType,
+    };
+  } catch {
+    // DB failure — never mask the original provider error. Caller falls back
+    // to markDeliveryFailed (queued → failed) with the bounce error code.
+    return { recorded: false, bounceType };
+  }
+}
+
+/** Extract the coarse SMTP bounce bucket from a classified ProviderError. */
+function extractSmtpBounceType(error: unknown): "hard" | "soft" | null {
+  if (
+    error &&
+    typeof error === "object" &&
+    "smtpBounceType" in error &&
+    typeof (error as { smtpBounceType?: unknown }).smtpBounceType === "string"
+  ) {
+    const value = (error as { smtpBounceType: string }).smtpBounceType;
+    if (value === "hard" || value === "soft") return value;
+  }
+  return null;
+}
+
+/**
+ * Ingest a provider event resolved by MESSAGE ID or public delivery id,
+ * WITHOUT a pre-known tenant.
+ *
+ * The authenticated ingestion route (POST /api/internal/deliverability/
+ * provider-events, CRON_SECRET) receives normalized relay events that identify
+ * the message the way the provider does — by (provider, providerMessageId).
+ * The tenant is resolved from the unique delivery row itself, then the event
+ * flows through the SAME tenant-scoped `ingestProviderEvent` state machine.
+ *
+ * Returns "unknown_delivery" when no delivery matches.
+ */
+export async function ingestProviderEventByMessageId(
+  opts: Omit<IngestProviderEventInput, "userId">,
+): Promise<IngestProviderEventResult> {
+  // Resolve the owning tenant from the unique (provider, providerMessageId)
+  // index or the globally-unique public delivery UUID.
+  let userId: number | null = null;
+  if (opts.providerMessageId) {
+    const row = await db.emailDelivery.findUnique({
+      where: {
+        provider_providerMessageId: {
+          provider: opts.provider,
+          providerMessageId: opts.providerMessageId,
+        },
+      },
+      select: { userId: true },
+    });
+    userId = row?.userId ?? null;
+  } else if (opts.deliveryId) {
+    const row = await db.emailDelivery.findUnique({
+      where: { deliveryId: opts.deliveryId },
+      select: { userId: true },
+    });
+    userId = row?.userId ?? null;
+  }
+  if (userId == null) {
+    return {
+      status: "unknown_delivery",
+      stateChanged: false,
+      newStatus: null,
+      suppressionApplied: false,
+      suppressedEmail: null,
+      eventId: null,
+    };
+  }
+  return ingestProviderEvent({ ...opts, userId });
+}
+
+/**
  * Helper: get the email address for a delivery by following the source
  * correlation (broadcast → BroadcastRecipient.contactId → Contact.email;
  * transactional → EmailMessage.toEmail).

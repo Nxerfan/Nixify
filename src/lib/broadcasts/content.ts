@@ -21,10 +21,49 @@ import {
   MAX_TEXT_CONTENT_BYTES,
 } from "./constants";
 
-// ---- Canonical unsubscribe footer ----------------------------------------
+// ---- Canonical unsubscribe + postal footer --------------------------------
 
 /**
- * The system-controlled canonical unsubscribe footer.
+ * The sender's valid physical postal address (CAN-SPAM §5(f)(2) / GDPR
+ * transparency). Configured once per platform via the MARKETING_POSTAL_ADDRESS
+ * env var — the sender is the platform operator (the SMTP envelope sender),
+ * not the individual campaign author. Returned trimmed, or null when unset.
+ *
+ * When unset, marketing mail still goes out WITHOUT the postal line (fail-open
+ * so existing deployments keep working) — operators sending marketing mail
+ * MUST set it (see docs/EMAIL-DELIVERABILITY.md). A structured warning is
+ * logged once per process by warnIfPostalAddressMissing().
+ */
+export function getMarketingPostalAddress(): string | null {
+  const raw = process.env.MARKETING_POSTAL_ADDRESS;
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+let postalWarned = false;
+/** Log a single structured warning per process when marketing mail is sent
+ *  without a configured postal address (compliance gap — operator action). */
+export function warnIfPostalAddressMissing(): void {
+  if (!postalWarned && !getMarketingPostalAddress()) {
+    postalWarned = true;
+    console.warn(
+      "[marketing] MARKETING_POSTAL_ADDRESS is not set — marketing/broadcast/automation mail is being sent WITHOUT the required physical postal address footer. Set it in the deployment environment.",
+    );
+  }
+}
+
+/** Minimal HTML-escape for the operator-provided postal address. */
+function escapeHtmlText(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * Build the canonical system-controlled marketing footer block.
  *
  * ALWAYS appended to broadcast HTML — the campaign author CANNOT remove this
  * compliance mechanism by deleting a variable or by including their own
@@ -35,15 +74,29 @@ import {
  * time. The footer is added after sanitization of author content (so author
  * HTML cannot escape the footer's enclosure) and before final sanitization
  * (so the footer itself is also sanitized — defense-in-depth).
+ *
+ * When a postal address is configured it is included in the footer (required
+ * for marketing mail); when unset, the footer omits it and the process logs a
+ * single structured warning (see warnIfPostalAddressMissing).
  */
-const HTML_UNSUBSCRIBE_FOOTER = `
+function buildHtmlUnsubscribeFooter(): string {
+  const postal = getMarketingPostalAddress();
+  const postalLine = postal
+    ? `\n  <p>Our mailing address: ${escapeHtmlText(postal)}</p>`
+    : "";
+  return `
 <div style="margin-top:32px;padding-top:16px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;text-align:center;" data-unsubscribe="system">
-  <p>You received this email because you subscribed to our marketing emails.</p>
+  <p>You received this email because you subscribed to our marketing emails.</p>${postalLine}
   <p><a href="{{unsubscribe_url}}" style="color:#6b7280;">Unsubscribe</a></p>
 </div>
 `;
+}
 
-const TEXT_UNSUBSCRIBE_FOOTER = `\n\n---\nYou received this email because you subscribed to our marketing emails.\nUnsubscribe: {{unsubscribe_url}}\n`;
+function buildTextUnsubscribeFooter(): string {
+  const postal = getMarketingPostalAddress();
+  const postalLine = postal ? `Our mailing address: ${postal}\n` : "";
+  return `\n\n---\nYou received this email because you subscribed to our marketing emails.\n${postalLine}Unsubscribe: {{unsubscribe_url}}\n`;
+}
 
 // ---- Validation -----------------------------------------------------------
 
@@ -214,30 +267,84 @@ function stripAuthorUnsubscribeMarkers(html: string): string {
 }
 
 /**
- * Ensure the HTML body contains the SYSTEM-CONTROLLED unsubscribe footer.
+ * Ensure the HTML body contains the SYSTEM-CONTROLLED unsubscribe (+ postal
+ * address, when configured) footer.
  *
  * ALWAYS strips any author-provided `data-unsubscribe` markers, then appends
  * the canonical system footer. The author cannot remove compliance by
  * including a fake marker or by deleting the variable.
  */
 export function ensureUnsubscribeFooter(html: string): string {
+  warnIfPostalAddressMissing();
   const stripped = stripAuthorUnsubscribeMarkers(html);
+  const footer = buildHtmlUnsubscribeFooter();
   // Append before </body> if present, otherwise at the end.
   if (/<\/body>/i.test(stripped)) {
-    return stripped.replace(/<\/body>/i, `${HTML_UNSUBSCRIBE_FOOTER}</body>`);
+    return stripped.replace(/<\/body>/i, `${footer}</body>`);
   }
-  return stripped + HTML_UNSUBSCRIBE_FOOTER;
+  return stripped + footer;
 }
 
 /**
- * Ensure the text body contains an unsubscribe URL.
+ * Ensure the text body contains an unsubscribe URL (and the postal address,
+ * when configured).
  *
  * The text footer is appended unconditionally. If the author already
  * included the `{{unsubscribe_url}}` variable, we still append the system
  * footer (so a per-recipient URL is always present in the text part).
  */
 export function ensureTextUnsubscribeFooter(text: string): string {
-  return text + TEXT_UNSUBSCRIBE_FOOTER;
+  return text + buildTextUnsubscribeFooter();
+}
+
+/**
+ * Append the SYSTEM-CONTROLLED marketing footer to AUTOMATION marketing mail
+ * (transactional-template based — no author-unsubscribe stripping needed here
+ * because automation templates are sanitized dashboard content, but the same
+ * footer block guarantees the postal address + an unsubscribe path are always
+ * present, independent of what the template author included).
+ *
+ * Mirrors the broadcast footer: postal address line (when configured) plus a
+ * per-recipient unsubscribe link when the caller supplies one. Already
+ * HTML-safe: the postal address is escaped here; the unsubscribe URL is built
+ * by buildUnsubscribeUrl() (URL-encoded token) — escape it defensively too.
+ */
+export function appendMarketingSystemFooter(
+  html: string,
+  opts: { unsubscribeUrl?: string | null } = {},
+): string {
+  warnIfPostalAddressMissing();
+  const postal = getMarketingPostalAddress();
+  const parts: string[] = [];
+  if (postal) {
+    parts.push(`<p>Our mailing address: ${escapeHtmlText(postal)}</p>`);
+  }
+  if (opts.unsubscribeUrl) {
+    parts.push(`<p><a href="${escapeHtmlText(opts.unsubscribeUrl)}" style="color:#6b7280;">Unsubscribe</a></p>`);
+  }
+  if (parts.length === 0) {
+    return html;
+  }
+  const block = `\n<div style="margin-top:32px;padding-top:16px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;text-align:center;" data-unsubscribe="system">\n  ${parts.join("\n  ")}\n</div>\n`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${block}</body>`);
+  }
+  return html + block;
+}
+
+/** Text counterpart of appendMarketingSystemFooter. */
+export function appendMarketingSystemTextFooter(
+  text: string,
+  opts: { unsubscribeUrl?: string | null } = {},
+): string {
+  const postal = getMarketingPostalAddress();
+  const lines: string[] = ["---"];
+  if (postal) lines.push(`Our mailing address: ${postal}`);
+  if (opts.unsubscribeUrl) lines.push(`Unsubscribe: ${opts.unsubscribeUrl}`);
+  if (lines.length === 1) {
+    return text;
+  }
+  return text + "\n\n" + lines.join("\n") + "\n";
 }
 
 // ---- Per-recipient rendering ----------------------------------------------

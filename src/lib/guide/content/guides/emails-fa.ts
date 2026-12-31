@@ -175,7 +175,7 @@ export const emailsFa: EmailsGuideContent = {
     },
     {
       title: "برای ارتقا به ارائه‌دهندهٔ دارای webhook برنامه‌ریزی کنید",
-      body: "اگر به تأیید واقعی تحویل به صندوق (وضعیت delivered) نیاز دارید، به یک ارائه‌دهندهٔ دارای webhook نیاز دارید. SMTP نمی‌تواند گزارش دهد. سرویس Deliverability برای دریافت رویدادهای webhook از طریق ingestProviderEvent ساخته شده — سوییچ به ESP که رویدادهای delivered/bounced/complained را پست می‌کند، آن وضعیت‌ها را به‌طور خودکار ظاهر می‌کند. زیرساخت وجود دارد؛ فقط یکپارچه‌سازی ارائه‌دهنده شکاف است.",
+      body: "اگر به تأیید واقعی تحویل به صندوق (وضعیت delivered) نیاز دارید، به یک ارائه‌دهندهٔ دارای webhook نیاز دارید. SMTP خام نمی‌تواند به‌صورت غیرهمزمان گزارش دهد — اما پلتفرم ردّهای همزمان 5xx را به‌عنوان hard bounce (با سرکوب خودکار) ثبت می‌کند و یک relay اپراتوری می‌تواند رویدادهای delivered/bounced/complained مربوط به ESP را به POST /api/internal/deliverability/provider-events (احراز هویت با CRON_SECRET) بفرستد. سوییچ به ESP که رویدادها را پست می‌کند و اتصال relay، آن وضعیت‌ها را به‌طور خودکار ظاهر می‌کند.",
     },
   ],
   troubleshooting: [

@@ -98,20 +98,36 @@ export class SmtpEmailProvider implements EmailProvider {
     } catch (err) {
       // Classify the error WITHOUT leaking the raw message. Nodemailer error
       // codes starting with EAUTHE/EAUTH/ECONNTIMEOUT/ENOTFOUND indicate
-      // configuration problems; everything else is a transient provider error.
+      // configuration problems; everything else is a provider error.
+      //
+      // Synchronous SMTP rejection (RFC 5321): nodemailer rejects the send
+      // at RCPT/DATA time with `responseCode` 5xx (permanent) or 4xx
+      // (transient). We carry the coarse hard/soft bucket on the classified
+      // error so the delivery pipeline can record a real bounce event — a 5xx
+      // hard reject suppresses the address just like an async provider
+      // bounce webhook would. Config errors (auth/connection) get no bounce
+      // classification (the message never reached the rejection stage).
       const raw = err instanceof Error ? err.message : String(err);
       const code = (err as { code?: string } | null)?.code ?? "";
+      const responseCode = (err as { responseCode?: number } | null)?.responseCode;
       const isConfig =
         code.startsWith("EAUTH") ||
         code === "ECONNTIMEOUT" ||
         code === "ENOTFOUND" ||
         code === "ECONNREFUSED" ||
         /auth|credential|login/i.test(raw);
+      const smtpBounceType: "hard" | "soft" | undefined =
+        !isConfig && typeof responseCode === "number" && responseCode >= 500
+          ? "hard"
+          : !isConfig && typeof responseCode === "number" && responseCode >= 400
+            ? "soft"
+            : undefined;
       const classification: "provider_error" | "configuration_error" =
         isConfig ? "configuration_error" : "provider_error";
       throw new ProviderError(
         classification,
         isConfig ? "SMTP configuration error" : "SMTP delivery failed",
+        smtpBounceType,
       );
     }
   }

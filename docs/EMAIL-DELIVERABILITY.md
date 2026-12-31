@@ -109,9 +109,12 @@ These are applied to **every** outgoing message regardless of transport:
   code box, footer with "why you received this" + a contact-tip line. Looks
   like real transactional mail, not auto-generated spam.
 - **Complete plain-text alternative** — some filters penalize HTML-only mail.
-- **`List-Unsubscribe` header** (RFC 2369) + `List-Unsubscribe-Post` — Gmail
-  and Yahoo show an Unsubscribe button and treat the sender as a legitimate
-  mailer.
+- **No `List-Unsubscribe` headers** — OTP/service mail is not list mail.
+  A `mailto:` one-click pair would be invalid (RFC 8058 requires an https:
+  URL for `List-Unsubscribe-Post: List-Unsubscribe=One-Click`). Per-recipient
+  https one-click unsubscribe headers are set ONLY on marketing mail
+  (broadcast dispatch; marketing automation embeds the unsubscribe link in
+  the system footer).
 - **`Reply-To`** — a monitored address (configurable via `MAIL_REPLY_TO`).
 - **`Auto-Submitted: auto-generated`** (RFC 3834) — suppresses auto-responders.
 - **`X-Auto-Response-Suppress: All`** — suppresses OOF/vacation replies.
@@ -204,8 +207,12 @@ Spam filters also score the message body. MailGuard's renderer follows these:
 - ✅ No attachments, no remote images, no tracking pixels (OTP mail should be
   lightweight and privacy-respecting).
 - ✅ Inline CSS only (many clients strip `<style>` blocks).
-- ✅ Physical/operational contact info is good practice (CAN-SPAM/GDPR) — add a
-  real postal address in the footer for production.
+- ✅ Physical/operational contact info is good practice (CAN-SPAM/GDPR) —
+  marketing mail (broadcasts + marketing automation) automatically includes
+  the postal address from `MARKETING_POSTAL_ADDRESS` in the system footer.
+  **Set this env var in production before sending marketing mail** — when
+  unset, marketing mail goes out without the postal line and the process logs
+  a warning.
 
 ---
 
@@ -230,11 +237,44 @@ After deploying DNS changes, verify:
 
 | File | Change |
 | --- | --- |
-| `src/lib/mail/transport.ts` | Added `List-Unsubscribe`, `List-Unsubscribe-Post`, `Reply-To`, `Auto-Submitted`, `X-Auto-Response-Suppress` headers on every message. Added optional DKIM signing (`DKIM_DOMAIN`/`DKIM_SELECTOR`/`DKIM_PRIVATE_KEY`). |
+| `src/lib/mail/transport.ts` | `Reply-To`, `Auto-Submitted`, `X-Auto-Response-Suppress` headers on service mail; `List-Unsubscribe` headers are NOT set by default (RFC 8058 one-click requires an https: URL — only marketing sends add per-recipient https headers). Added optional DKIM signing (`DKIM_DOMAIN`/`DKIM_SELECTOR`/`DKIM_PRIVATE_KEY`). |
 | `src/lib/otp/verifier.ts` | Rewrote email rendering: clean subject (no code), complete plain-text body, professional table-based HTML with branded header + footer, proper escaping. |
-| `.env.example` | Documented `APP_NAME`, `MAIL_REPLY_TO`, and the optional `DKIM_*` vars. |
+| `.env.example` | Documented `APP_NAME`, `MAIL_REPLY_TO`, the optional `DKIM_*` vars, and `MARKETING_POSTAL_ADDRESS`. |
 | `docs/EMAIL-DELIVERABILITY.md` | This document. |
 
 No application flow changed — the OTP engine, rate limiting, single-use
 enforcement, and all routes are identical. Only the *email envelope and body*
 were hardened.
+
+---
+
+## 7. Suppression policy (who gets blocked, and where bounces come from)
+
+The suppression list (`SuppressionEntry`, per tenant) is enforced on every
+send path with exactly ONE deliberate exception:
+
+| Send path | Blocked when suppressed? |
+| --- | --- |
+| OTP (`/api/v1/otp/send`, auth flows) | **Never** — authentication mail is critical and must reach the mailbox provider. This is the documented product rule. |
+| Transactional service mail (`/api/v1/messages/send`, dashboard test send) | **Yes for `hard_bounce` and `complaint`** (deliverability reasons — protects sender reputation). Unsubscribe/manual suppressions do NOT block service mail (receipts and resets must arrive). |
+| Marketing automation (otp_verified welcome email) | **Yes for EVERY active reason** (unsubscribe included) — it is marketing mail. |
+| Broadcasts | **Yes** — subscribed + not suppressed (enforced at send time, per recipient). |
+| Node SDK / CLI (they call the same v1 endpoints) | Same rules as their underlying endpoint. |
+
+**How bounces/complaints enter the system (both paths create real
+suppressions):**
+
+1. **Synchronous SMTP rejection** — when the upstream MTA rejects a message at
+   send time with a 5xx permanent error, the provider classifies it as a hard
+   bounce: the `EmailDelivery` row transitions to `bounced` and the address is
+   suppressed (`hard_bounce`) through the same atomic state machine as async
+   events. 4xx transient rejects become `deferred` events (no suppression).
+2. **Authenticated ingestion endpoint** —
+   `POST /api/internal/deliverability/provider-events` (auth: `CRON_SECRET`
+   via `Authorization: Bearer` or `x-cron-secret`). An operator-run relay (ESP
+   webhook bridge, cron poller) forwards normalized events; the tenant is
+   resolved from the delivery row by `(provider, providerMessageId)` or the
+   public delivery UUID. Batch up to 50 events; each event:
+   `{provider, providerEventId, type: delivered|deferred|bounced|complained|rejected, bounceType?: hard|soft, providerMessageId?|deliveryId?, occurredAt?, safeMetadata?}`.
+   Hard bounces and complaints create/refresh `SuppressionEntry` rows
+   atomically with the event history (deduped by `(provider, providerEventId)`).

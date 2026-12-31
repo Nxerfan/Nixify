@@ -46,11 +46,17 @@ import {
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
   markDeliveryUnknown,
+  recordSynchronousSmtpBounce,
   DELIVERY_SOURCES,
   DELIVERY_STATUSES,
   type DeliveryTransitionResult,
 } from "@/lib/deliverability/service";
 import { __getDeliverabilityTestFault } from "@/lib/deliverability/test-fault";
+import {
+  appendMarketingSystemFooter,
+  appendMarketingSystemTextFooter,
+} from "@/lib/broadcasts/content";
+import { getActiveSuppressionByEmail, SUPPRESSION_REASONS } from "@/lib/consent/service";
 
 // ---- Types ----------------------------------------------------------------
 
@@ -66,6 +72,29 @@ export interface SendRequest {
   requestId?: string;
   source: MessageSource;
   environment?: string | null; // "development" | "production" — from API key or session
+  /**
+   * Mail class — determines suppression + footer policy.
+   *
+   *   - "service" (default): API/dashboard transactional mail. Blocked only
+   *     for deliverability suppressions (hard_bounce, complaint) — a user who
+   *     unsubscribed from marketing still receives service mail (receipts,
+   *     resets). No marketing footer is appended.
+   *   - "marketing": lifecycle/automation mail (e.g. the otp_verified welcome
+   *     email). Blocked for EVERY active suppression reason (unsubscribe
+   *     included) and gets the system marketing footer (postal address +
+   *     unsubscribe link).
+   *
+   * OTP sends do NOT go through this service at all — OTP mail is never
+   * suppression-blocked (documented product rule: authentication mail is
+   * critical and must reach the mailbox provider for delivery)
+   */
+  mailClass?: "service" | "marketing";
+  /**
+   * For marketing-class sends: absolute unsubscribe URL (built by the caller
+   * from a per-contact JWE token). When provided it is embedded in the system
+   * marketing footer. Ignored for service-class sends.
+   */
+  marketingUnsubscribeUrl?: string | null;
 }
 
 export interface SendResult {
@@ -177,6 +206,33 @@ export async function sendTransactionalEmail(
     throw new MessagingValidationError("invalid_recipient", "Enter a valid email address.");
   }
 
+  // ---- 3.5 Suppression enforcement (pre-send, pre-claim) --------------------
+  // Product rule (documented in docs/EMAIL-DELIVERABILITY.md):
+  //   - service-class mail (API v1 / dashboard test send): blocked when the
+  //     recipient has an active deliverability suppression (hard_bounce or
+  //     complaint) — protecting sender reputation. Unsubscribe/manual
+  //     suppressions do NOT block service mail.
+  //   - marketing-class mail (automation lifecycle email): blocked when ANY
+  //     active suppression exists — an address that unsubscribed must not
+  //     receive marketing automation mail.
+  // OTP sends bypass this service entirely (authentication-critical mail).
+  // This runs AFTER the idempotency claim check so a replay of the original
+  // request still returns the original result even if the address got
+  // suppressed after the first send.
+  const mailClass = req.mailClass ?? "service";
+  const suppression = await getActiveSuppressionByEmail(req.userId, toEmail);
+  if (suppression.active && suppression.reason) {
+    const deliverabilityReason =
+      suppression.reason === SUPPRESSION_REASONS.HARD_BOUNCE ||
+      suppression.reason === SUPPRESSION_REASONS.COMPLAINT;
+    if (mailClass === "marketing" || deliverabilityReason) {
+      throw new MessagingValidationError(
+        "recipient_suppressed",
+        "This recipient is suppressed and cannot receive this email.",
+      );
+    }
+  }
+
   // ---- 4. Variable validation (scalar only — reuse Phase 3 helper) -------
   const valuesResult = validateVariableValues(req.variables);
   if (!valuesResult.valid) {
@@ -203,7 +259,22 @@ export async function sendTransactionalEmail(
   // land inside an attribute (href="{{url}}"). A safe template + an unsafe
   // variable value (javascript:...) becomes unsafe AFTER substitution. We
   // sanitize the rendered HTML again to catch this.
-  const finalHtml = sanitizeTemplateHtml(rendered.html);
+  let finalHtml = sanitizeTemplateHtml(rendered.html);
+  let finalText = rendered.text ?? "";
+
+  // ---- 6.5 Marketing footer (postal address + unsubscribe) -----------------
+  // Marketing-class sends (automation lifecycle email) always carry the
+  // system-controlled footer: the operator's postal address (when configured)
+  // plus a per-recipient unsubscribe link (when the caller supplied one) —
+  // independent of what the template author included.
+  if (mailClass === "marketing") {
+    finalHtml = appendMarketingSystemFooter(finalHtml, {
+      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+    });
+    finalText = appendMarketingSystemTextFooter(finalText, {
+      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+    });
+  }
 
   // ---- 7. Subject CRLF rejection (section 16 — REAL send fails closed) ----
   // Phase 3 preview strips CR/LF; Phase 4 REAL send REJECTS them. The check
@@ -313,7 +384,7 @@ export async function sendTransactionalEmail(
       to: toEmail,
       subject: rendered.subject,
       html: finalHtml,
-      text: rendered.text,
+      text: finalText,
     });
   } catch (err) {
     // The provider threw BEFORE any acceptance. The email was not sent.
@@ -325,30 +396,51 @@ export async function sendTransactionalEmail(
         ? "Email provider configuration error."
         : "Email provider delivery failed.";
     }
-    // Phase 11 audit — CAS EVIDENCE (no empty catch):
-    // Attempt the queued → failed transition and consume the evidence. If the
-    // CAS lost (another worker/webhook advanced the state), do NOT pretend the
-    // delivery was marked failed — log the canonical state. If the DB write
-    // itself threw, log a safe structured error (no raw DB text) and continue
-    // — the EmailMessage is still recorded as failed because the provider
-    // threw, but the EmailDelivery row state is observably unknown.
+    // Synchronous SMTP bounce (RFC 5321 5xx/4xx reject): record a real bounce
+    // event on the delivery state machine. A hard (5xx) reject drives the
+    // same suppression as an async provider bounce webhook would. When the
+    // event is recorded, the EmailDelivery is `bounced`/`deferred` and the
+    // address is suppressed (hard) — markDeliveryFailed is skipped (it would
+    // lose the CAS on the already-transitioned row).
+    const smtpBounceRecorded = await recordSynchronousSmtpBounce(
+      req.userId,
+      delivery,
+      err,
+    );
     let deliveryFailEvidence: DeliveryTransitionResult | null = null;
-    try {
-      deliveryFailEvidence = await markDeliveryFailed(req.userId, delivery.id, errorCode);
-    } catch (dbErr) {
-      // Safe structured logging — no raw DB error text, no swallow.
-      console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
-        deliveryId: delivery.id,
-        errorCode,
-      });
+    if (!smtpBounceRecorded.recorded) {
+      // Phase 11 audit — CAS EVIDENCE (no empty catch):
+      // Attempt the queued → failed transition and consume the evidence. If
+      // the CAS lost (another worker/webhook advanced the state), do NOT
+      // pretend the delivery was marked failed — log the canonical state. If
+      // the DB write itself threw, log a safe structured error (no raw DB
+      // text) and continue — the EmailMessage is still recorded as failed
+      // because the provider threw, but the EmailDelivery row state is
+      // observably unknown.
+      try {
+        deliveryFailEvidence = await markDeliveryFailed(req.userId, delivery.id, errorCode);
+      } catch (dbErr) {
+        // Safe structured logging — no raw DB error text, no swallow.
+        console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
+          deliveryId: delivery.id,
+          errorCode,
+        });
+      }
+      if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
+        // CAS lost — another worker/webhook already advanced the delivery.
+        // Do NOT overwrite. Log the canonical state for observability.
+        console.error("[messaging] safe_error_code: delivery_cas_lost", {
+          deliveryId: delivery.id,
+          canonicalStatus: deliveryFailEvidence.currentStatus,
+        });
+      }
     }
-    if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
-      // CAS lost — another worker/webhook already advanced the delivery.
-      // Do NOT overwrite. Log the canonical state for observability.
-      console.error("[messaging] safe_error_code: delivery_cas_lost", {
-        deliveryId: delivery.id,
-        canonicalStatus: deliveryFailEvidence.currentStatus,
-      });
+    if (smtpBounceRecorded.bounceType) {
+      errorCode = smtpBounceRecorded.bounceType === "hard" ? "bounce_hard" : "bounce_soft";
+      errorMessage =
+        smtpBounceRecorded.bounceType === "hard"
+          ? "Recipient mail server permanently rejected the message (hard bounce)."
+          : "Recipient mail server temporarily rejected the message (soft bounce).";
     }
     await db.emailMessage.update({
       where: { id: messageRow.id },

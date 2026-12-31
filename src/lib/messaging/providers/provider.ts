@@ -123,12 +123,27 @@ export interface EmailProvider {
  */
 export class ProviderError extends Error {
   classification: "provider_error" | "configuration_error";
+  /**
+   * SMTP synchronous bounce classification, derived from the upstream
+   * response code (RFC 5321): 5xx permanent reject → "hard", 4xx transient
+   * reject → "soft", everything else (connection/auth failures) → undefined.
+   *
+   * When set, the delivery pipeline records a synchronous bounce event via
+   * the deliverability service — a 5xx hard reject suppresses the address
+   * exactly like an async provider bounce webhook would. Only the coarse
+   * hard/soft bucket is carried; the raw SMTP response text never leaks.
+   */
+  smtpBounceType?: "hard" | "soft";
   constructor(
     classification: "provider_error" | "configuration_error",
     message: string,
+    smtpBounceType?: "hard" | "soft",
   ) {
     super(message);
     this.name = "ProviderError";
     this.classification = classification;
+    if (smtpBounceType) {
+      this.smtpBounceType = smtpBounceType;
+    }
   }
 }

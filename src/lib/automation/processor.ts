@@ -24,6 +24,8 @@ import { addContactEvent, normalizeEmail } from "@/lib/contacts";
 import { sendTransactionalEmail, getEmailProviderForService, MessagingValidationError, MessagingQuotaError, IdempotencyConflictError } from "@/lib/messaging";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
+import { mintUnsubscribeToken } from "@/lib/consent/token";
+import { buildUnsubscribeUrl } from "@/lib/broadcasts/content";
 import {
   getAutomationSetting,
   AUTOMATION_TYPE_OTP_VERIFIED_WELCOME,
@@ -142,9 +144,32 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
       variables.name = contactResult.contact.name;
     }
 
+    // The welcome automation is MARKETING-class lifecycle mail:
+    //   - suppressed for EVERY active suppression reason (unsubscribe
+    //     included) — enforced inside sendTransactionalEmail;
+    //   - always carries the system marketing footer: the operator's postal
+    //     address (when configured) + a per-contact unsubscribe link.
+    // The unsubscribe URL build is best-effort with a safe fallback — if the
+    // app origin is not configured the send still goes out (postal footer
+    // still appended) and a structured warning is logged.
+    let marketingUnsubscribeUrl: string | null = null;
+    try {
+      const token = await mintUnsubscribeToken({
+        userId,
+        contactId: contactResult.contact.id,
+        email: contactResult.contact.email,
+      });
+      marketingUnsubscribeUrl = buildUnsubscribeUrl(token);
+    } catch {
+      console.error("[automation] safe_error_code: unsubscribe_url_build_failed", {
+        jobId: job.jobId,
+      });
+    }
+
     // Reuse Phase 4's sendTransactionalEmail — it handles template/version
-    // resolution, sanitization, subject safety, MESSAGING_EMAILS quota,
-    // provider call, EmailMessage persistence, and messaging idempotency.
+    // resolution, sanitization, subject safety, suppression enforcement,
+    // MESSAGING_EMAILS quota, provider call, EmailMessage persistence, and
+    // messaging idempotency.
     const sendResult = await sendTransactionalEmail(
       {
         userId,
@@ -154,6 +179,8 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
         idempotencyKey,
         source: "api_v1",
         environment: environment ?? undefined,
+        mailClass: "marketing",
+        marketingUnsubscribeUrl,
       },
       getEmailProviderForService("transactional"),
     );
