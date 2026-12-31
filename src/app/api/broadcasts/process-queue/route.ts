@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/db";
-import { processBroadcast } from "@/lib/broadcasts/service";
-import { BROADCAST_STATUSES } from "@/lib/broadcasts/constants";
+import { processBroadcast, selectDueBroadcastIds } from "@/lib/broadcasts/service";
 import { verifyCronSecret } from "@/lib/security/cron-auth";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
@@ -16,7 +14,10 @@ export const dynamic = "force-dynamic";
  * with /api/webhooks/process-queue.
  *
  *   1. Recover stale processing recipients + abandoned dispatches.
- *   2. Select due approved campaigns (queued or paused_quota or sending).
+ *   2. Select due approved campaigns (queued or paused_quota or sending) via
+ *      `selectDueBroadcastIds` — deterministic FIFO ordering (createdAt, id),
+ *      future-scheduled campaigns excluded, and quota-paused campaigns with a
+ *      future `quotaResumeAt` excluded (stable paused state — no churn).
  *   3. Process each campaign (claim batch, send, finalize).
  *
  * Bounded and serverless-safe — processes a limited number of campaigns per
@@ -31,21 +32,11 @@ export async function POST(req: NextRequest) {
     let campaignsProcessed = 0;
     let campaignsCompleted = 0;
 
-    // Select due approved campaigns (queued or paused_quota or sending).
-    const campaigns = await db.broadcast.findMany({
-      where: {
-        status: { in: [BROADCAST_STATUSES.QUEUED, BROADCAST_STATUSES.PAUSED_QUOTA, BROADCAST_STATUSES.SENDING] },
-        OR: [
-          { scheduledAt: null },
-          { scheduledAt: { lte: new Date() } },
-        ],
-      },
-      select: { id: true },
-      take: 10, // Bounded per invocation.
-    });
+    // Select due approved campaigns (deterministic, quota-pause-aware).
+    const campaignIds = await selectDueBroadcastIds(10);
 
-    for (const campaign of campaigns) {
-      const result = await processBroadcast(campaign.id);
+    for (const campaignId of campaignIds) {
+      const result = await processBroadcast(campaignId);
       processed += result.processed;
       campaignsProcessed++;
       if (result.finalized) campaignsCompleted++;
