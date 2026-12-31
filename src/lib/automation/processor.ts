@@ -64,7 +64,7 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     const contactsAccess = await canAccess(userId, FEATURE_KEYS.CONTACTS);
     if (!contactsAccess.allowed) {
       // No Contact, no ContactEvent, no welcome automation. Safe completion.
-      await completeJob(job.jobId);
+      await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
@@ -85,7 +85,7 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     const automationsAccess = await canAccess(userId, FEATURE_KEYS.AUTOMATIONS);
     if (!automationsAccess.allowed) {
       // No send, no MESSAGING_EMAILS consumption. Contact sync + event remain.
-      await completeJob(job.jobId);
+      await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
@@ -99,7 +99,7 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
       // Contact sync + ContactEvent already done (permitted). No send.
       // Do NOT call sendTransactionalEmail, do NOT instantiate SmtpEmailProvider,
       // do NOT create an EmailMessage, do NOT consume MESSAGING_EMAILS.
-      await completeJob(job.jobId);
+      await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
@@ -112,13 +112,13 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // If automation is missing or disabled → job completes successfully
     // after Contact synchronization. No email sent.
     if (!setting || !setting.enabled) {
-      await completeJob(job.jobId);
+      await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
     // If no template configured → permanent config failure.
     if (setting.templateId == null) {
-      await failJob(job.jobId, "configuration_error [automation enabled but no template configured]");
+      await failJob(job.jobId, "configuration_error [automation enabled but no template configured]", job.lockedBy);
       return;
     }
 
@@ -128,6 +128,7 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
       await failJob(
         job.jobId,
         "automation_incompatible [template requires variables the automation cannot provide]",
+        job.lockedBy,
       );
       return;
     }
@@ -189,7 +190,7 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // or failed (status=failed/rejected). In all cases, the job completes —
     // Phase 4 messaging idempotency handles retries at the message level.
     if (sendResult.status === "sent" || sendResult.replay) {
-      await completeJob(job.jobId);
+      await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
@@ -200,9 +201,9 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // Permanent failures (configuration) → fail the job immediately.
     // Transient failures (provider errors) → retry with backoff.
     if (isTransientMessagingError(errorCode)) {
-      await retryJob(job.jobId, safeError);
+      await retryJob(job.jobId, safeError, job.lockedBy);
     } else {
-      await failJob(job.jobId, safeError);
+      await failJob(job.jobId, safeError, job.lockedBy);
     }
   } catch (err) {
     // Classify the thrown error using safe classifications — NEVER persist raw text.
@@ -210,18 +211,19 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     const transient = isTransientError(err);
 
     if (err instanceof MessagingValidationError) {
-      // Permanent — validation failures don't retry.
-      await failJob(job.jobId, `validation_error [${err.code}]`);
+      // Permanent — validation failures don't retry. (Includes
+      // recipient_suppressed: retrying will not lift the suppression.)
+      await failJob(job.jobId, `validation_error [${err.code}]`, job.lockedBy);
     } else if (err instanceof MessagingQuotaError) {
       // Quota exhaustion is transient (resets next billing period) → retry.
-      await retryJob(job.jobId, `quota_exhausted [${err.code}]`);
+      await retryJob(job.jobId, `quota_exhausted [${err.code}]`, job.lockedBy);
     } else if (err instanceof IdempotencyConflictError) {
       // Same idempotency key with different body — permanent config issue.
-      await failJob(job.jobId, "configuration_error [idempotency conflict]");
+      await failJob(job.jobId, "configuration_error [idempotency conflict]", job.lockedBy);
     } else if (transient) {
-      await retryJob(job.jobId, safe);
+      await retryJob(job.jobId, safe, job.lockedBy);
     } else {
-      await failJob(job.jobId, safe);
+      await failJob(job.jobId, safe, job.lockedBy);
     }
   }
 }

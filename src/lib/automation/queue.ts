@@ -201,10 +201,19 @@ export async function recoverStaleLocks(): Promise<number> {
 
 // ---- Job lifecycle ---------------------------------------------------------
 
-/** Mark a job as completed. */
-export async function completeJob(jobId: string): Promise<void> {
+/**
+ * Mark a job as completed.
+ *
+ * OWNER CHECK (audited fix — matches the webhook queue's CAS discipline): the
+ * WHERE clause filters on `lockedBy === workerId`. A stale worker that
+ * resumes after stale-lock recovery can no longer complete a job that has
+ * since been re-claimed by another worker — its CAS matches zero rows. (The
+ * side effects of both processors are idempotent, but the lock-ownership
+ * guarantee is now DB-enforced instead of convention-only.)
+ */
+export async function completeJob(jobId: string, workerId: string | null): Promise<void> {
   await db.jobQueue.updateMany({
-    where: { jobId, status: "processing" },
+    where: { jobId, status: "processing", lockedBy: workerId },
     data: {
       status: "completed",
       completedAt: new Date(),
@@ -218,12 +227,14 @@ export async function completeJob(jobId: string): Promise<void> {
 /**
  * Mark a job as failed (permanent). Used for non-transient errors where retry
  * would not help (e.g. template missing, incompatible variables, invalid config).
+ *
+ * OWNER CHECK — see completeJob.
  */
-export async function failJob(jobId: string, error: string): Promise<void> {
+export async function failJob(jobId: string, error: string, workerId: string | null): Promise<void> {
   // error is expected to be a safe classification (callers should use
   // safeErrorForPersistence before calling). Truncate defensively.
   await db.jobQueue.updateMany({
-    where: { jobId, status: "processing" },
+    where: { jobId, status: "processing", lockedBy: workerId },
     data: {
       status: "failed",
       failedAt: new Date(),
@@ -237,19 +248,21 @@ export async function failJob(jobId: string, error: string): Promise<void> {
 /**
  * Retry a job with exponential backoff. Transient failures only.
  * If attempts >= maxAttempts, mark as failed permanently.
+ *
+ * OWNER CHECK — see completeJob.
  */
-export async function retryJob(jobId: string, error: string): Promise<void> {
+export async function retryJob(jobId: string, error: string, workerId: string | null): Promise<void> {
   const job = await db.jobQueue.findUnique({ where: { jobId } });
   if (!job) return;
 
   if (job.attempts >= job.maxAttempts) {
-    await failJob(jobId, "unknown_processing_error [max attempts reached]");
+    await failJob(jobId, "unknown_processing_error [max attempts reached]", workerId);
     return;
   }
 
   const backoff = BACKOFF_BASE_MS * Math.pow(2, job.attempts - 1);
   await db.jobQueue.updateMany({
-    where: { jobId, status: "processing" },
+    where: { jobId, status: "processing", lockedBy: workerId },
     data: {
       status: "pending",
       lockedAt: null,

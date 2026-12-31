@@ -409,8 +409,14 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     await processOtpVerifiedJob(queuedJob);
     // Reset the job (simulating a retry — e.g. transient failure recovery).
     await resetToProcessing(row.id);
-    // Second processing run with the same otpCodeId.
-    await processOtpVerifiedJob(queuedJob);
+    // Second processing run with the same otpCodeId. In production the worker
+    // always processes the job it FRESHLY claimed (claimJobs returns the
+    // current row incl. its new lockedBy) — so re-read the job after the
+    // reset instead of reusing the stale pre-reset object.
+    const freshJob = (await db.jobQueue.findUniqueOrThrow({
+      where: { id: row.id },
+    })) as unknown as QueuedJob;
+    await processOtpVerifiedJob(freshJob);
 
     const contact = await db.contact.findUnique({
       where: { userId_email: { userId: userA, email } },
@@ -708,8 +714,14 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     // Simulate retry: reset job back to processing.
     await resetToProcessing(row.id);
 
-    // Second processing — replay (no new send, no quota consumption).
-    await processOtpVerifiedJob(queuedJob);
+    // Second processing — replay (no new send, no quota consumption). In
+    // production the worker always processes the job it FRESHLY claimed
+    // (claimJobs returns the current row incl. its new lockedBy) — so re-read
+    // the job after the reset instead of reusing the stale pre-reset object.
+    const freshJob = (await db.jobQueue.findUniqueOrThrow({
+      where: { id: row.id },
+    })) as unknown as QueuedJob;
+    await processOtpVerifiedJob(freshJob);
 
     // Exactly 2 calls to sendTransactionalEmail — one per job invocation.
     expect(vi.mocked(sendTransactionalEmail)).toHaveBeenCalledTimes(2);

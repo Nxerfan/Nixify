@@ -458,3 +458,43 @@ describe("isValidIdempotencyKey", () => {
     expect(isValidIdempotencyKey("a".repeat(IDEMPOTENCY_KEY_MAX + 1))).toBe(false);
   });
 });
+
+// ---- environment scoping (audited fix) -------------------------------------
+
+describe("fingerprint environment scoping", () => {
+  const base = {
+    to: "user@example.com",
+    templateSlug: "welcome",
+    variables: { name: "Alice" },
+  };
+
+  it("includes the environment in the canonical form — dev vs live differ", () => {
+    expect(canonicalizeRequest({ ...base, environment: "development" })).not.toBe(
+      canonicalizeRequest({ ...base, environment: "production" }),
+    );
+  });
+
+  it("same environment → same fingerprint (replay still works)", () => {
+    expect(computeRequestFingerprint({ ...base, environment: "production" })).toBe(
+      computeRequestFingerprint({
+        to: "User@Example.com",
+        templateSlug: "welcome",
+        variables: { name: "Alice" },
+        environment: "production",
+      }),
+    );
+  });
+
+  it("omitted environment (dashboard sends) differs from an explicit one", () => {
+    expect(computeRequestFingerprint(base)).not.toBe(
+      computeRequestFingerprint({ ...base, environment: "production" }),
+    );
+  });
+
+  it("null and undefined environments canonicalize identically", () => {
+    expect(canonicalizeRequest(base)).toBe(canonicalizeRequest({ ...base, environment: undefined }));
+    expect(canonicalizeRequest({ ...base, environment: null })).toBe(
+      canonicalizeRequest({ ...base, environment: undefined }),
+    );
+  });
+});
