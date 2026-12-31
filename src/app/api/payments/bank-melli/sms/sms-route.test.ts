@@ -157,3 +157,37 @@ describe("SMS webhook route", () => {
     expect(processIncomingBankSmsMock).not.toHaveBeenCalled();
   });
 });
+
+import { readFileSync } from "fs";
+import { resolve } from "path";
+
+describe("SMS webhook route — reference REQUIRED (strict recheck item 8)", () => {
+  beforeEach(() => {
+    for (const k of ["BANK_MELLI_PAYMENTS_ENABLED", "BANK_MELLI_CARD_NUMBER", "SMS_WEBHOOK_SECRET", "BANK_MELLI_PRICES_MINOR"]) {
+      delete process.env[k];
+    }
+    vi.stubEnv("NODE_ENV", "test");
+    rateLimitMock.mockReset();
+    rateLimitMock.mockResolvedValue({ allowed: true, count: 1, limit: 20, retryAfterSeconds: 0 });
+    process.env.OTP_PEPPER = process.env.OTP_PEPPER ?? "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production";
+    process.env.JWT_SECRET = process.env.JWT_SECRET ?? "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production";
+    processIncomingBankSmsMock.mockReset();
+    enable();
+  });
+
+  it("a body WITHOUT a reference is rejected 400 — a credit that cannot be deduped is never attempted", async () => {
+    const res = await POST(
+      makeReq({ Authorization: `Bearer ${SECRET}` }, { amountMinor: 200123 }),
+    );
+    expect(res.status).toBe(400);
+    expect(processIncomingBankSmsMock).not.toHaveBeenCalled();
+  });
+
+  it("an EMPTY reference is rejected 400", async () => {
+    const res = await POST(
+      makeReq({ Authorization: `Bearer ${SECRET}` }, { amountMinor: 200123, reference: "" }),
+    );
+    expect(res.status).toBe(400);
+    expect(processIncomingBankSmsMock).not.toHaveBeenCalled();
+  });
+});

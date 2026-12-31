@@ -32,6 +32,16 @@ export async function POST(
   const adminId = Number(admin.sub);
   const result = await confirmCardPayment(paymentId, adminId);
   if (!result.ok) {
+    // STRICT-RECHECK ITEM 9: a payment whose plan cannot be applied (outside
+    // the creditable set) fails closed — it stays `matched` for out-of-band
+    // resolution and can NEVER settle without applying a plan.
+    if (result.error === "invalid_plan") {
+      return apiError(
+        ERROR_CODES.VALIDATION_FAILED,
+        "Payment plan cannot be applied. Resolve this payment out of band (refund or adjust).",
+        409,
+      );
+    }
     return apiError(
       ERROR_CODES.VALIDATION_FAILED,
       result.error === "not_found" ? "Payment not found." : "Payment is not awaiting confirmation.",

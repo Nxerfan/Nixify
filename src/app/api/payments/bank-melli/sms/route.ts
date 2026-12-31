@@ -21,7 +21,11 @@ export const dynamic = "force-dynamic";
  * secret brute-force. Only the sanitized alphanumeric reference + the parsed
  * amount are ever persisted; the raw SMS body is NEVER stored or logged.
  *
- * Body: { amountMinor: number, reference?: string }
+ * Body: { amountMinor: number, reference: string }
+ *
+ * The bank reference is REQUIRED (strict recheck item 8): without one an
+ * incoming SMS cannot be deduped, so it is refused (400) rather than
+ * matched — a credit that cannot be made exactly-once must never be applied.
  *
  * Feature flag OFF → 404.
  */
@@ -29,7 +33,7 @@ const smsSchema = z.object({
   // Max total = price cap (2_000_000_000) + max suffix (999), rounded up —
   // an operator pricing at the cap must not create un-matchable payments.
   amountMinor: z.number().int().min(1).max(2_100_000_000),
-  reference: z.string().max(128).optional(),
+  reference: z.string().min(1).max(128),
 });
 
 /** Webhook brute-force guard: 20 attempts per IP per minute. */
