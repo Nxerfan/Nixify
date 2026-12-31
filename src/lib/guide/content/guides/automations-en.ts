@@ -212,7 +212,7 @@ export const automationsEn: AutomationsGuideContent = {
     },
     {
       title: "Welcome email didn't arrive after an OTP verification",
-      body: "Check three things, in order: (1) the status strip shows emerald \"Active\" (not amber \"Enabled — no template\" or muted \"Paused\"); (2) the contact's email is in your Sent Emails page with a delivered status; (3) the contact isn't on the Suppressions list (a suppressed contact won't receive transactional emails). If all three are fine, check the contact's record — if their OTP verification came back as failed/expired, the automation didn't fire.",
+      body: "Check three things, in order: (1) the status strip shows emerald \"Active\" (not amber \"Enabled — no template\" or muted \"Paused\"); (2) the contact's email is in your Sent Emails page with a delivered status; (3) the contact isn't on the Suppressions list (a suppressed contact won't receive the marketing welcome email — every active suppression reason blocks marketing automation mail). If all three are fine, check the contact's record — if their OTP verification came back as failed/expired, the automation didn't fire.",
     },
   ],
   checklist: [

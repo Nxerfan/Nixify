@@ -89,7 +89,7 @@ export const suppressionsEn: SuppressionsGuideContent = {
         {
           id: "createSuppression",
           caption:
-            "Click \"Suppress email\" to add a manual suppression. The dialog takes only an email — reason defaults to manual. Saving writes a SuppressionEntry; it does NOT unsubscribe the contact. Existing transactional messages are unaffected.",
+            "Click \"Suppress email\" to add a manual suppression. The dialog takes only an email — reason defaults to manual. Saving writes a SuppressionEntry; it does NOT unsubscribe the contact. Manual suppression blocks future marketing sends (broadcasts + marketing automation); transactional service mail and OTP mail are not blocked by a manual suppression (only hard-bounce and complaint suppressions also block transactional sends).",
           duration: 7500,
           scene: "createSuppression",
           typedText: "spammer@example.com",
@@ -324,7 +324,7 @@ export const suppressionsEn: SuppressionsGuideContent = {
     addDialog: {
       title: "Add manual suppression",
       description:
-        "Suppress an email from marketing. The contact matching this email (if any) will also be unsubscribed. Existing transactional messages are not affected.",
+        "Suppress an email from marketing. The contact matching this email (if any) will also be unsubscribed. Manual suppression blocks future marketing sends (broadcasts + marketing automation); transactional service mail is not blocked by a manual suppression (only hard-bounce and complaint suppressions also block transactional sends). OTP mail is never blocked.",
       emailLabel: "Email",
       emailPlaceholder: "user@example.com",
       cancel: "Cancel",

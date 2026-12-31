@@ -1495,6 +1495,33 @@ export async function getMarketingEligibility(
 }
 
 /**
+ * Active-suppression lookup by email, independent of Contact existence.
+ *
+ * Used by the transactional messaging pipeline to enforce suppression BEFORE
+ * any provider call. Returns the active suppression reason when one exists:
+ *   - "hard_bounce" / "complaint" → provider-driven (deliverability ingest)
+ *   - "unsubscribe" / "manual"   → user/operator-driven
+ *
+ * The caller decides which reasons block which mail class (see
+ * sendTransactionalEmail — service mail is blocked only for deliverability
+ * reasons; marketing mail is blocked for every active reason).
+ */
+export async function getActiveSuppressionByEmail(
+  userId: number,
+  email: string,
+): Promise<{ active: boolean; reason: SuppressionReason | null }> {
+  const normalized = normalizeEmail(email);
+  const entry = await db.suppressionEntry.findUnique({
+    where: { userId_email: { userId, email: normalized } },
+    select: { active: true, reason: true },
+  });
+  if (!entry || !entry.active) {
+    return { active: false, reason: null };
+  }
+  return { active: true, reason: entry.reason as SuppressionReason };
+}
+
+/**
  * Eligibility check by email (used by future Broadcast sending).
  */
 export async function getMarketingEligibilityByEmail(

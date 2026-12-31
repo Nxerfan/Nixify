@@ -230,7 +230,7 @@ export const emailsEn: EmailsGuideContent = {
     },
     {
       title: "Plan for the webhook-capable provider upgrade",
-      body: "If you need true inbox-delivery confirmation (delivered status), you need a webhook-capable provider. SMTP cannot report back. The Deliverability service is built to ingest webhook events via ingestProviderEvent — switching to an ESP that posts back delivered/bounced/complained events will surface those states automatically. The infrastructure exists; only the provider integration is the gap.",
+      body: "If you need true inbox-delivery confirmation (delivered status), you need a webhook-capable provider. Raw SMTP cannot report back asynchronously — but the platform already records synchronous 5xx rejections as hard bounces (with automatic suppression), and an operator-run relay can feed ESP delivered/bounced/complained events into POST /api/internal/deliverability/provider-events (CRON_SECRET-authenticated). Switching to an ESP that posts back events and wiring the relay surfaces those states automatically.",
     },
   ],
   troubleshooting: [

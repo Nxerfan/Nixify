@@ -28,9 +28,18 @@ import { loadSmtpConfig, assertSmtpConfig } from "@/lib/messaging/providers/serv
  *
  * Every outgoing message includes:
  *   - Reply-To (defaults to SMTP_USER)
- *   - List-Unsubscribe (mailto one-click)
  *   - Auto-Submitted: auto-generated (RFC 3834)
  *   - X-Auto-Response-Suppress: All
+ *
+ * List-Unsubscribe headers are NOT set by default. RFC 8058's one-click
+ * (`List-Unsubscribe-Post: List-Unsubscribe=One-Click`) requires an https:
+ * URL — a mailto-only value paired with One-Click is invalid and mail clients
+ * will never POST it. Per-recipient https one-click unsubscribe headers are
+ * added ONLY by marketing sends (broadcast dispatch passes explicit
+ * List-Unsubscribe + List-Unsubscribe-Post headers per recipient; marketing
+ * automation mail embeds the unsubscribe link in the system footer). OTP and
+ * service/transactional mail are not list mail — they carry no unsubscribe
+ * headers at all.
  *
  * When DKIM_DOMAIN / DKIM_SELECTOR / DKIM_PRIVATE_KEY are set, messages are
  * DKIM-signed.
@@ -84,11 +93,15 @@ export class SmtpMailTransport implements MailTransport, MailSender {
         ? { to: arg, subject: subject ?? "", text: text ?? "", html: html ?? "" }
         : arg;
 
+    // Non-marketing default headers. List-Unsubscribe is deliberately NOT
+    // included here: the default mail classes are OTP and service/transactional
+    // mail (not list mail), and a mailto: URL combined with RFC 8058
+    // List-Unsubscribe-Post would be an invalid one-click pair. Marketing
+    // sends (broadcast dispatch, marketing automation) provide their own
+    // per-recipient https unsubscribe headers/links.
     const defaultHeaders = {
       "Auto-Submitted": "auto-generated",
       "X-Auto-Response-Suppress": "All",
-      "List-Unsubscribe": `<mailto:${extractEmail(this.config.replyTo ?? this.config.from)}?subject=unsubscribe>`,
-      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
     };
     const mailOptions: nodemailer.SendMailOptions = {
       from: this.config.from,
@@ -221,8 +234,5 @@ export function __resetMailTransportCacheForTests() {
 }
 
 // ---- Helpers ---------------------------------------------------------------
-
-function extractEmail(fromField: string): string {
-  const m = fromField.match(/<([^>]+)>/);
-  return m ? m[1] : fromField.trim();
-}
+// (extractEmail was removed with the default mailto List-Unsubscribe header —
+// no remaining call sites.)

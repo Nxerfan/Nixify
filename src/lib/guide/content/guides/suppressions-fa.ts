@@ -77,7 +77,7 @@ export const suppressionsFa: SuppressionsGuideContent = {
         {
           id: "createSuppression",
           caption:
-            "برای افزودن یک عدم‌ارسال دستی، «Suppress email» را بزنید. دیالوگ فقط یک ایمیل می‌گیرد — reason پیش‌فرض manual است. ذخیره یک SuppressionEntry می‌نویسد و مخاطب را لغو اشتراک نمی‌کند. پیام‌های تراکنشی موجود تحت تأثیر قرار نمی‌گیرند.",
+            "برای افزودن یک عدم‌ارسال دستی، «Suppress email» را بزنید. دیالوگ فقط یک ایمیل می‌گیرد — reason پیش‌فرض manual است. ذخیره یک SuppressionEntry می‌نویسد و مخاطب را لغو اشتراک نمی‌کند. سرکوب دستی ارسال‌های بازاریابی آینده (broadcasts + اتوماسیون بازاریابی) را مسدود می‌کند؛ پیام تراکنشی و ایمیل OTP با سرکوب دستی مسدود نمی‌شوند (فقط سرکوب‌های hard-bounce و complaint پیام‌های تراکنشی را هم مسدود می‌کنند).",
           duration: 7500,
           scene: "createSuppression",
           typedText: "spammer@example.com",
@@ -312,7 +312,7 @@ export const suppressionsFa: SuppressionsGuideContent = {
     addDialog: {
       title: "افزودن عدم‌ارسال دستی",
       description:
-        "یک ایمیل را از بازاریابی suppress کنید. مخاطب منطبق بر این ایمیل (در صورت وجود) نیز لغو اشتراک خواهد شد. پیام‌های تراکنشی موجود تحت تأثیر قرار نمی‌گیرند.",
+        "یک ایمیل را از بازاریابی suppress کنید. مخاطب منطبق بر این ایمیل (در صورت وجود) نیز لغو اشتراک خواهد شد. سرکوب دستی ارسال‌های بازاریابی آینده (broadcasts + اتوماسیون بازاریابی) را مسدود می‌کند؛ پیام تراکنشی با سرکوب دستی مسدود نمی‌شود (فقط سرکوب‌های hard-bounce و complaint پیام‌های تراکنشی را هم مسدود می‌کنند). ایمیل OTP هرگز مسدود نمی‌شود.",
       emailLabel: "ایمیل",
       emailPlaceholder: "user@example.com",
       cancel: "انصراف",
