@@ -54,6 +54,9 @@ model User {
   // bumps the DB version above 0.
   sessionVersion Int @default(0)
 
+  // ---- Bank Melli card-to-card payments (flag OFF by default) ----
+  cardPayments CardPayment[]
+
   // ---- Contacts (Phase 1) ----
   contacts           Contact[]
   broadcasts         Broadcast[]
@@ -1399,4 +1402,54 @@ model OnboardingProgress {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+// ─── Bank Melli card-to-card SMS payments ─────────────────────────────────────
+//
+// Iran-specific manual payment flow (feature flag OFF by default):
+//   1. User requests a plan purchase → a CardPayment row is created with a
+//      UNIQUE total amount (plan price with a random 3-digit suffix so an
+//      incoming Bank SMS can be matched to exactly one payment).
+//   2. The user transfers that EXACT amount to the merchant Bank Melli card.
+//   3. An authenticated SMS webhook receives the bank notification and
+//      atomically transitions the payment pending → matched.
+//   4. An admin reviews the matched payment (manual receipt review) and
+//      confirms (applies the plan) or rejects it.
+//
+// Invariants:
+//   - At most ONE active (pending) payment per user (cooldown after expiry).
+//   - totalAmountMinor is unique among PENDING payments (partial unique index
+//     in the migration SQL — enforced by the DB, retried in the lib).
+//   - The SMS body is NEVER stored — only a bounded alphanumeric reference.
+//   - All endpoints fail closed when BANK_MELLI_PAYMENTS_ENABLED != "true".
+model CardPayment {
+  id            Int        @id @default(autoincrement())
+  userId        Int
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Plan being purchased ("PRO" | "MAX") + billing interval ("monthly" | "yearly").
+  plan          String
+  interval      String
+  // Operator-configured plan price (minor units, e.g. toman) — the base the
+  // suffix is appended to. Recorded per-payment so later price changes never
+  // rewrite history.
+  baseAmountMinor   Int
+  // Random 3-digit suffix (100–999) making the total unique among pendings.
+  suffixMinor       Int
+  // The EXACT amount the user must transfer (base with last 3 digits = suffix).
+  totalAmountMinor  Int
+  // pending → matched (SMS received) → confirmed | rejected ; pending → expired
+  status        String     @default("pending")
+  expiresAt     DateTime
+  matchedAt     DateTime?
+  // Bounded alphanumeric SMS reference (delivery id from the SMS provider).
+  // NEVER the raw SMS body (may contain PII).
+  smsReference  String?
+  confirmedAt   DateTime?
+  rejectedAt    DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@index([status, totalAmountMinor])
+  @@index([userId, status])
+  @@index([expiresAt])
 }
