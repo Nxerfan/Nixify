@@ -3,7 +3,8 @@
  *
  * AUDIT-GRADE FACTUAL ACCURACY (re-verified this pass):
  *   Every statement here was verified against:
- *     - src/app/dashboard/emails/page.tsx                       (placeholder UI)
+ *     - src/app/dashboard/deliveries/page.tsx                   (real UI, wired to the API)
+ *     - src/app/dashboard/emails/page.tsx                       (redirect to /dashboard/deliveries)
  *     - src/app/api/dashboard/deliveries/route.ts                (list endpoint)
  *     - src/app/api/dashboard/deliveries/[deliveryId]/route.ts   (detail endpoint)
  *     - src/lib/deliverability/service.ts                       (state machine + never-regress)
@@ -11,12 +12,11 @@
  *     - src/i18n/en.ts                                          (dashboard.emails.* labels)
  *
  * Specifically:
- *   - The real Emails page is a 31-line PLACEHOLDER. It renders a header
- *     (emerald Mail icon tile + "Sent Emails" + subtitle) and ONE empty-
- *     state card with the text "No emails sent yet. Send your first OTP
- *     from the Playground." It does NOT fetch from /api/dashboard/deliveries.
- *   - The Deliverability backend IS real and shipped (Phase 11). The page
- *     just hasn't been wired to it.
+ *   - The Deliveries page (/dashboard/deliveries, linked from the sidebar
+ *     as "Deliveries") is REAL: it fetches GET /api/dashboard/deliveries and
+ *     renders the rows with status badges + every filter the API supports
+ *     (sourceType, status, provider) + pagination. The old /dashboard/emails
+ *     placeholder now redirects there.
  *   - GET /api/dashboard/deliveries returns paginated EmailDelivery rows.
  *     Filters (all optional, query params): sourceType (broadcast |
  *     transactional | otp), status (queued | provider_accepted | delivered
@@ -77,9 +77,8 @@
  *
  * This dictionary ALSO contains:
  *   - stage: human-facing copy for the simulated EmailsStage product UI
- *     (which mirrors the real placeholder honestly, plus a labeled
- *     "concept preview" of what the page is meant to visualize once it's
- *     wired to the deliverability API)
+ *     (a labeled ILLUSTRATION of the real /dashboard/deliveries page, which
+ *     is wired to the deliverability API)
  *   - creative: copy for the four creative sections (Email lifecycle, Status
  *     interpretation, Delivery timeline, Failed-email troubleshooting)
  * Both are typed via the shared EmailsGuideContent interface so the render
@@ -95,10 +94,10 @@ export const emailsEn: EmailsGuideContent = {
   stepCount: 6,
   durationMin: 5,
   category: "messaging",
-  dashboardRoute: "/dashboard/emails",
+  dashboardRoute: "/dashboard/deliveries",
   title: "Sent Emails",
   description:
-    "Track every email Nixify has delivered on your behalf — sent, delivered, deferred, bounced, complained, rejected, failed, and the recovery case unknown. The dashboard page is a placeholder today; this guide teaches the concept of email delivery tracking honestly.",
+    "Track every email Nixify has delivered on your behalf — sent, delivered, deferred, bounced, complained, rejected, failed, and the recovery case unknown. The Deliveries page is live and wired to the real deliveries API.",
   chapters: [
     {
       id: "intro",
@@ -107,14 +106,14 @@ export const emailsEn: EmailsGuideContent = {
         {
           id: "emailsOverview",
           caption:
-            "Here is the real Sent Emails page today. It's a 31-line placeholder — a header with an emerald Mail icon and the subtitle \"Track every email Nixify has delivered on your behalf,\" plus one centered empty-state card: \"No emails sent yet. Send your first OTP from the Playground.\" There is no list, no filters, no status badges. The page does not fetch from the deliveries API yet.",
+            "Here is the real Deliveries page (/dashboard/deliveries, linked from the sidebar). It fetches GET /api/dashboard/deliveries — your authenticated, tenant-scoped delivery rows — and renders them in a table with color-coded status badges. The old /dashboard/emails placeholder now redirects here.",
           duration: 7500,
           scene: "emailsOverview",
         },
         {
           id: "conceptPreview",
           caption:
-            "Behind the placeholder, the deliverability backend is real and shipped. Once the page is wired to GET /api/dashboard/deliveries, it would list every EmailDelivery row Nixify has processed for you — recipient, subject, source, status badge, error code, created time. This scene is a concept preview, not the live UI today — labeled clearly so you know what's real and what's a teaching aid.",
+            "Every row comes straight from the deliverability state machine: source (broadcast or transactional), provider, provider message id, current status, last error code, and created time. Use the source, status, and provider filters — they map one-to-one to the API query parameters — and page through with the pager at the bottom.",
           duration: 8000,
           scene: "conceptPreview",
         },
@@ -151,8 +150,8 @@ export const emailsEn: EmailsGuideContent = {
   ],
   writtenSteps: [
     {
-      title: "Read the placeholder honestly",
-      body: "The Sent Emails page today is a 31-line placeholder. It renders a header (emerald Mail icon tile + \"Sent Emails\" + the subtitle \"Track every email Nixify has delivered on your behalf.\") and one centered empty-state card: \"No emails sent yet. Send your first OTP from the Playground.\" The page does not call /api/dashboard/deliveries. There is no list, no filters, no status badge. Anything that looks like a list in this guide is a concept preview — explicitly labeled — for what the page is meant to visualize once the placeholder is replaced.",
+      title: "Read the real Deliveries page",
+      body: "The Deliveries page (/dashboard/deliveries, sidebar → Deliveries) is wired to GET /api/dashboard/deliveries. It renders a table of your delivery rows — status badge, source, provider, provider message id, last error code, created time — with the source, status, and provider filters and pagination. The old /dashboard/emails placeholder URL now redirects here, so old links keep working.",
     },
     {
       title: "Understand what the deliverability backend already provides",
@@ -177,8 +176,8 @@ export const emailsEn: EmailsGuideContent = {
   ],
   whyWhen: [
     {
-      title: "Why the page is a placeholder today",
-      body: "The deliverability backend shipped in Phase 11 as a correctness-critical foundation: the EmailDelivery state machine, the immutable event history, the suppression integration. The dashboard page that surfaces that data to users is the next layer — and it hasn't been wired yet. Rather than ship a half-built UI that misleads, the placeholder honestly says \"No emails sent yet\" until the full UI is ready. The backend is production-grade; the visualization is the gap.",
+      title: "Why the page exists (and why it replaced a placeholder)",
+      body: "The deliverability backend shipped in Phase 11 as a correctness-critical foundation: the EmailDelivery state machine, the immutable event history, the suppression integration. The dashboard page that surfaces that data used to be an honest placeholder — \"No emails sent yet\" — until the full UI was ready. It now lists, filters, and paginates the real delivery rows, so delivery forensics no longer requires calling the API by hand.",
     },
     {
       title: "Why SMTP deliveries stay in provider_accepted",
@@ -189,14 +188,14 @@ export const emailsEn: EmailsGuideContent = {
       body: "Webhook delivery is inherently unreliable: events can arrive out of order, be delivered multiple times, or be delayed by minutes or hours. Storing every event ever seen (deduped by provider + providerEventId) means the event log is a faithful record of what the provider told you, in the order the provider said it happened (by occurredAt). A delayed \"delivered\" event arriving after a \"complained\" event MUST NOT silently hide the complaint — compliance-aware: complaints win. The immutable history is the audit trail.",
     },
     {
-      title: "When to consult Sent Emails vs Suppressions",
-      body: "Sent Emails (once it ships) is for delivery-level forensics: did the message leave Nixify, did the provider accept it, did the provider report back, what was the last event. Suppressions is for recipient-level decisions: which addresses are blocked, why, and whether the block is liftable. A hard bounce or complaint will appear in BOTH — the Sent Emails row will show status=bounced/complained and a suppression pill, and the Suppressions list will have a new entry with reason=hard_bounce/complaint. Use Sent Emails to investigate; use Suppressions to act.",
+      title: "When to consult Deliveries vs Suppressions",
+      body: "Deliveries is for delivery-level forensics: did the message leave Nixify, did the provider accept it, did the provider report back, what was the last event. Suppressions is for recipient-level decisions: which addresses are blocked, why, and whether the block is liftable. A hard bounce or complaint will appear in BOTH — the Sent Emails row will show status=bounced/complained and a suppression pill, and the Suppressions list will have a new entry with reason=hard_bounce/complaint. Use Sent Emails to investigate; use Suppressions to act.",
     },
   ],
   mistakes: [
     {
-      title: "Assuming the page shows real data today",
-      body: "It does not. The current page is a placeholder. If you load /dashboard/emails right now, you'll see the header and one empty-state card. There is no list, no status badge, no detail drawer. Anything that looks like a list in this guide is a concept preview — the underlying API exists, the page wiring does not. Don't rely on the page for delivery forensics yet; check the API directly or watch the Suppressions list for hard-bounce / complaint side effects.",
+      title: "Confusing the empty state with missing wiring",
+      body: "The Deliveries page is fully wired to the API. If it shows the empty state (\"No deliveries match these filters yet\"), that means exactly that: no rows match the current filters — either nothing has been sent yet or the filters are too narrow. Clear the filters (source/status/provider = All) and refresh before assuming a bug. For hard-bounce/complaint side effects, also watch the Suppressions list.",
     },
     {
       title: "Reading provider_accepted as \"delivered\"",
@@ -217,12 +216,12 @@ export const emailsEn: EmailsGuideContent = {
   ],
   proTips: [
     {
-      title: "Use the API directly for live forensics today",
-      body: "While the page is a placeholder, the deliverability API is fully functional. Hit GET /api/dashboard/deliveries?status=bounced or ?sourceType=broadcast to inspect rows directly. Add &pageSize=50 for a wider view. The response includes deliveryId, currentStatus, lastErrorCode, lastProviderEventAt, and all the per-state timestamps. For deep forensics, GET /api/dashboard/deliveries/{deliveryId} returns the full event history.",
+      title: "Use the API directly for deeper forensics",
+      body: "The page shows the row-level view; the API gives you more. GET /api/dashboard/deliveries?status=bounced or ?sourceType=broadcast with &pageSize=100 for a wider view. The response includes deliveryId, currentStatus, lastErrorCode, lastProviderEventAt, and all the per-state timestamps. For deep forensics, GET /api/dashboard/deliveries/{deliveryId} returns the full event history — the same data the page uses, with the immutable event timeline attached.",
     },
     {
       title: "Filter by status to triage faster",
-      body: "When the page ships, the most useful filter is status=bounced,complained — those are the rows with side effects (suppressions). The next most useful is status=failed and status=unknown — those are the rows where the provider threw, or where DB persistence failed after acceptance. deferred is normal and self-resolving on retry; don't triage it unless it's been stuck for many minutes.",
+      body: "The most useful filter is status=bounced + status=complained — those are the rows with side effects (suppressions). The next most useful is status=failed and status=unknown — those are the rows where the provider threw, or where DB persistence failed after acceptance. deferred is normal and self-resolving on retry; don't triage it unless it's been stuck for many minutes.",
     },
     {
       title: "Cross-reference with Suppressions",
@@ -235,8 +234,8 @@ export const emailsEn: EmailsGuideContent = {
   ],
   troubleshooting: [
     {
-      title: "Page shows the empty-state placeholder",
-      body: "This is expected. The Sent Emails page is a placeholder today. There is no list to load. To inspect real delivery data, use GET /api/dashboard/deliveries directly. The page will be replaced with the real UI in a future phase; this guide teaches the concept so you can use the API today and understand the page when it ships.",
+      title: "Page shows the empty state",
+      body: "The Deliveries page is fully wired — the empty state means exactly what it says: no rows match the current filters. Clear the source/status/provider filters (set them to All) and press Refresh. If it stays empty, nothing has been sent yet: send an OTP from the Playground or a transactional email via POST /api/v1/messages/send, then refresh.",
     },
     {
       title: "API returns 401 unauthorized",
@@ -260,7 +259,7 @@ export const emailsEn: EmailsGuideContent = {
     },
   ],
   checklist: [
-    { label: "Understand the page is a placeholder today — no live list yet" },
+    { label: "Open the Deliveries page (sidebar → Deliveries) and know the filters + pager" },
     { label: "Know the 9 status codes and which are terminal" },
     { label: "Know that provider_accepted ≠ delivered (especially for SMTP)" },
     { label: "Know that only hard bounces + complaints trigger suppression" },
@@ -268,9 +267,9 @@ export const emailsEn: EmailsGuideContent = {
     { label: "Know how to use GET /api/dashboard/deliveries directly for forensics" },
   ],
   whatNext:
-    "Once the Sent Emails page ships, use it to triage by status — start with bounced and complained (those have suppression side effects), then failed and unknown (those need investigation), then deferred (usually self-resolving). Cross-reference with the Suppressions dashboard for per-recipient decisions. For real-time delivery confirmation, plan a migration to a webhook-capable provider so the delivered state becomes visible.",
+    "Use the Deliveries page to triage by status — start with bounced and complained (those have suppression side effects), then failed and unknown (those need investigation), then deferred (usually self-resolving). Cross-reference with the Suppressions dashboard for per-recipient decisions. For real-time delivery confirmation, plan a migration to a webhook-capable provider so the delivered state becomes visible.",
   related: [
-    { label: "Sent Emails dashboard", href: "/dashboard/emails" },
+    { label: "Deliveries dashboard", href: "/dashboard/deliveries" },
     { label: "Broadcasts guide", href: "/guide/broadcasts" },
     { label: "Suppressions guide", href: "/guide/suppressions" },
   ],
@@ -287,17 +286,17 @@ export const emailsEn: EmailsGuideContent = {
     },
 
     placeholder: {
-      body: "No emails sent yet. Send your first OTP from the Playground.",
-      calloutTitle: "Placeholder today",
+      body: "No deliveries match these filters yet. Send an email to see it here.",
+      calloutTitle: "Empty state",
       calloutBody:
-        "This scene mirrors the real /dashboard/emails page exactly as it ships — a 31-line placeholder with one empty-state card. No list, no filters, no API calls. The deliverability backend exists; the page wiring doesn't.",
+        "This mirrors the real /dashboard/deliveries empty state — shown when no rows match the current filters. The live page fetches GET /api/dashboard/deliveries; this stage is a labeled illustration.",
     },
 
     concept: {
-      tag: "Concept preview — not the real UI today",
-      cardTitle: "Sent Emails",
+      tag: "Illustration of the live Deliveries page",
+      cardTitle: "Deliveries",
       cardSubtitle:
-        "What the page would look like once it's wired to GET /api/dashboard/deliveries. Local demo data only — never fetched.",
+        "An illustration of the live /dashboard/deliveries table (real rows come from GET /api/dashboard/deliveries). Guide stage data only.",
       caption:
         "Each row is one EmailDelivery. The status badge drives the row color. Hard bounces and complaints carry a suppression pill — those recipients are also on your Suppressions list.",
     },
@@ -349,10 +348,10 @@ export const emailsEn: EmailsGuideContent = {
     },
 
     eventTimeline: {
-      tag: "Concept preview — not the real UI today",
+      tag: "Illustration — API-level detail view",
       cardTitle: "Delivery detail",
       cardSubtitle:
-        "What the detail drawer would show: the EmailDelivery row + its full immutable EmailDeliveryEvent history, ordered by occurredAt.",
+        "What the detail endpoint returns: the EmailDelivery row + its full immutable EmailDeliveryEvent history, ordered by occurredAt (GET /api/dashboard/deliveries/{deliveryId}).",
       deliveryIdLabel: "Delivery ID",
       recipientLabel: "Recipient",
       statusLabel: "Status",

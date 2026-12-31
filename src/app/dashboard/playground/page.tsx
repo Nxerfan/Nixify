@@ -29,6 +29,7 @@ const ENDPOINTS = [
     method: "POST",
     path: "/api/v1/otp/send",
     template: JSON.stringify({ email: "user@example.com", purpose: "signup" }, null, 2),
+    requiresIdempotencyKey: false,
   },
   {
     id: "verify",
@@ -36,6 +37,7 @@ const ENDPOINTS = [
     method: "POST",
     path: "/api/v1/otp/verify",
     template: JSON.stringify({ email: "user@example.com", code: "123456", purpose: "signup" }, null, 2),
+    requiresIdempotencyKey: false,
   },
   {
     id: "resend",
@@ -43,10 +45,27 @@ const ENDPOINTS = [
     method: "POST",
     path: "/api/v1/otp/resend",
     template: JSON.stringify({ email: "user@example.com", purpose: "signup" }, null, 2),
+    requiresIdempotencyKey: false,
+  },
+  {
+    id: "messages-send",
+    label: "POST /api/v1/messages/send",
+    method: "POST",
+    path: "/api/v1/messages/send",
+    // The messaging API requires an Idempotency-Key header (8-128 chars).
+    // The playground generates a fresh UUID per send — a real key, not a
+    // placeholder — and surfaces it in the UI below.
+    template: JSON.stringify(
+      { to: "user@example.com", template_slug: "welcome", variables: { name: "Alice" } },
+      null,
+      2,
+    ),
+    requiresIdempotencyKey: true,
   },
 ] as const;
 
 type EndpointId = (typeof ENDPOINTS)[number]["id"];
+type Endpoint = (typeof ENDPOINTS)[number];
 const LANGS: { id: Language; label: string }[] = [
   { id: "curl", label: "cURL" },
   { id: "javascript", label: "JavaScript" },
@@ -87,6 +106,10 @@ export default function PlaygroundPage() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [lang, setLang] = useState<Language>("curl");
   const [historySeq, setHistorySeq] = useState(1);
+  // Idempotency-Key for endpoints that require it (messages/send). A fresh
+  // UUID per send — regenerated on each request so re-clicking Send is a NEW
+  // request, exactly like a client retrying with a new key.
+  const [idempotencyKey, setIdempotencyKey] = useState("");
 
   useEffect(() => {
     // Middleware already guards /admin/* — auth is guaranteed. Just render.
@@ -111,12 +134,19 @@ export default function PlaygroundPage() {
       setSending(false);
       return;
     }
+    // Endpoints that require an Idempotency-Key get a fresh UUID for THIS
+    // request (crypto.randomUUID() — browser-native, RFC 4122 v4).
+    const requestIdempotencyKey = endpoint.requiresIdempotencyKey
+      ? (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `pg-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+      : null;
+    if (requestIdempotencyKey) setIdempotencyKey(requestIdempotencyKey);
     try {
       const res = await fetch(endpoint.path, {
         method: endpoint.method,
         headers: {
           "Content-Type": "application/json",
           ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          ...(requestIdempotencyKey ? { "Idempotency-Key": requestIdempotencyKey } : {}),
         },
         body: parsedBody ? JSON.stringify(parsedBody) : undefined,
       });
@@ -169,8 +199,11 @@ export default function PlaygroundPage() {
       apiKey: apiKey || undefined,
       body: parsed,
       language: lang,
+      idempotencyKey: endpoint.requiresIdempotencyKey
+        ? idempotencyKey || undefined
+        : undefined,
     });
-  }, [endpoint, apiKey, body, lang]);
+  }, [endpoint, apiKey, body, lang, idempotencyKey]);
 
   if (!authChecked) {
     return <div className="flex min-h-[60vh] items-center justify-center"><Skeleton className="h-8 w-8 rounded-full" /></div>;
@@ -208,6 +241,19 @@ export default function PlaygroundPage() {
               <Input id="api-key" type="password" placeholder="mg_live_xxxxxxxxxxxxxxxxxxxxxxxx" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="off" />
               <p className="text-xs text-muted-foreground">{t("dashboard.playground.apiKeyHelp").split("API Keys")[0]}<button className="underline hover:text-foreground" onClick={() => router.push("/dashboard/api-keys")}>{t("dashboard.apiKeys.title")}</button>{t("dashboard.playground.apiKeyHelp").split("API Keys")[1]}</p>
             </div>
+            {endpoint.requiresIdempotencyKey && (
+              <div className="space-y-1.5">
+                <Label htmlFor="idem-key">{t("dashboard.playground.idempotencyKey")}</Label>
+                <Input
+                  id="idem-key"
+                  readOnly
+                  dir="ltr"
+                  value={idempotencyKey || t("dashboard.playground.idempotencyKeyPending")}
+                  className="font-mono text-xs"
+                />
+                <p className="text-xs text-muted-foreground">{t("dashboard.playground.idempotencyKeyHelp")}</p>
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="body">{t("dashboard.playground.bodyLabel")}</Label>
               <Textarea id="body" rows={10} value={body} onChange={(e) => setBody(e.target.value)} dir="ltr" className="font-mono text-xs" spellCheck={false} />
@@ -292,6 +338,34 @@ export default function PlaygroundPage() {
               </TabsContent>
             ))}
           </Tabs>
+        </CardContent>
+      </Card>
+
+      {/* Coverage — explicit, no silent omissions */}
+      <Card className="mt-6">
+        <CardHeader>
+          <CardTitle>{t("dashboard.playground.coverageTitle")}</CardTitle>
+          <CardDescription>{t("dashboard.playground.coverageDescription")}</CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4 sm:grid-cols-2">
+          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-4">
+            <p className="mb-2 text-sm font-medium">{t("dashboard.playground.coverageSupported")}</p>
+            <ul className="list-inside list-disc space-y-1 text-xs text-muted-foreground">
+              <li dir="ltr">{t("dashboard.playground.coverageOtpSend")}</li>
+              <li dir="ltr">{t("dashboard.playground.coverageOtpVerify")}</li>
+              <li dir="ltr">{t("dashboard.playground.coverageOtpResend")}</li>
+              <li dir="ltr">{t("dashboard.playground.coverageMessagesSend")}</li>
+            </ul>
+          </div>
+          <div className="rounded-lg border border-border/60 bg-muted/30 p-4">
+            <p className="mb-2 text-sm font-medium">{t("dashboard.playground.coverageNotSupported")}</p>
+            <ul className="list-inside list-disc space-y-1 text-xs text-muted-foreground">
+              <li>{t("dashboard.playground.coverageNoBroadcasts")}</li>
+              <li>{t("dashboard.playground.coverageNoImports")}</li>
+              <li>{t("dashboard.playground.coverageNoDestructive")}</li>
+            </ul>
+            <p className="mt-2 text-xs text-muted-foreground">{t("dashboard.playground.coverageUseDocsHint")}</p>
+          </div>
         </CardContent>
       </Card>
 

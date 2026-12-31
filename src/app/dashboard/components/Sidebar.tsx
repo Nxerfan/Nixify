@@ -66,7 +66,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: "dashboard.nav.analytics", icon: BarChart3, href: "/dashboard/analytics", group: "main" },
 
   // Content — email, contacts, broadcasts
-  { key: "dashboard.nav.emails", icon: Mail, href: "/dashboard/emails", group: "content" },
+  { key: "dashboard.nav.deliveries", icon: Mail, href: "/dashboard/deliveries", group: "content" },
   { key: "dashboard.nav.contacts", icon: Users, href: "/dashboard/contacts", group: "content" },
   { key: "dashboard.nav.suppressions", icon: ShieldOff, href: "/dashboard/suppressions", group: "content" },
   { key: "dashboard.nav.broadcasts", icon: Megaphone, href: "/dashboard/broadcasts", group: "content" },
