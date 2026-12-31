@@ -10,7 +10,9 @@
  *   - `prisma db push` / `migrate reset` / `migrate dev` are forbidden as
  *     production commands (guarded + not in the CD/deploy path);
  *   - production deploy never auto-seeds;
- *   - the CD migration command is `prisma migrate deploy`;
+ *   - production migrations run INSIDE the Vercel production build via
+ *     scripts/migrate-production.mjs (`prisma migrate deploy`, gated on
+ *     VERCEL_ENV=production, fail-closed) — cd.yml is verification-only;
  *   - DEPLOY.md does not instruct production `db push` or claim nonexistent
  *     cron jobs;
  *   - canonical production examples use `https://nixify.ir`.
@@ -158,83 +160,76 @@ describe("production deployment safety", () => {
       expect(hits, `cd.yml must not run migrate reset — found: ${JSON.stringify(hits)}`).toEqual([]);
     });
 
-    it("migrate job runs before deploy (needs: migrate)", () => {
-      expect(cd).toMatch(/needs:\s*\[migrate\]/);
+    it("no longer runs migrations itself — they run inside the Vercel production build", () => {
+      // The old migrate/deploy jobs required GitHub secrets that cannot
+      // exist (the production DATABASE_URL is a write-only Vercel secret;
+      // no Vercel-CLI token is configured). Migrations now run inside the
+      // Vercel production build, before `next build`.
+      expect(cd, "cd.yml must not define a migrate job").not.toMatch(/^\s+migrate:/m);
+      expect(cd, "cd.yml must not define a Vercel CLI deploy job").not.toMatch(/Deploy to Vercel/);
+      expect(cd, "cd.yml must not reference the unpopulatable DB secret at all").not.toContain("PRODUCTION_DATABASE_URL");
+      expect(cd, "cd.yml must not reference a Vercel CLI token secret").not.toContain("secrets.VERCEL_TOKEN");
+      expect(cd, "cd.yml must not use the Vercel CLI").not.toMatch(/bun add -g vercel|vercel deploy|vercel build/);
     });
 
-    it("FAILS CLOSED when PRODUCTION_DATABASE_URL is absent (exit 1, not skip+continue)", () => {
-      // The old behavior (skip + ::warning:: + migrate job succeeds + deploy
-      // proceeds) was a production-safety blocker. The new behavior must FAIL
-      // the migrate job so the deploy job cannot run.
-      expect(cd, "must reference PRODUCTION_DATABASE_URL").toMatch(/PRODUCTION_DATABASE_URL/);
-      // The fail-closed check must exit non-zero when the secret is absent.
-      const checkBlock = cd.split("Fail closed if PRODUCTION_DATABASE_URL is absent")[1] ?? "";
-      expect(checkBlock, "must inspect the env var, not the GitHub expression").toMatch(/\$\{PRODUCTION_DATABASE_URL:-\}/);
-      expect(checkBlock, "must exit 1 on absent secret").toMatch(/exit 1/);
-      expect(checkBlock, "must emit a ::error:: (not a ::warning::)").toMatch(/::error::/);
-      // The old skip+warning behavior must NOT remain.
-      expect(cd, "must NOT keep the old skip+warning fallback").not.toMatch(/::warning::PRODUCTION_DATABASE_URL secret is not set — skipping/);
-      // The guarded `if: steps.has_db_secret.outputs.has_secret == 'true'`
-      // conditionals that allowed fall-through must be gone.
-      expect(cd, "must NOT gate migration steps on a has_secret output (that allowed fall-through)").not.toMatch(/if:\s*steps\.has_db_secret/);
+    it("is verification-only: polls the Vercel production deployment to a terminal state", () => {
+      // The Vercel Git integration creates a GitHub Deployment (environment
+      // "Production") per push; CD must require it to become READY. NOTE:
+      // the Deployments API ignores its ?sha= query parameter (verified
+      // empirically), so CD must match the SHA client-side.
+      expect(cd).toMatch(/deployments\?environment=Production/);
+      expect(cd, "must match the deployment SHA client-side").toMatch(/select\(\.sha == /);
+      expect(cd, "READY must be required for success").toMatch(/index\("success"\)/);
+      expect(cd, "a failed production deployment must FAIL CD").toMatch(/index\("failure"\)/);
     });
 
-    it("deploy job cannot proceed after missing migration credentials (needs: migrate)", () => {
-      // The deploy job depends on `migrate`. If the migrate job fails (e.g.
-      // missing secret → exit 1), the deploy job is blocked.
-      const deployBlock = cd.split("name: Deploy to Vercel")[1] ?? "";
-      expect(deployBlock, "deploy job must need: [migrate]").toMatch(/needs:\s*\[migrate\]/);
+    it("runs migrations inside the production build via the gated runner (before next build)", () => {
+      const pkg = JSON.parse(read("package.json")) as { scripts?: Record<string, string> };
+      const build = pkg.scripts?.build ?? "";
+      const migrateAt = build.indexOf("node scripts/migrate-production.mjs");
+      const nextAt = build.indexOf("next build");
+      expect(migrateAt, "build script must run the migration runner").toBeGreaterThanOrEqual(0);
+      expect(nextAt, "build script must run next build AFTER the runner").toBeGreaterThan(migrateAt);
+      // The raw migration command must NOT be inlined into the build
+      // command — the runner gates it on VERCEL_ENV=production so local/CI/
+      // preview builds never migrate.
+      expect(build).not.toContain("migrate deploy");
     });
 
-    it("migration failure blocks deploy (no `if: always()` on deploy, no `if: success()` fallback)", () => {
-      // The deploy job must run only when migrate succeeded. GitHub Actions
-      // default is `if: success()` (skips if a needed job failed), but we assert
-      // the deploy job does NOT override that with `if: always()`.
-      const deployBlock = cd.split("name: Deploy to Vercel")[1] ?? "";
-      expect(deployBlock, "deploy must NOT use if: always()").not.toMatch(/if:\s*always\(\)/);
+    it("the build-time migration runner fails closed on a missing production DATABASE_URL", () => {
+      // Equivalent safety property to the old CD fail-closed gate, moved
+      // into the build: a production build without a migration credential
+      // exits non-zero BEFORE `next build`, so no deployment can ship with
+      // unapplied migrations. (Behavioral matrix: scripts/migrate-production.test.mjs.)
+      const runner = read("scripts/migrate-production.mjs");
+      expect(runner).toContain('VERCEL_ENV === "production"');
+      expect(runner).toMatch(/database_url_missing/);
+      expect(runner).toMatch(/FAIL CLOSED — DATABASE_URL is not set/);
+      expect(runner).toMatch(/return 1/);
     });
 
-    it("DB secret is passed through `env:`, NOT interpolated into shell source", () => {
-      // The production DB secret must NEVER appear inside a `run:` block's shell
-      // command text via ${{ secrets.PRODUCTION_DATABASE_URL }}. It must be
-      // passed through the step `env:` map and inspected as an environment
-      // variable.
-      //
-      // Walk the YAML line by line, tracking context:
-      //   - inside an `env:` block (indented under `env:`) → ${{ secrets.* }} is ALLOWED
-      //   - inside a `run:` block scalar (shell command) → ${{ secrets.* }} is FORBIDDEN
+    it("interpolates NO repository secrets into run shell commands (GITHUB_TOKEN via env: only)", () => {
+      // The workflow needs no repository secrets at all. The default
+      // GITHUB_TOKEN must be passed via the env: map — never interpolated
+      // into a `run:` block's shell source.
       const lines = cd.split("\n");
-      let inEnv = false;
       let inRun = false;
-      let envIndent = -1;
       let runIndent = -1;
       const violations: string[] = [];
       for (const line of lines) {
         const trimmed = line.trimStart();
         const indent = line.length - trimmed.length;
-        // Exiting a block when indentation decreases below its start.
-        if (inEnv && indent <= envIndent && trimmed.length > 0 && !trimmed.startsWith("#")) inEnv = false;
         if (inRun && indent < runIndent && trimmed.length > 0) inRun = false;
-        if (/^env:\s*$/.test(trimmed)) {
-          inEnv = true;
-          envIndent = indent;
-          continue;
-        }
         if (/^run:\s*\|?\s*$/.test(trimmed)) {
           inRun = true;
-          // The run block's command lines are indented one level beyond `run:`.
           runIndent = indent + 2;
           continue;
         }
-        if (inRun && /\$\{\{\s*secrets\.PRODUCTION_DATABASE_URL\s*\}\}/.test(line)) {
-          violations.push(line);
-        }
+        if (inRun && /\$\{\{\s*secrets\./.test(line)) violations.push(line);
       }
-      expect(violations, `run shell commands must not interpolate the production DB secret expression (it must be passed via env:) — found: ${JSON.stringify(violations)}`).toEqual([]);
-      // The secret MUST be passed via env:.
-      expect(cd, "must pass PRODUCTION_DATABASE_URL via env:").toMatch(/env:\s*\n\s*PRODUCTION_DATABASE_URL:\s*\$\{\{\s*secrets\.PRODUCTION_DATABASE_URL\s*\}\}/);
-      // And inspected as an environment variable, not a GitHub expression.
-      expect(cd, "must inspect ${PRODUCTION_DATABASE_URL:-} in shell").toMatch(/\$\{PRODUCTION_DATABASE_URL:-\}/);
+      expect(violations, `run shell commands must not interpolate ANY secret expression — found: ${JSON.stringify(violations)}`).toEqual([]);
+      // The only GitHub secret used is the default token, passed via env:.
+      expect(cd).toMatch(/GH_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/);
     });
 
     it("no run step prints the DB secret value", () => {
@@ -339,12 +334,21 @@ describe("production deployment safety", () => {
     });
   });
 
-  // ─── vercel.json is empty (no Vercel Cron) ───────────────────────────────
+  // ─── vercel.json pins the build, still has NO cron ────────────────────────
 
   describe("vercel.json", () => {
-    it("is empty (no cron configuration — external cron is used instead)", () => {
+    it("pins buildCommand to the npm build script (build-time migrations always run)", () => {
+      // vercel.json's buildCommand takes precedence over any dashboard
+      // override, so pinning it to `npm run build` guarantees the package.json
+      // `build` script (migrate-production.mjs → next build) executes on
+      // every Vercel deployment.
       const vj = JSON.parse(read("vercel.json"));
-      expect(vj).toEqual({});
+      expect(vj).toEqual({ buildCommand: "npm run build" });
+    });
+
+    it("contains NO cron configuration (external cron is used instead)", () => {
+      const vj = JSON.parse(read("vercel.json")) as Record<string, unknown>;
+      expect(vj).not.toHaveProperty("crons");
     });
   });
 

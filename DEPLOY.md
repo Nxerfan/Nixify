@@ -14,6 +14,7 @@ today — not legacy instructions.
 | Database provider | PostgreSQL (the schema is already `provider = "postgresql"` — there is no SQLite path) |
 | Production database | Neon (PostgreSQL) |
 | Production hosting | Vercel |
+| Production migrations | `prisma migrate deploy` inside the Vercel production build (`scripts/migrate-production.mjs`) |
 | Canonical production origin | `https://nixify.ir` |
 | Email delivery | SMTP via Nodemailer (configurable provider) |
 | Rate limiting | DB-backed buckets (serverless-safe — no Redis required) |
@@ -63,42 +64,54 @@ operator procedure.
 
 ## Production migrations
 
-Migrations must run **exactly once per deployment**, not during every serverless
-function startup. There are two supported ways to apply production migrations:
+Migrations run **exactly once per deployment, automatically, inside the
+Vercel production build** — not during every serverless function startup and
+not in GitHub Actions.
 
-### Option A — automated (GitHub Actions CD)
+### How it works
 
-`.github/workflows/cd.yml` includes a `migrate` job that runs
-`prisma migrate deploy` on every push to `main`, **before** the Vercel deploy.
-It:
+1. Push to `main` — the **Vercel Git integration** starts a production build.
+2. The `package.json` `build` script runs `node scripts/migrate-production.mjs`
+   **before** `next build`. The `buildCommand` in `vercel.json`
+   (`npm run build`) pins this authoritatively for Vercel deploys and takes
+   precedence over any dashboard override.
+3. `scripts/migrate-production.mjs`:
+   - is a **no-op unless `VERCEL_ENV=production`** — local builds, GitHub
+     Actions CI, and Vercel **preview** builds never touch any database;
+   - **fails closed** when `DATABASE_URL` is missing in a production build —
+     the deployment stops before `next build` and never ships with unapplied
+     migrations;
+   - derives the **direct (non-pooled) connection string** from the pooled
+     production `DATABASE_URL` (Neon: strips the `-pooler` host suffix;
+     Supabase: de-pools `*.pooler.supabase.com` hosts — `db.<ref>.pooler…` →
+     `db.<ref>.supabase.com`, shared regional poolers via the `postgres.<ref>`
+     username — with port 6543 → 5432 and username `postgres.<ref>` →
+     `postgres`). DDL (migration) execution is incompatible with
+     transaction-mode poolers, so `prisma migrate deploy` always runs against
+     the direct string;
+   - runs **`prisma migrate deploy` ONLY** — never `db push`, `migrate dev`,
+     `migrate reset`, or seeding;
+   - **never prints** the connection string, host, username, or password —
+     its own log lines are fixed strings and all Prisma output is redacted
+     before being echoed;
+   - a failed migration **fails the build**.
 
-- runs only on `push` to `main` (never on PR/preview CI);
-- uses `prisma migrate deploy` (never `db push`);
-- fails the deployment if migrations fail;
-- never prints `DATABASE_URL`;
-- does **not** auto-reset or recover destructively;
-- does **not** seed.
+Unit coverage lives in `scripts/migrate-production.test.mjs` (gating,
+fail-closed matrix, pooled→direct derivation, redaction, and build wiring —
+no database required) and runs in CI; the wiring is additionally asserted by
+`scripts/verify-build-config.sh` (`bun run verify:config`).
 
-**Required GitHub secret:** `PRODUCTION_DATABASE_URL` — the Neon **direct**
-(non-pooled) connection string (DDL requires a direct connection; Neon's
-transaction-mode pooler is incompatible with migration DDL).
+### Why not GitHub Actions CD migrations?
 
-Standard production CD **requires** `PRODUCTION_DATABASE_URL`. If it is
-**absent or empty**, the `migrate` job **FAILS CLOSED** (exit non-zero) and the
-dependent `deploy` job **cannot run**. A normal `main` production deployment
-**never continues** when the required production migration credential is
-absent — this is a deployment-blocking configuration error, not a silent skip.
-Configure the secret and re-run.
+The production `DATABASE_URL` is a **write-only Vercel secret** — no GitHub
+mirror secret (`PRODUCTION_DATABASE_URL`) exists or can be populated (its
+source Neon account/project cannot be located). Migrations therefore run
+where the credential already exists: **inside the Vercel production build**.
 
-The secret is passed through the step `env:` map (as `PRODUCTION_DATABASE_URL`,
-mapped to `DATABASE_URL` for Prisma), never interpolated directly into shell
-source. No command prints the DB URL, username, password, or hostname.
-
-### Option B — manual migration (explicit operator procedure)
+### Manual migration (explicit operator procedure)
 
 Manual migration is an **explicit emergency/operator procedure**, not an
-automatic fallback that permits CD to continue. The standard CD pipeline never
-deploys without completing `prisma migrate deploy`.
+automatic fallback — the standard pipeline never needs it.
 
 Run migrations locally with the production `DATABASE_URL` **before** (or at)
 deploy time:
@@ -149,16 +162,29 @@ openssl rand -hex 32  # → CRON_SECRET
 
 ## Deploy
 
+Push to `main` — the **Vercel Git integration** builds and deploys production
+(the build applies migrations first, as above). No GitHub secrets are
+involved in deploying.
+
 ```bash
+# Direct deploy (bypasses the Git integration, e.g. for hotfixes):
 vercel --prod
 ```
 
-Or push to `main` — `.github/workflows/cd.yml` deploys via the Vercel CLI
-(migrate job → build → deploy).
+`.github/workflows/cd.yml` (`Deploy Verification`) is a **verification-only**
+workflow: on every push to `main` it polls the GitHub Deployment that the
+Vercel integration creates for that commit and confirms it reached a terminal
+**Ready** state. It requires no repository secrets — only the default
+read-only `GITHUB_TOKEN`. A failed production build — including a failed
+`prisma migrate deploy` — fails this check.
 
 ## Scheduled jobs — truth
 
-`vercel.json` is intentionally `{}`. **Vercel Cron is not used.**
+`vercel.json` contains exactly one key — `buildCommand` (`npm run build`),
+which pins production builds to the `package.json` `build` script so the
+build-time migration runner always executes (see *Production migrations*).
+**Vercel Cron is not used** and no cron configuration must ever be added to
+`vercel.json`.
 
 The repository requires TWO external scheduled workers, both invoked by an
 **external** cron service (e.g. cron-job.org):
@@ -282,7 +308,8 @@ part of automated deployment verification.
 Redeploy a known-good application commit/deployment:
 
 ```bash
-# Revert the commit on main, then let CD redeploy, OR:
+# Revert the commit on main — the Vercel Git integration rebuilds and
+# redeploys automatically — OR:
 vercel --prod [previous-deployment-url]
 ```
 

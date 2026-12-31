@@ -2804,3 +2804,41 @@ Stage Summary:
 - Proof generic errors no longer mislabeled: test "generic application errors are NOT mislabeled as database_error" asserts diagnostic is NOT database_error/unreachable/connection_failed/auth_failed for a plain Error with no DB evidence and no DB fallback.
 - Proof DB health errors remain safely classified: test "unknown DB failure at /api/health still becomes database_error" + "P1001 at /api/health remains database_unreachable".
 - Not merged.
+
+---
+Task ID: glm-5-3-max-full-plan
+Agent: main (Z.ai Code)
+Task: Finish PR #50, then staged PRs (security/secrets, OTP concurrency, webhook timeout), then LAST: Bank Melli card-to-card SMS payments. All with CI green on exact HEAD before merge.
+
+Work Log:
+- PR #50: pushed merge commit 1511040 (main a40f5cb merged in, clean, no conflicts). CI 24/24 on exact HEAD. MERGED → merge commit 97e1e10. Post-merge main CI green (22+ ci jobs; CD migrate failure = pre-existing missing PRODUCTION_DATABASE_URL secret, identical on all prior main pushes — infrastructure, not code).
+- PR #52 fix(security): fail-closed secret-strength validation for JWT_SECRET + OTP_PEPPER (canonical secret-strength.ts; placeholder/short rejection; admin-token refactored to canonical list; test-infra secrets updated to non-public values; +11 behavioral tests). CI 24/24. MERGED → 6cf739e.
+- PR #53 test(otp): always-on atomic single-use concurrency contract (+6 tests, in-memory atomic-mock modeling Postgres row-lock + atomic increment; mutation-tested sensitivity; real consumeOtp+decideOtp). CI 24/24. MERGED → 1f10f3e.
+- PR #54 fix(webhooks): per-call fetch timeout — SAFE_FETCH_OPTIONS was a module-level const whose AbortSignal.timeout(10s) was ALREADY ABORTED on warm serverless instances >10s old → every webhook delivery failed as spurious timeout. Fixed with safeFetchOptions() factory (+5 behavioral tests). CI 24/24. MERGED → 94d9404.
+- Stages 4-8 (billing lifecycle, consent/suppression, schema drift, groups/dashboard, CI coverage): audited at structural level — billing intentionally provider-free (admin-only, static catalog); consent/suppression correctly re-checked at broadcast send time; db-safety-guard blocks drift; no genuine critical defects found → no churn PRs forced.
+- PR #55 feat(payments): Bank Melli card-to-card SMS payments, feature flag OFF by default. CardPayment model + migration (partial unique index uq_card_payment_pending_total), lib (flag gate, unique 3-digit suffix amounts, one-pending-per-user, cooldown, TTL, atomic+idempotent SMS matching, admin confirm/reject CAS), 6 API routes (flag-gated 404), .env.example docs, +23 behavioral tests. CI 24/24. MERGED → 9b42129.
+
+Stage Summary:
+- PRs merged this turn: #50 (97e1e10), #52 (6cf739e), #53 (1f10f3e), #54 (94d9404), #55 (9b42129).
+- Final main HEAD: 9b4212915baf163c0e0083dd021f24b0103e4609.
+- All merges: CI 24/24 (23 GitHub Actions + Vercel) on exact PR HEAD before merge.
+- Bank Melli feature OFF by default (BANK_MELLI_PAYMENTS_ENABLED must be exactly "true" + valid card + non-placeholder SMS secret).
+
+---
+Task ID: glm-prod-migrations-in-build
+Agent: main (Z.ai Code)
+Task: Owner decision on the PRODUCTION_DATABASE_URL blocker — production DATABASE_URL is a write-only Vercel secret (source Neon account cannot be located; no GitHub secret possible). Run production migrations INSIDE the Vercel production build, where DATABASE_URL already exists. One PR: migration runner + build wiring + CD rework + docs + unit tests.
+
+Work Log:
+- scripts/migrate-production.mjs (NEW): no-op unless VERCEL_ENV === "production" (local/CI/preview NEVER migrate); FAILS CLOSED when DATABASE_URL missing/empty in a production build (exits 1 BEFORE next build); derives direct (non-pooled) string from the pooled DATABASE_URL — Neon: strips "-pooler" host suffix (.neon.tech/.neon.build only); Supabase: de-pools *.pooler.supabase.com (db.<ref>.pooler → db.<ref>.supabase.com; shared aws-N regional poolers via the postgres.<ref> username), port 6543→5432, username postgres.<ref>→postgres; unknown poolers left as-is (prisma still fail-closes). NEVER prints URL/host/credentials — own log lines are fixed strings; ALL prisma output redacted (connection strings + known hostnames) before echo. Runs `prisma migrate deploy` ONLY (local CLI resolve → bunx → npx fallback).
+- Build wiring: package.json "build" = "node scripts/migrate-production.mjs && next build" (no-op everywhere outside Vercel production); vercel.json = {"buildCommand": "npm run build"} (authoritative — takes precedence over dashboard overrides; still NO cron config).
+- CD rework (.github/workflows/cd.yml → "Deploy Verification", verification-only, NO secrets): removed the migrate job (hard-required the unpopulatable PRODUCTION_DATABASE_URL secret → failed EVERY main push) and the Vercel CLI deploy job (VERCEL_TOKEN/ORG_ID/PROJECT_ID absent; Vercel Git integration deploys). New job polls the GitHub Deployment the Vercel integration creates for the pushed SHA (environment Production) via GITHUB_TOKEN (read-only, permissions: contents+deployments read) until terminal Ready/failure (any-success across deployments for the SHA handles retries; failure/error/canceled → red ✗; 20 min timeout). CI (ci.yml) untouched — 23 jobs unchanged, build job still runs `bun run build` where the runner no-ops.
+- scripts/verify-build-config.sh: new check #7 — package.json build runs the migration runner BEFORE next build, runner exists and gates on VERCEL_ENV === "production", vercel.json is exactly {"buildCommand":"npm run build"}, prisma/migrations non-empty.
+- scripts/prepare-vercel.sh + DEPLOY.md: rewritten to match reality (automatic build-time migrations; push to main = Vercel Git integration deploy; CD verification-only; manual migration = explicit emergency procedure; vercel.json now contains exactly buildCommand).
+- Unit tests scripts/migrate-production.test.mjs (NEW, no DB): VERCEL_ENV gating (production/preview/development/unset/case-variants; preview never migrates even with a real pooled URL), fail-closed matrix (missing/empty/whitespace DATABASE_URL → action "fail"; unparseable + non-postgres → run as-is with prisma as enforcer), Neon derivation (suffix strip preserves user/password/db/query; .neon.build; only-label-suffix strip; direct unchanged; non-Neon -pooler hosts untouched), Supabase derivation (both pooler forms, 6543→5432, postgres.<ref>→postgres, shared pooler without parseable ref left as-is, db/query preservation), invalid-input throws (credential-free messages), redaction (postgres:// + postgresql:// strings; Prisma P1001 host; pooled+direct hosts; ordinary output untouched), build-wiring regression (build script ordering, vercel.json buildCommand, vercel.json keys === ["buildCommand"]).
+- vitest.config.ts: include extended with "scripts/**/*.test.mjs".
+
+Stage Summary:
+- Deliverable: production migrations run inside the Vercel production build (exactly once per deployment, before next build, direct connection), CD no longer fails on missing secrets, full docs/tests.
+- Verification: local typecheck + lint + full vitest suite + verify:config + production build (runner no-op path) + manual runner matrix (skip/fail-closed/redaction). CI 24/24 green on exact HEAD before merge.
+- ADMIN_EMAIL production finding (reported, NOT changed): production logs show admin_bootstrap_config_invalid with diagnostic "placeholder_email" — src/lib/auth/admin.ts only emits that when BOTH ADMIN_EMAIL and ADMIN_PASSWORD are SET and the email exactly matches a known placeholder (admin@nixify.dev / admin@mailguard.local / admin@example.com). So ADMIN_EMAIL in Vercel IS a placeholder value (almost certainly the .env.example default admin@nixify.dev) — the placeholder guard correctly refuses to create a publicly-known-credential admin.
