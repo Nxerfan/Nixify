@@ -133,7 +133,16 @@ describe.skipIf(!RUN)("Bank Melli SMS — exactly-once under real concurrency", 
     const results = await Promise.all(
       Array.from({ length: 5 }, () => processIncomingBankSms(987654321, ref)),
     );
-    expect(results.every((r) => r.reason === "no_pending_match")).toBe(true);
+    // Exactly-once semantics: ONE insert wins the ledger (and reports the
+    // genuine no_pending_match outcome); every concurrent loser of the
+    // unique-constraint race reports already_matched. Either way, no credit.
+    const noMatch = results.filter((r) => r.reason === "no_pending_match");
+    const already = results.filter((r) => r.reason === "already_matched");
+    const credited = results.filter((r) => r.matched);
+    expect(noMatch).toHaveLength(1);
+    expect(already).toHaveLength(4);
+    expect(credited).toHaveLength(0);
+    // DB truth: one receipt, zero credits.
     expect(await db.bankSmsReceipt.count({ where: { smsReference: ref } })).toBe(1);
     expect(await db.cardPayment.count({ where: { userId, status: "matched" } })).toBe(0);
   });
