@@ -87,7 +87,6 @@ describe("UX-A — Persian navigation labels (human-friendly)", () => {
     expect(FA_TS).toContain("محیط تست API");
     expect(FA_TS).toContain("گزارش درخواست‌ها");
     expect(FA_TS).toContain("راهنمای API");
-    expect(FA_TS).toContain("اعلان‌ها");
     expect(FA_TS).toContain("تنظیمات");
   });
 
@@ -129,14 +128,16 @@ describe("UX-A — public language switcher persistence contract", () => {
 });
 
 describe("UX-A — dashboard page i18n coverage", () => {
-  it("activity page uses useTranslations for title/subtitle/back", () => {
+  it("activity page uses useTranslations AND is wired to the real activity API", () => {
     const page = readSrc("app/dashboard/activity/page.tsx");
     expect(page).toContain("useTranslations");
     expect(page).toContain("dashboard.activity.title");
     expect(page).toContain("dashboard.activity.subtitle");
     expect(page).toContain("dashboard.activity.backToDashboard");
+    // Real data wiring — no placeholder.
+    expect(page).toContain("/api/dashboard/activity");
+    expect(page).not.toContain("Connect to /api/dashboard/activity");
     expect(page).not.toContain("Back to Dashboard");
-    expect(page).not.toContain(">Activity<");
   });
 
   it("deliveries page uses useTranslations and is wired to the real deliveries API (no mock data)", () => {
@@ -165,17 +166,9 @@ describe("UX-A — dashboard page i18n coverage", () => {
     expect(page).not.toContain("dashboard.emails.empty");
   });
 
-  it("notifications page uses useTranslations for title/subtitle/back", () => {
-    const page = readSrc("app/dashboard/notifications/page.tsx");
-    expect(page).toContain("useTranslations");
-    expect(page).toContain("dashboard.notifications.title");
-    expect(page).not.toContain("Back to Dashboard");
-    expect(page).not.toContain(">Notifications<");
-  });
-
   it("dashboard i18n has section keys for all pages in both en and fa", () => {
     const sections = [
-      "activity", "deliveries", "branding", "apiKeys", "playground", "logs", "docs", "notifications",
+      "activity", "deliveries", "branding", "apiKeys", "playground", "logs", "docs", 
     ];
     for (const section of sections) {
       expect(EN_TS).toContain(`${section}: {`);

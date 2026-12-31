@@ -191,7 +191,7 @@ export default async function ArticlePage({ params }: PageProps) {
 
       {/* Fire a real, deduped view-tracking request on page load.
           Client component — no PII, just the slug. */}
-      <ArticleViewTracker slug={slug} />
+      <ArticleViewTracker slug={slug} locale={locale} />
     </article>
   );
 }

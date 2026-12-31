@@ -11,6 +11,7 @@ export const dynamic = "force-dynamic";
 
 const viewSchema = z.object({
   slug: z.string().min(1).max(200),
+  locale: z.enum(["en", "fa"]).optional(),
 });
 
 /**
@@ -34,6 +35,7 @@ export async function POST(req: NextRequest) {
     slug: data.slug,
     userId: user?.id ?? null,
     ip,
+    locale: data.locale ?? "en",
   });
 
   return apiOk(result);

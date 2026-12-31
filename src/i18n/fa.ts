@@ -377,7 +377,6 @@ export const fa: Dict = {
       playground: "محیط تست API",
       logs: "گزارش درخواست‌ها",
       docs: "راهنمای API",
-      notifications: "اعلان‌ها",
       settings: "تنظیمات",
       groups: {
         content: "محتوا",
@@ -1046,9 +1045,11 @@ export const fa: Dict = {
     },
     activity: {
       title: "فعالیت‌ها",
-      subtitle: "رویدادهای اخیر OTP و فعالیت‌های احراز هویت شما.",
-      backToDashboard: "بازگشت به نمای کلی",
-      empty: "فید فعالیت‌ها اینجا بارگذاری می‌شود. به /api/dashboard/activity متصل کنید.",
+      subtitle: "رویدادهای OTP و فعالیت‌های احراز هویت اخیر شما.",
+      backToDashboard: "بازگشت به داشبورد",
+      emptyReal: "هنوز فعالیتی نیست. ثبت‌نام‌ها، ورودها و رویدادهای OTP اینجا نمایش داده می‌شوند.",
+      loadError: "بارگذاری فعالیت‌ها ناموفق بود. دوباره تلاش کنید.",
+      recent: "جدیدترین در ابتدا",
     },
     widgets: {
       stats: {
@@ -1544,12 +1545,6 @@ export const fa: Dict = {
       publicDocs: "مستندات عمومی",
       permalink: "لینک دائمی",
     },
-    notifications: {
-      title: "اعلان‌ها",
-      subtitle: "اعلان‌های حساب و سیستم.",
-      backToDashboard: "بازگشت به نمای کلی",
-      empty: "اعلانی وجود ندارد.",
-    },
     common: {
       name: "نام",
       status: "وضعیت",
@@ -1799,7 +1794,6 @@ export const fa: Dict = {
       errors: { eyebrow: "خطاها", headline: "کدهای خطا را درک کنید", description: "کاتالوگ کامل خطاها با علل، راه‌حل‌ها و راهنمای دیباگ را مرور کنید.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به خطاها" },
       groups: { eyebrow: "گروه‌ها", headline: "مخاطبان را سازماندهی کنید", description: "گروه ایجاد کنید، اعضا اضافه کنید و از گروه‌ها به‌عنوان مخاطب ارسال انبوه استفاده کنید.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به گروه‌ها" },
       groupsGroupDetail: { eyebrow: "جزئیات گروه", headline: "اعضای گروه را مدیریت کنید", description: "اعضای گروه را مشاهده، اضافه و حذف کنید، تنظیمات گروه را ویرایش کنید.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به گروه" },
-      notifications: { eyebrow: "اعلان‌ها", headline: "مطلع بمانید", description: "اعلان‌های حساب و سیستم را درک کنید.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به اعلان‌ها" },
       settings: { eyebrow: "تنظیمات", headline: "حساب خود را مدیریت کنید", description: "پروفایل، تنظیمات امنیتی و ترجیحات حساب خود را به‌روزرسانی کنید.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به تنظیمات" },
       docs: { eyebrow: "مستندات", headline: "مستندات API", description: "مرجع کامل API نیکسفای v1: نقاط انتهایی، احراز هویت، وب‌هوک‌ها، محدودیت‌های نرخ و کدهای خطا.", cta: "مشاهده راهنمای تصویری", backToProduct: "بازگشت به مستندات" },
     },

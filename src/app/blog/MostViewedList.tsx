@@ -9,7 +9,7 @@ import { safeDb } from "@/lib/blog/safe-db";
  * counts from the DB. Degrades to empty (hidden) when the DB is unavailable.
  */
 export async function MostViewedList({ locale }: { locale: Locale }) {
-  const top = await safeDb(() => getMostViewedArticles(5), []);
+  const top = await safeDb(() => getMostViewedArticles(5, locale), []);
   if (top.length === 0) return null;
 
   return (

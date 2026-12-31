@@ -8,7 +8,7 @@
  *
  * Runs in the "Code Quality" CI job — nodemailer is mocked, no network, no DB.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const nodemailerMock = vi.hoisted(() => {
   const sendMail = vi.fn().mockResolvedValue({ messageId: "<test-1@localhost>" });
@@ -20,7 +20,7 @@ vi.mock("nodemailer", () => ({
   default: { createTransport: nodemailerMock.createTransport },
 }));
 
-import { SmtpMailTransport } from "@/lib/mail/transport";
+import { SmtpMailTransport, smtpTimeoutMs } from "@/lib/mail/transport";
 import type { SmtpAccountConfig } from "@/lib/messaging/providers/service-types";
 
 const CONFIG: SmtpAccountConfig = {
@@ -110,5 +110,52 @@ describe("SMTP transport header contract (RFC 8058)", () => {
     });
     const options = lastMailOptions();
     expect(options.replyTo).toBe(CONFIG.user);
+  });
+});
+
+describe("SMTP transport bounded timeouts (audited fix)", () => {
+  const ORIGINAL_ENV: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    nodemailerMock.createTransport.mockClear();
+    for (const key of ["SMTP_CONNECTION_TIMEOUT_MS", "SMTP_GREETING_TIMEOUT_MS", "SMTP_SOCKET_TIMEOUT_MS"]) {
+      ORIGINAL_ENV[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  it("passes bounded connection/greeting/socket timeouts to nodemailer", () => {
+    const transport = new SmtpMailTransport(CONFIG);
+    // The constructor is the wiring point — assert the options include all
+    // three timeout fields with the safe defaults.
+    const options = nodemailerMock.createTransport.mock.calls[0][0];
+    expect(options.connectionTimeout).toBe(20_000);
+    expect(options.greetingTimeout).toBe(20_000);
+    expect(options.socketTimeout).toBe(60_000);
+    expect(transport).toBeDefined();
+  });
+
+  it("smtpTimeoutMs honors env overrides", () => {
+    process.env.SMTP_SOCKET_TIMEOUT_MS = "90000";
+    expect(smtpTimeoutMs("SMTP_SOCKET_TIMEOUT_MS", 60_000)).toBe(90_000);
+  });
+
+  it("smtpTimeoutMs falls back to the default on garbage input", () => {
+    for (const bad of ["abc", "0", "10", "-5000", ""]) {
+      process.env.SMTP_GREETING_TIMEOUT_MS = bad;
+      expect(smtpTimeoutMs("SMTP_GREETING_TIMEOUT_MS", 20_000)).toBe(20_000);
+    }
+  });
+
+  it("smtpTimeoutMs caps the upper bound at 10 minutes (cannot disable the timeout)", () => {
+    process.env.SMTP_CONNECTION_TIMEOUT_MS = "86400000"; // 24h
+    expect(smtpTimeoutMs("SMTP_CONNECTION_TIMEOUT_MS", 20_000)).toBe(10 * 60 * 1000);
   });
 });

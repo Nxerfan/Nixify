@@ -79,7 +79,8 @@ describe.skipIf(!RUN_BLOG_TESTS)("Article View Metrics DB Integration", () => {
     // finds the bucket with count=1, increments to 2, and since limit=1,
     // returns allowed=false → counted:false.
     const dedupIp = "203.0.113.42";
-    const dedupKey = `blog_view:${hashIp(dedupIp)}:${REAL_SLUG}`;
+    // The dedup key is per (ipHash, slug, LOCALE) — default locale "en".
+    const dedupKey = `blog_view:${hashIp(dedupIp)}:${REAL_SLUG}:en`;
 
     // First view counts.
     const r1 = await recordArticleView({ slug: REAL_SLUG, userId: null, ip: dedupIp });
@@ -148,4 +149,52 @@ describe.skipIf(!RUN_BLOG_TESTS)("Article View Metrics DB Integration", () => {
     const direct = await db.articleView.count({ where: { slug: REAL_SLUG } });
     expect(entry!.viewCount).toBe(direct);
   });
+
+  // ─── Locale-scoped ranking (audited fix: EN/FA share slugs; a view of one
+  // edition must not boost the other edition's rank) ────────────────────
+
+  it("records the locale edition on the view row", async () => {
+    await recordArticleView({ slug: REAL_SLUG, userId, ip: "9.9.9.1", locale: "fa" });
+    const row = await db.articleView.findFirstOrThrow({
+      where: { slug: REAL_SLUG, userId },
+      orderBy: { id: "desc" },
+    });
+    expect(row.locale).toBe("fa");
+  });
+
+  it("dedup is per (ip, slug, LOCALE) — both editions count separately", async () => {
+    const a = await recordArticleView({ slug: REAL_SLUG, userId, ip: "9.9.9.2", locale: "en" });
+    const b = await recordArticleView({ slug: REAL_SLUG, userId, ip: "9.9.9.2", locale: "fa" });
+    const c = await recordArticleView({ slug: REAL_SLUG, userId, ip: "9.9.9.2", locale: "fa" });
+    expect(a.counted).toBe(true);
+    expect(b.counted).toBe(true); // other edition — NOT deduped by the en view
+    expect(c.counted).toBe(false); // same edition — deduped
+  });
+
+  it("Most Viewed ranks per locale: a Persian view does not boost the English rank", async () => {
+    // 3 fa views + 1 en view of the same shared slug.
+    for (let i = 0; i < 3; i++) {
+      await recordArticleView({ slug: REAL_SLUG, userId, ip: `9.9.9.3${i}`, locale: "fa" });
+    }
+    await recordArticleView({ slug: REAL_SLUG, userId, ip: "9.9.9.39", locale: "en" });
+
+    const enRank = await getMostViewedArticles(5, "en");
+    const faRank = await getMostViewedArticles(5, "fa");
+
+    const enEntry = enRank.find((r) => r.slug === REAL_SLUG);
+    const faEntry = faRank.find((r) => r.slug === REAL_SLUG);
+    expect(enEntry?.viewCount).toBe(1);
+    expect(faEntry?.viewCount).toBe(3);
+  });
+
+  it("legacy rows (locale NULL — recorded before per-locale tracking) count for BOTH locales", async () => {
+    await db.articleView.create({
+      data: { slug: REAL_SLUG, userId: null, ipHash: "legacy-hash", locale: null },
+    });
+    const enRank = await getMostViewedArticles(5, "en");
+    const faRank = await getMostViewedArticles(5, "fa");
+    expect(enRank.find((r) => r.slug === REAL_SLUG)?.viewCount).toBe(1);
+    expect(faRank.find((r) => r.slug === REAL_SLUG)?.viewCount).toBe(1);
+  });
+
 });

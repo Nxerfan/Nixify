@@ -84,6 +84,14 @@ export class SmtpMailTransport implements MailTransport, MailSender {
       secure: this.config.port === 465,
       auth: { user: this.config.user, pass: this.config.pass },
       requireTLS: true,
+      // BOUNDED TIMEOUTS (audited fix): previously the transport had NO
+      // connection/greeting/socket timeouts — a stalled SMTP relay could hang
+      // a serverless invocation until the platform's own timeout killed it.
+      // Defaults: 20s connect, 20s greeting, 60s socket (our mail is small;
+      // large-attachment senders can raise SMTP_SOCKET_TIMEOUT_MS).
+      connectionTimeout: smtpTimeoutMs("SMTP_CONNECTION_TIMEOUT_MS", 20_000),
+      greetingTimeout: smtpTimeoutMs("SMTP_GREETING_TIMEOUT_MS", 20_000),
+      socketTimeout: smtpTimeoutMs("SMTP_SOCKET_TIMEOUT_MS", 60_000),
     });
   }
 
@@ -236,3 +244,16 @@ export function __resetMailTransportCacheForTests() {
 // ---- Helpers ---------------------------------------------------------------
 // (extractEmail was removed with the default mailto List-Unsubscribe header —
 // no remaining call sites.)
+
+/**
+ * Read a bounded SMTP timeout in milliseconds from an env var with a safe
+ * default. Values below 1s or non-numeric input fall back to the default —
+ // a misconfigured timeout must never disable the bound entirely.
+ */
+export function smtpTimeoutMs(envName: string, defaultMs: number): number {
+  const raw = process.env[envName];
+  if (!raw) return defaultMs;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1000) return defaultMs;
+  return Math.min(parsed, 10 * 60 * 1000); // capped at 10 minutes
+}

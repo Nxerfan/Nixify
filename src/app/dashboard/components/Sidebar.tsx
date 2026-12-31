@@ -10,7 +10,7 @@ import {
   Activity,
   Settings,
   Mail,
-  Bell,
+  
   Palette,
   BarChart3,
   KeyRound,
@@ -81,8 +81,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: "dashboard.nav.logs", icon: ScrollText, href: "/dashboard/logs", group: "developer" },
   { key: "dashboard.nav.docs", icon: BookOpen, href: "/dashboard/docs", group: "developer" },
 
-  // Account — notifications, settings
-  { key: "dashboard.nav.notifications", icon: Bell, href: "/dashboard/notifications", group: "account" },
+  // Account — settings
   { key: "dashboard.nav.settings", icon: Settings, href: "/dashboard/settings", group: "account" },
 ];
 

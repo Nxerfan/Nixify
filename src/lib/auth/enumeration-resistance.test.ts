@@ -212,6 +212,56 @@ describe("enumeration resistance: /api/auth/resend-otp", () => {
     expect(bodyB.message).toBe("If an account exists, a new code was sent.");
   });
 
+  it("ELIGIBLE account (the actual send path) returns the SAME soft 200 as a nonexistent account", async () => {
+    // The audited leak: the success path used a different message
+    // ("A new code was sent to your inbox.") than the soft-200 paths, so
+    // purpose=reset with any existing account / purpose=signup with an
+    // existing unverified account / purpose=login with a verified account
+    // leaked existence by response text. All paths must be byte-identical.
+    const { issueOtp } = await import("@/lib/otp/verifier");
+    vi.mocked(issueOtp).mockResolvedValue({} as any);
+
+    // Case A: no account.
+    dbState.user = null;
+    const resA = await resendOtpPost(
+      makeRequest("https://example.com/api/auth/resend-otp", {
+        email: "ghost@example.com",
+        purpose: "reset",
+      }) as any,
+    );
+    const bodyA = await resA.json();
+
+    // Case B: existing UNVERIFIED account + signup resend → REAL send happens.
+    dbState.user = { id: 9, email: "unverified2@example.com", emailVerified: false };
+    const resB = await resendOtpPost(
+      makeRequest("https://example.com/api/auth/resend-otp", {
+        email: "unverified2@example.com",
+        purpose: "signup",
+      }) as any,
+    );
+    const bodyB = await resB.json();
+
+    // Case C: existing VERIFIED account + login resend → REAL send happens.
+    dbState.user = { id: 10, email: "verified2@example.com", emailVerified: true };
+    const resC = await resendOtpPost(
+      makeRequest("https://example.com/api/auth/resend-otp", {
+        email: "verified2@example.com",
+        purpose: "login",
+      }) as any,
+    );
+    const bodyC = await resC.json();
+
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    expect(resC.status).toBe(200);
+    // The OTP WAS actually issued for B and C (the send path ran)…
+    expect(vi.mocked(issueOtp)).toHaveBeenCalledTimes(2);
+    // …yet all three responses are byte-identical (no existence oracle).
+    expect(bodyA).toEqual(bodyB);
+    expect(bodyB).toEqual(bodyC);
+    expect(bodyC.message).toBe("If an account exists, a new code was sent.");
+  });
+
   it("unverified account (login resend) still returns the uniform soft 200", async () => {
     dbState.user = { id: 1, email: "real@example.com", emailVerified: false };
     const res = await resendOtpPost(

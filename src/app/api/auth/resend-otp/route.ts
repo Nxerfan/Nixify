@@ -102,7 +102,15 @@ export async function POST(req: Request) {
       return apiError(ERROR_CODES.INTERNAL, "Could not send verification email.", 500);
     }
 
-    return apiOk({ message: "A new code was sent to your inbox." });
+    // ENUMERATION RESISTANCE (audited fix): the success path used to return a
+    // DIFFERENT message ("A new code was sent to your inbox.") than the
+    // nonexistent/unverified/verified paths ("If an account exists, a new code
+    // was sent."). Since this branch is only reachable for addresses with a
+    // matching account state, the distinct text was an existence oracle for:
+    // purpose=reset with any existing account, purpose=signup with an existing
+    // unverified account, and purpose=login with a verified account. All
+    // branches now return the identical soft response.
+    return apiOk({ message: "If an account exists, a new code was sent." });
 
   } catch (err) {
     // Safe logging: bounded safeErrorRep — never raw err.message or stack.

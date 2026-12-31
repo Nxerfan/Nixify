@@ -408,7 +408,11 @@ model WebhookDelivery {
   lastError    String?
   // Phase 7: DB-enforced dispatch dedupe. For inbound events:
   // "inbound_event:<eventId>:endpoint:<endpointId>". Null for non-dedupable deliveries.
-  dedupeKey    String?
+  // @unique mirrors the unique index created by migration 20260918 (runtime
+  // dedupe relies on P2002 from it) — the schema previously declared it as a
+  // plain non-unique index, so a schema-diff-driven regeneration would have
+  // SILENTLY DROPPED webhook dispatch idempotency.
+  dedupeKey    String?        @unique
   // Phase 7: correlation to the original delivery for manual replays.
   replayOfId   Int?
   createdAt    DateTime        @default(now())
@@ -1381,6 +1385,10 @@ model BlogComment {
 model ArticleView {
   id        Int      @id @default(autoincrement())
   slug      String
+  // Locale edition the view was recorded for ("en" | "fa"). NULL = legacy
+  // rows recorded before per-locale tracking (counted for BOTH locales in
+  // the Most Viewed ranking — least-wrong treatment of historical data).
+  locale    String?
   userId    Int?
   // SHA-256 of the client IP (salted) for dedup. NULL when no IP available.
   ipHash    String?

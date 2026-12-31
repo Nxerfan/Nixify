@@ -69,6 +69,43 @@ jobs:
           # fails when the build fails — including a failed
           # 'prisma migrate deploy' — so "Ready" means migrations applied
           # (or none were pending) AND the app built.
+          # ---- SUPERSEDED-COMMIT HANDLING (false-failure fix) ----
+          # When several commits land on main together, Vercel may only build
+          # the newest one, or may cancel our build because a newer commit's
+          # build took over. A missing/cancelled deployment for OUR sha is NOT
+          # a failure when a newer Production deployment exists that CONTAINS
+          # our commit (verified via the GitHub compare API) — the code is
+          # verifiably in production.
+          is_ancestor_of() {
+            # $1 = deployed sha. True when SHA (head) is BEHIND $1 (base) —
+            # i.e. our commit is contained in the deployed one.
+            [ "$1" = "$SHA" ] && return 0
+            status=$(gh api "repos/${REPO}/compare/$1...${SHA}" --jq '.status' 2>/dev/null || echo "")
+            [ "$status" = "behind" ]
+          }
+          superseded_by() {
+            # A READY Production deployment of a DIFFERENT sha that contains
+            # our commit.
+            shas=$(
+              gh api "repos/${REPO}/deployments?environment=Production&per_page=30" \
+                --jq "[.[] | select(.sha != \"${SHA}\") | .sha] | unique | .[0:10]" 2>/dev/null || echo '[]'
+            )
+            for target in $(printf '%s' "$shas" | jq -r '.[]'); do
+              tid=$(
+                gh api "repos/${REPO}/deployments?environment=Production&per_page=30" \
+                  --jq "[.[] | select(.sha == \"${target}\") | .id] | .[0]" 2>/dev/null || echo ""
+              )
+              [ -z "$tid" ] && continue
+              tstates=$(gh api "repos/${REPO}/deployments/${tid}/statuses?per_page=100" --jq '[.[].state]' 2>/dev/null || echo '[]')
+              if printf '%s' "$tstates" | jq -e 'index("success") != null' >/dev/null; then
+                if is_ancestor_of "$target"; then
+                  echo "Deployment of ${SHA:0:10} was superseded by a READY production deployment of ${target:0:10} that contains it — code is in production."
+                  return 0
+                fi
+              fi
+            done
+            return 1
+          }
           deadline=$((SECONDS + 1200)) # 20 minutes
           while (( SECONDS < deadline )); do
             # Production deployments for this SHA.
@@ -89,6 +126,11 @@ jobs:
                 exit 0
               fi
               if printf '%s' "$states" | jq -e 'index("failure") != null or index("error") != null or index("canceled") != null' >/dev/null; then
+                # Superseded? A newer READY production deployment that
+                # CONTAINS our commit means our code is in production.
+                if superseded_by; then
+                  exit 0
+                fi
                 echo "::error::Vercel production deployment for ${SHA:0:10} FAILED. Check the Vercel build logs — the production build runs 'prisma migrate deploy' (scripts/migrate-production.mjs) before 'next build'."
                 exit 1
               fi
@@ -96,5 +138,8 @@ jobs:
             echo "Deployment for ${SHA:0:10} pending (deployments: ${deployments}) — waiting 30s..."
             sleep 30
           done
+          if superseded_by; then
+            exit 0
+          fi
           echo "::error::Timed out waiting for a Production deployment of ${SHA:0:10}. Expected: the Vercel Git integration deploys every push to main. If it was intentionally paused, disable this workflow too."
           exit 1

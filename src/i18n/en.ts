@@ -371,7 +371,6 @@ export const en = {
       playground: "Playground",
       logs: "Logs",
       docs: "Docs",
-      notifications: "Notifications",
       settings: "Settings",
       groups: {
         content: "Content",
@@ -1046,7 +1045,9 @@ export const en = {
       title: "Activity",
       subtitle: "Your recent OTP events and authentication activity.",
       backToDashboard: "Back to Dashboard",
-      empty: "Activity feed loads here. Connect to /api/dashboard/activity for real data.",
+      emptyReal: "No activity yet. Sign-ups, sign-ins, and OTP events will appear here.",
+      loadError: "Could not load activity. Please try again.",
+      recent: "Most recent first",
     },
     widgets: {
       stats: {
@@ -1542,12 +1543,6 @@ export const en = {
       publicDocs: "Public docs",
       permalink: "Permalink",
     },
-    notifications: {
-      title: "Notifications",
-      subtitle: "Account and system notifications.",
-      backToDashboard: "Back to Dashboard",
-      empty: "No notifications.",
-    },
     common: {
       name: "Name",
       status: "Status",
@@ -1797,7 +1792,6 @@ export const en = {
       errors: { eyebrow: "Errors", headline: "Understand error codes", description: "Browse the full error catalog with causes, fixes, and debugging guidance.", cta: "View visual guide", backToProduct: "Back to Errors" },
       groups: { eyebrow: "Groups", headline: "Organize contacts", description: "Create groups, add members, and use groups as broadcast audiences.", cta: "View visual guide", backToProduct: "Back to Groups" },
       groupsGroupDetail: { eyebrow: "Group Detail", headline: "Manage group members", description: "View, add, and remove group members, edit group settings, and understand membership.", cta: "View visual guide", backToProduct: "Back to Group" },
-      notifications: { eyebrow: "Notifications", headline: "Stay informed", description: "Understand account and system notifications.", cta: "View visual guide", backToProduct: "Back to Notifications" },
       settings: { eyebrow: "Settings", headline: "Manage your account", description: "Update your profile, security settings, and account preferences.", cta: "View visual guide", backToProduct: "Back to Settings" },
       docs: { eyebrow: "Docs", headline: "API documentation", description: "Full reference for the Nixify v1 API: endpoints, authentication, webhooks, rate limits, and error codes.", cta: "View visual guide", backToProduct: "Back to Docs" },
     },
