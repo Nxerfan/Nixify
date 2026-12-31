@@ -6,14 +6,19 @@
  * The ENTIRE feature is disabled unless ALL of:
  *   - BANK_MELLI_PAYMENTS_ENABLED === "true"
  *   - BANK_MELLI_CARD_NUMBER is a non-placeholder 16-digit card number
- *   - SMS_WEBHOOK_SECRET is a non-placeholder secret
+ *   - SMS_WEBHOOK_SECRET is a non-placeholder, non-weak secret (min 16 chars —
+ *     the platform-wide `isInsecureSecretValue` standard)
+ *   - BANK_MELLI_PRICES_MINOR parses to a valid per-plan price table
+ *     (a half-configured feature must fail CLOSED, not 500 on first use)
  * Every endpoint calls `isBankMelliPaymentsEnabled()` FIRST and fails closed
  * (404 "not found") when disabled — the feature is invisible when off.
  *
  * ─── Flow (card-to-card pattern: exact unique amount suffix) ────────────────
  *
  *   1. createCardPaymentRequest(userId, plan, interval):
- *        - enforces ONE active pending payment per user + a cooldown;
+ *        - enforces ONE active pending payment per user (pre-check AND a DB
+ *          partial unique index — the index is the guarantee; the pre-check
+ *          gives the friendly error) + a cooldown;
  *        - computes a UNIQUE total amount: the operator-configured plan price
  *          (BANK_MELLI_PRICES_MINOR) with its last 3 digits replaced by a
  *          random suffix (100–999) unique among PENDING payments — the DB
@@ -21,15 +26,23 @@
  *   2. The user transfers that EXACT amount to the Bank Melli card.
  *   3. processIncomingBankSms(amountMinor, reference) — called by the
  *      authenticated SMS webhook — atomically transitions the ONE pending
- *      payment with that exact total to `matched` (CAS on status).
+ *      payment with that exact total to `matched` (CAS on status). A
+ *      re-delivered SMS (same bank reference) is recognized and ignored —
+ *      it can never match a FUTURE pending that recycled a historical total.
  *   4. An admin manually reviews matched payments and confirms (applies the
- *      plan) or rejects.
+ *      plan + expiry term) or rejects. WHO acted is persisted on the payment
+ *      (confirmedByAdminId / rejectedByAdminId) — a money-moving action
+ *      requires an audit trail.
  *
  * ─── Invariants ────────────────────────────────────────────────────────────
  *
- *   - At most one pending payment per user.
+ *   - At most one pending payment per user (DB partial unique index).
  *   - Exact-amount matching is atomic + idempotent (duplicate SMS for an
  *     already-matched payment is a safe no-op).
+ *   - A bank reference already seen on ANY payment never matches again
+ *     (re-delivered SMS cannot double-credit a recycled total).
+ *   - Confirm is transactional: status CAS + plan application commit or
+ *     roll back together (no "confirmed but plan never applied" state).
  *   - The raw SMS body is NEVER stored — only a bounded, sanitized
  *     alphanumeric smsReference (max 64 chars).
  *   - Expired payments never match (stale rows are expired first).
@@ -37,7 +50,7 @@
  */
 
 import { db } from "@/lib/db";
-import { isKnownInsecureSecret } from "@/lib/security/secret-strength";
+import { isInsecureSecretValue } from "@/lib/security/secret-strength";
 
 /** Payment lifetime: a request expires after 30 minutes. */
 export const CARD_PAYMENT_TTL_MS = 30 * 60 * 1000;
@@ -54,31 +67,20 @@ const SUFFIX_RETRIES = 25;
 
 export type CardPaymentInterval = "monthly" | "yearly";
 
+/** Plan term applied on confirm: monthly = 30 days, yearly = 365 days. */
+export const PLAN_INTERVAL_MS: Record<CardPaymentInterval, number> = {
+  monthly: 30 * 24 * 60 * 60 * 1000,
+  yearly: 365 * 24 * 60 * 60 * 1000,
+};
+
 // ─── Feature flag ───────────────────────────────────────────────────────────
 
-function isPlaceholder(v: string | undefined): boolean {
-  return !v || v.trim() === "" || isKnownInsecureSecret(v);
-}
-
 /**
- * True ONLY when the full feature is configured and explicitly enabled.
- * Fails closed on any missing/placeholder configuration.
+ * Validate + parse BANK_MELLI_PRICES_MINOR. Throws a descriptive (value-free)
+ * error on misconfiguration. Split out of getBankMelliPrices so the feature
+ * flag can verify the FULL configuration without swallowing errors.
  */
-export function isBankMelliPaymentsEnabled(): boolean {
-  if (process.env.BANK_MELLI_PAYMENTS_ENABLED !== "true") return false;
-  const card = process.env.BANK_MELLI_CARD_NUMBER?.replace(/[\s-]/g, "") ?? "";
-  if (!/^\d{16}$/.test(card)) return false;
-  if (isPlaceholder(process.env.SMS_WEBHOOK_SECRET)) return false;
-  return true;
-}
-
-/** The merchant card number (already validated 16 digits when enabled). */
-export function getBankMelliCardNumber(): string {
-  return process.env.BANK_MELLI_CARD_NUMBER!.replace(/[\s-]/g, "");
-}
-
-/** Prices (minor units, e.g. toman) per plan — operator-configured, validated. */
-export function getBankMelliPrices(): Record<string, number> {
+function validatePrices(): Record<string, number> {
   const raw = process.env.BANK_MELLI_PRICES_MINOR;
   if (!raw) throw new Error("Missing required env var: BANK_MELLI_PRICES_MINOR");
   let parsed: unknown;
@@ -100,6 +102,38 @@ export function getBankMelliPrices(): Record<string, number> {
   return out;
 }
 
+/**
+ * True ONLY when the FULL feature configuration is valid and explicitly
+ * enabled. Fails closed on any missing/placeholder/misconfigured value:
+ *   - the secret must pass `isInsecureSecretValue` (placeholder OR < 16 chars
+ *     — the same bar the platform sets for every other auth secret; a short
+ *     secret would make the webhook brute-forceable)
+ *   - the price table must parse (a half-configured feature 500s on first
+ *     use instead of failing closed).
+ */
+export function isBankMelliPaymentsEnabled(): boolean {
+  if (process.env.BANK_MELLI_PAYMENTS_ENABLED !== "true") return false;
+  const card = process.env.BANK_MELLI_CARD_NUMBER?.replace(/[\s-]/g, "") ?? "";
+  if (!/^\d{16}$/.test(card)) return false;
+  if (isInsecureSecretValue(process.env.SMS_WEBHOOK_SECRET)) return false;
+  try {
+    validatePrices();
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/** The merchant card number (already validated 16 digits when enabled). */
+export function getBankMelliCardNumber(): string {
+  return process.env.BANK_MELLI_CARD_NUMBER!.replace(/[\s-]/g, "");
+}
+
+/** Prices (minor units, e.g. toman) per plan — operator-configured, validated. */
+export function getBankMelliPrices(): Record<string, number> {
+  return validatePrices();
+}
+
 // ─── Request creation ───────────────────────────────────────────────────────
 
 export interface CardPaymentRequestResult {
@@ -119,10 +153,17 @@ export interface CardPaymentRequestResult {
   };
 }
 
+/** True when a thrown error is a Postgres/Prisma unique-constraint violation. */
+function isUniqueViolation(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /unique|duplicate/i.test(msg);
+}
+
 /**
  * Create a pending card payment with a UNIQUE exact amount.
  * Guards: feature flag (fail closed), plan/interval validity against the
- * operator price table, ONE active pending per user, cooldown.
+ * operator price table, ONE active pending per user (pre-check + DB partial
+ * unique index), cooldown.
  */
 export async function createCardPaymentRequest(
   userId: number,
@@ -142,7 +183,8 @@ export async function createCardPaymentRequest(
   // Expire the user's stale pendings first.
   await expireStalePaymentsForUser(userId);
 
-  // ONE active pending per user.
+  // ONE active pending per user (friendly pre-check; the partial unique index
+  // uq_card_payment_pending_user is the real guarantee against races).
   const active = await db.cardPayment.findFirst({
     where: { userId, status: "pending" },
     select: { id: true },
@@ -197,9 +239,18 @@ export async function createCardPaymentRequest(
       };
     } catch (err) {
       lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/Unique|duplicate/i.test(msg)) throw err;
-      // else: suffix collision — retry.
+      if (!isUniqueViolation(err)) throw err;
+      // A unique index fired. Distinguish WHICH one:
+      //   - uq_card_payment_pending_user (one pending per user) → a racing
+      //     concurrent request from this user won; surface the friendly error.
+      //   - uq_card_payment_pending_total (amount collision) → retry with a
+      //     fresh suffix.
+      const stillActive = await db.cardPayment.findFirst({
+        where: { userId, status: "pending" },
+        select: { id: true },
+      });
+      if (stillActive) return { ok: false, error: "active_payment_exists" };
+      // else: amount collision — retry.
     }
   }
   throw lastErr instanceof Error
@@ -247,6 +298,12 @@ export interface SmsMatchResult {
  * pending payment with the EXACT total amount to `matched`.
  * Idempotent (duplicate SMS → already_matched no-op). Expired pendings are
  * expired first and never match. The raw SMS body is never stored.
+ *
+ * SMS DEDUPE: a bank reference that has EVER been recorded on a payment is
+ * treated as a re-delivery and ignored. Without this, a bank re-delivery
+ * hitting a FUTURE pending that recycled a historical total (the pending
+ * unique index only constrains pending rows — 1/900 suffix draws) could
+ * double-match a single real transfer.
  */
 export async function processIncomingBankSms(
   amountMinor: number,
@@ -254,12 +311,24 @@ export async function processIncomingBankSms(
 ): Promise<SmsMatchResult> {
   await expireStalePayments();
 
+  const sanitizedRef = sanitizeSmsReference(reference);
+
+  // Dedupe by bank reference: if any payment already carries this reference,
+  // this is a re-delivery — a no-op regardless of which amounts are pending.
+  if (sanitizedRef) {
+    const seen = await db.cardPayment.findFirst({
+      where: { smsReference: sanitizedRef },
+      select: { id: true },
+    });
+    if (seen) return { ok: true, reason: "already_matched" };
+  }
+
   const updated = await db.cardPayment.updateMany({
     where: { status: "pending", totalAmountMinor: amountMinor },
     data: {
       status: "matched",
       matchedAt: new Date(),
-      smsReference: sanitizeSmsReference(reference),
+      smsReference: sanitizedRef,
     },
   });
 
@@ -286,45 +355,69 @@ export async function processIncomingBankSms(
 // ─── Manual receipt review (admin) ──────────────────────────────────────────
 
 /**
- * Confirm a matched payment: apply the plan to the user.
+ * Confirm a matched payment: apply the plan AND its expiry term to the user.
  * Only `matched` payments can be confirmed (CAS on status).
+ *
+ * TRANSACTIONAL (audit fix): the status CAS and the plan application commit
+ * or roll back TOGETHER — the previous two-statement version could leave a
+ * payment "confirmed" with the plan never applied and no retry path.
+ *
+ * @param paymentId the payment to confirm
+ * @param adminId   the acting AdminUser.id — persisted for the audit trail
  */
 export async function confirmCardPayment(
   paymentId: number,
+  adminId: number | null = null,
 ): Promise<{ ok: boolean; error?: "not_matched" | "not_found" }> {
-  const cas = await db.cardPayment.updateMany({
-    where: { id: paymentId, status: "matched" },
-    data: { status: "confirmed", confirmedAt: new Date() },
-  });
-  if (cas.count === 0) {
-    const exists = await db.cardPayment.findUnique({
+  return db.$transaction(async (tx) => {
+    const cas = await tx.cardPayment.updateMany({
+      where: { id: paymentId, status: "matched" },
+      data: { status: "confirmed", confirmedAt: new Date(), confirmedByAdminId: adminId },
+    });
+    if (cas.count === 0) {
+      const exists = await tx.cardPayment.findUnique({
+        where: { id: paymentId },
+        select: { status: true },
+      });
+      return { ok: false, error: exists ? ("not_matched" as const) : ("not_found" as const) };
+    }
+    const payment = await tx.cardPayment.findUnique({
       where: { id: paymentId },
-      select: { status: true },
+      select: { userId: true, plan: true, interval: true },
     });
-    return { ok: false, error: exists ? "not_matched" : "not_found" };
-  }
-  const payment = await db.cardPayment.findUnique({
-    where: { id: paymentId },
-    select: { userId: true, plan: true },
+    if (!payment) return { ok: false, error: "not_found" as const };
+
+    // Apply the plan — only catalog-valid plans are ever applied, WITH a
+    // term derived from the purchased interval (monthly=30d, yearly=365d).
+    // Without a term a monthly buyer would keep the plan forever.
+    if (payment.plan === "PRO" || payment.plan === "MAX") {
+      const interval: CardPaymentInterval =
+        payment.interval === "yearly" ? "yearly" : "monthly";
+      await tx.user.update({
+        where: { id: payment.userId },
+        data: {
+          plan: payment.plan,
+          planExpiresAt: new Date(Date.now() + PLAN_INTERVAL_MS[interval]),
+        },
+      });
+    }
+    return { ok: true };
   });
-  if (!payment) return { ok: false, error: "not_found" };
-  // Apply the plan — only catalog-valid plans are ever applied.
-  if (payment.plan === "PRO" || payment.plan === "MAX") {
-    await db.user.update({
-      where: { id: payment.userId },
-      data: { plan: payment.plan },
-    });
-  }
-  return { ok: true };
 }
 
-/** Reject a matched payment (CAS matched → rejected). Never changes the plan. */
+/**
+ * Reject a matched payment (CAS matched → rejected). Never changes the plan.
+ *
+ * @param paymentId the payment to reject
+ * @param adminId   the acting AdminUser.id — persisted for the audit trail
+ */
 export async function rejectCardPayment(
   paymentId: number,
+  adminId: number | null = null,
 ): Promise<{ ok: boolean; error?: "not_matched" | "not_found" }> {
   const cas = await db.cardPayment.updateMany({
     where: { id: paymentId, status: "matched" },
-    data: { status: "rejected", rejectedAt: new Date() },
+    data: { status: "rejected", rejectedAt: new Date(), rejectedByAdminId: adminId },
   });
   if (cas.count === 0) {
     const exists = await db.cardPayment.findUnique({

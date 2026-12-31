@@ -93,9 +93,12 @@ describe("AdminUser.id is never used as a User.id (tenant ownership)", () => {
 
   it("remaining AdminUser-id usages in /api/admin are ACTING-ADMIN audit call sites only", () => {
     // Walk every /api/admin route file; the only permitted call sites are the
-    // blog-comment moderation and broadcast review audit flows, which pass
-    // AdminUser.id as the acting-admin identity (hiddenByAdminId /
-    // reviewedByAdminId).
+    // audit flows that pass AdminUser.id as the ACTING-ADMIN identity:
+    //   - blog-comment moderation (hiddenByAdminId via hideComment/unhideComment)
+    //   - broadcast review (reviewedByAdminId via approve/rejectBroadcast)
+    //   - Bank Melli receipt review (confirmedByAdminId/rejectedByAdminId via
+    //     confirm/rejectCardPayment)
+    // These record WHO acted — never who owns a tenant resource.
     const adminDir = join(REPO_ROOT, "src/app/api/admin");
     const offenders: string[] = [];
     const walk = (dir: string) => {
@@ -107,7 +110,10 @@ describe("AdminUser.id is never used as a User.id (tenant ownership)", () => {
           const src = stripComments(readFileSync(full, "utf-8"));
           if (src.includes("Number(admin.sub)")) {
             const rel = full.slice(REPO_ROOT.length + 1);
-            const isAuditSite = rel.includes("comments") || rel.includes("broadcasts");
+            const isAuditSite =
+              rel.includes("comments") ||
+              rel.includes("broadcasts") ||
+              rel.includes("payments");
             if (!isAuditSite) offenders.push(rel);
           }
         }

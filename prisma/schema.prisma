@@ -36,6 +36,12 @@ model User {
   // "FREE" | "PRO" | "MAX". Changed by admin or billing webhook. Takes effect
   // on the next request — no re-login or new API key required.
   plan String @default("FREE")
+  // When a paid plan expires (card-to-card payments apply a period based on
+  // the purchased interval). Null = plan does not expire (FREE, or manually
+  // granted plans without a term). Lazy enforcement: plan resolution
+  // (getUserPlan + getAuthenticatedUser) downgrades to FREE past this date —
+  // guarded so a concurrent legitimate plan change is never clobbered.
+  planExpiresAt DateTime?
 
   // ---- Account lock (§9) ----
   lockedReason String? // "brute_force" | "admin" | null
@@ -297,6 +303,11 @@ model AdminUser {
   // Broadcast.reviewedByAdminId with ON DELETE SET NULL — admin row deletion
   // preserves broadcast audit history.
   broadcastsReviewed Broadcast[]
+  // Bank Melli payments confirmed/rejected by this admin (manual receipt
+  // review audit trail). ON DELETE SET NULL — admin row deletion preserves
+  // the payment audit history.
+  confirmedCardPayments CardPayment[] @relation("AdminUserConfirmedCardPayments")
+  rejectedCardPayments  CardPayment[] @relation("AdminUserRejectedCardPayments")
 }
 
 /// OTP event log — the analytics data source. Every discrete OTP lifecycle
@@ -1446,10 +1457,18 @@ model CardPayment {
   smsReference  String?
   confirmedAt   DateTime?
   rejectedAt    DateTime?
+  // Manual receipt review audit trail — WHICH admin confirmed/rejected.
+  // References AdminUser (NOT User); ON DELETE SET NULL preserves history.
+  confirmedByAdminId Int?
+  rejectedByAdminId  Int?
+  confirmedByAdmin   AdminUser? @relation("AdminUserConfirmedCardPayments", fields: [confirmedByAdminId], references: [id], onDelete: SetNull)
+  rejectedByAdmin    AdminUser? @relation("AdminUserRejectedCardPayments", fields: [rejectedByAdminId], references: [id], onDelete: SetNull)
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 
   @@index([status, totalAmountMinor])
   @@index([userId, status])
   @@index([expiresAt])
+  @@index([confirmedByAdminId])
+  @@index([rejectedByAdminId])
 }

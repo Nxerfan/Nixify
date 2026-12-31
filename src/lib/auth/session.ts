@@ -84,6 +84,7 @@ export async function getAuthenticatedUser() {
       emailVerified: true,
       profileCompleted: true,
       plan: true,
+      planExpiresAt: true,
       fullName: true,
       phoneNumber: true,
       createdAt: true,
@@ -99,6 +100,24 @@ export async function getAuthenticatedUser() {
 
   // 1. User no longer exists → session invalid.
   if (!user) return null;
+
+  // 1b. LAZY PLAN EXPIRY: a paid plan past its term (`planExpiresAt`, set by
+  // card-to-card payment confirmation) is effectively FREE. Downgrade (guarded
+  // so a concurrent legitimate plan change is never clobbered) and surface the
+  // effective plan to every session-authenticated route. Entitlement checks
+  // additionally enforce this in getUserPlan (API-key paths).
+  if (
+    user.plan !== "FREE" &&
+    user.planExpiresAt &&
+    user.planExpiresAt.getTime() <= Date.now()
+  ) {
+    await db.user.updateMany({
+      where: { id: user.id, plan: user.plan, planExpiresAt: user.planExpiresAt },
+      data: { plan: "FREE", planExpiresAt: null },
+    });
+    user.plan = "FREE";
+    user.planExpiresAt = null;
+  }
 
   // 2. Session-version mismatch → revoked session. Treat a missing legacy JWT
   //    claim as 0 (compatibility). Once the DB version is bumped above 0, any
