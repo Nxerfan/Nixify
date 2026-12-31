@@ -68,7 +68,7 @@ vi.mock("@/lib/entitlements/config", () => ({
 
 vi.mock("@/lib/dx/ssrf", () => ({
   validateWebhookDestination: vi.fn(),
-  SAFE_FETCH_OPTIONS: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+  safeFetchOptions: () => ({ redirect: "error", signal: AbortSignal.timeout(10_000) }),
 }));
 
 vi.mock("@/lib/dx/webhooks", () => ({

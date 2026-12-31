@@ -12,7 +12,7 @@
  */
 import { createHmac, randomBytes, randomUUID } from "crypto";
 import { db } from "@/lib/db";
-import { validateWebhookDestination, SAFE_FETCH_OPTIONS, type SsrfCheckResult } from "@/lib/dx/ssrf";
+import { validateWebhookDestination, safeFetchOptions, type SsrfCheckResult } from "@/lib/dx/ssrf";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
 
@@ -694,7 +694,7 @@ async function singleAttempt(
         "Nixify-Delivery-Id": deliveryUuid,
       },
       body: payload,
-      ...SAFE_FETCH_OPTIONS,
+      ...safeFetchOptions(), // fresh per-call 10s timeout (never a stale shared signal)
     });
     if (res.ok) return { ok: true, status: res.status, error: null };
     return { ok: false, status: res.status, error: null };
