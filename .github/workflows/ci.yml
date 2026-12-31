@@ -15,8 +15,8 @@ jobs:
     name: Code Quality
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
     steps:
       - uses: actions/checkout@v4
 
@@ -51,8 +51,8 @@ jobs:
     name: Contacts Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_CONTACT_INTEGRATION: "1"
     services:
@@ -99,8 +99,8 @@ jobs:
     name: Templates Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_TEMPLATE_INTEGRATION: "1"
     services:
@@ -147,8 +147,8 @@ jobs:
     name: Messaging Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_MESSAGING_INTEGRATION: "1"
     services:
@@ -195,8 +195,8 @@ jobs:
     name: Automation Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_AUTOMATION_INTEGRATION: "1"
     services:
@@ -243,8 +243,8 @@ jobs:
     name: Events Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_EVENTS_INTEGRATION: "1"
     services:
@@ -291,8 +291,8 @@ jobs:
     name: Webhooks & Logs Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_WEBHOOKS_INTEGRATION: "1"
     services:
@@ -339,8 +339,8 @@ jobs:
     name: Groups & Import Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_GROUPS_IMPORT_INTEGRATION: "1"
     services:
@@ -387,8 +387,8 @@ jobs:
     name: Consent & Suppression Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_CONSENT_SUPPRESSION_INTEGRATION: "1"
     services:
@@ -435,8 +435,8 @@ jobs:
     name: Broadcast Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_BROADCASTS_INTEGRATION: "1"
       # Required by getAppOrigin() — broadcast tests require absolute HTTPS
@@ -486,8 +486,8 @@ jobs:
     name: Deliverability Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_DELIVERABILITY_INTEGRATION: "1"
       NEXT_PUBLIC_APP_URL: "https://test.example.com"
@@ -535,8 +535,8 @@ jobs:
     name: Localization Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_LOCALIZATION_INTEGRATION: "1"
     services:
@@ -583,8 +583,8 @@ jobs:
     name: Localized OTP Messaging Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_OTP_LOCALIZATION: "1"
       NEXT_PUBLIC_APP_URL: "https://test.example.com"
@@ -632,8 +632,8 @@ jobs:
     name: Plans & Billing Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_BILLING_INTEGRATION: "1"
     services:
@@ -753,8 +753,8 @@ jobs:
     name: Account Deletion Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_ACCOUNT_DELETION_INTEGRATION: "1"
     services:
@@ -801,8 +801,8 @@ jobs:
     name: Signup Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_SIGNUP_INTEGRATION: "1"
     services:
@@ -849,8 +849,8 @@ jobs:
     name: Blog Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_BLOG_INTEGRATION: "1"
     services:
@@ -897,8 +897,8 @@ jobs:
     name: Onboarding Integration Tests
     runs-on: ubuntu-latest
     env:
-      OTP_PEPPER: "ci-test-pepper-32-bytes-hex-placeholder!!"
-      JWT_SECRET: "ci-test-jwt-secret-32-bytes-hex-placeholder!!"
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_ONBOARDING_INTEGRATION: "1"
     services:

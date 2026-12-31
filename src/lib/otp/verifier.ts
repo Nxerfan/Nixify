@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { assertUsableSecret } from "@/lib/security/secret-strength";
 import {
   generateOtpCode,
   hashOtpCode,
@@ -513,10 +514,12 @@ export async function lockoutRemainingMs(
   return remaining > 0 ? remaining : 0;
 }
 
+/**
+ * Fail-closed on insecure values (canonical `assertUsableSecret`) — mirrors
+ * `getPepper()` in generator.ts. The error message NEVER includes the value.
+ */
 function getPepper(): string {
-  const pepper = process.env.OTP_PEPPER;
-  if (!pepper) throw new Error("Missing required env var: OTP_PEPPER");
-  return pepper;
+  return assertUsableSecret("OTP_PEPPER", process.env.OTP_PEPPER);
 }
 
 // ---- Email rendering ------------------------------------------------------

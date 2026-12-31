@@ -1,4 +1,5 @@
 import { createHmac, randomInt, timingSafeEqual } from "crypto";
+import { assertUsableSecret } from "@/lib/security/secret-strength";
 
 /**
  * OTP code generation + cryptographic storage helpers (doc Phase 10 / §6).
@@ -27,10 +28,14 @@ export function generateOtpCode(length = OTP_LENGTH): string {
   return n.toString().padStart(length, "0");
 }
 
+/**
+ * Fail-closed on insecure values (canonical `assertUsableSecret`): a missing,
+ * empty, known-placeholder, or too-short OTP_PEPPER throws — never silently
+ * hashes OTP codes with a predictable pepper. The error message NEVER includes
+ * the pepper value.
+ */
 function getPepper(): string {
-  const pepper = process.env.OTP_PEPPER;
-  if (!pepper) throw new Error("Missing required env var: OTP_PEPPER");
-  return pepper;
+  return assertUsableSecret("OTP_PEPPER", process.env.OTP_PEPPER);
 }
 
 /**

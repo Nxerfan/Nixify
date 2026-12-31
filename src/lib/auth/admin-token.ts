@@ -31,15 +31,12 @@ export const ADMIN_JWT_ALG = "HS256";
  * signing secret in production. These are checked against `JWT_SECRET` so an
  * accidental `.env.example` copy or a development default cannot authenticate
  * a privileged admin session.
+ *
+ * The list lives in the canonical `secret-strength` module (single source of
+ * truth, shared with the user-session JWT secret and the OTP pepper) and is
+ * re-exported here for backwards compatibility with existing imports/tests.
  */
-const KNOWN_INSECURE_SECRETS: readonly string[] = [
-  "insecure",
-  "insecure-admin-secret",
-  "replace-with-32-char-hex-string",
-  "replace-with-different-32-char-hex-string",
-  "test-jwt-secret-32-bytes-hex-placeholder!!",
-  "sukhan-dev-secret-DO-NOT-USE-IN-PRODUCTION-a7f3b2c1",
-];
+import { KNOWN_INSECURE_SECRETS } from "@/lib/security/secret-strength";
 
 /** True if the value is a known placeholder/insecure secret. */
 function isInsecureSecret(value: string): boolean {
