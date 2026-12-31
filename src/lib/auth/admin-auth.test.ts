@@ -414,7 +414,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("placeholder ADMIN_EMAIL (admin@nixify.dev) + real password → no AdminUser created", async () => {
     process.env.ADMIN_EMAIL = "admin@nixify.dev";
-    process.env.ADMIN_PASSWORD = "real-strong-password-123";
+    process.env.ADMIN_PASSWORD = "correct-horse-battery-9";
     await expect(runSeedAdmin()).rejects.toThrow("admin_bootstrap_config_invalid");
     expect(mockCreate).not.toHaveBeenCalled();
   });
@@ -435,7 +435,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("whitespace ADMIN_EMAIL → no AdminUser created", async () => {
     process.env.ADMIN_EMAIL = "   ";
-    process.env.ADMIN_PASSWORD = "real-strong-password-123";
+    process.env.ADMIN_PASSWORD = "correct-horse-battery-9";
     await expect(runSeedAdmin()).rejects.toThrow("admin_bootstrap_config_invalid");
     expect(mockCreate).not.toHaveBeenCalled();
   });
@@ -456,7 +456,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("ADMIN_EMAIL missing + ADMIN_PASSWORD present → fail closed (throw, no create)", async () => {
     delete process.env.ADMIN_EMAIL;
-    process.env.ADMIN_PASSWORD = "real-strong-password-123";
+    process.env.ADMIN_PASSWORD = "correct-horse-battery-9";
     await expect(runSeedAdmin()).rejects.toThrow("admin_bootstrap_config_invalid");
     expect(mockCreate).not.toHaveBeenCalled();
   });
@@ -470,7 +470,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("valid email + strong non-placeholder password → creates exactly once", async () => {
     process.env.ADMIN_EMAIL = "real-admin@example.com";
-    process.env.ADMIN_PASSWORD = "real-strong-password-123";
+    process.env.ADMIN_PASSWORD = "correct-horse-battery-9";
     mockFindUnique.mockResolvedValue(null); // no existing admin
     mockCreate.mockResolvedValue({ id: 1 });
     await runSeedAdmin();
@@ -482,7 +482,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("second call is idempotent (existing admin → no create)", async () => {
     process.env.ADMIN_EMAIL = "real-admin@example.com";
-    process.env.ADMIN_PASSWORD = "real-strong-password-123";
+    process.env.ADMIN_PASSWORD = "correct-horse-battery-9";
     mockFindUnique.mockResolvedValue({ id: 1 }); // existing admin
     await runSeedAdmin();
     expect(mockCreate).not.toHaveBeenCalled();
@@ -490,7 +490,7 @@ describe("seedAdmin — placeholder rejection + idempotent bootstrap", () => {
 
   it("existing admin password is NEVER overwritten from env", async () => {
     process.env.ADMIN_EMAIL = "real-admin@example.com";
-    process.env.ADMIN_PASSWORD = "new-different-password-456";
+    process.env.ADMIN_PASSWORD = "fresh-stable-opal-44";
     mockFindUnique.mockResolvedValue({ id: 1 }); // existing admin
     await runSeedAdmin();
     expect(mockCreate).not.toHaveBeenCalled(); // no create

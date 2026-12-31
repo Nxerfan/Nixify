@@ -1,10 +1,12 @@
 /**
  * Route-level tests for the authenticated provider-events ingestion endpoint.
  *
- * POST /api/internal/deliverability/provider-events (CRON_SECRET-authenticated).
- * These tests pin the HTTP boundary: auth, strict validation, response shape.
- * The state-machine behavior itself is covered by the DB-gated deliverability
- * integration suite (ingest → suppression → blocked send).
+ * POST /api/internal/deliverability/provider-events — DEDICATED signed auth
+ * (strict recheck item 6): X-Provider-Timestamp + X-Provider-Signature
+ * (HMAC-SHA256 over `${timestamp}.${rawBody}`) with the dedicated
+ * PROVIDER_EVENTS_SECRET. NO shared CRON_SECRET — the relay is a separate
+ * trust domain. These tests pin the HTTP boundary: auth, strict validation,
+ * response shape, body cap.
  *
  * The deliverability service is MOCKED — no DB required. Runs in "Code Quality".
  */
@@ -23,14 +25,26 @@ vi.mock("@/lib/deliverability/service", async (importOriginal) => {
 });
 
 import { POST } from "@//app/api/internal/deliverability/provider-events/route";
+import { createHmac } from "crypto";
 
-const SECRET = "test-cron-secret-abcdef123456";
+const SECRET = "provider-relay-test-secret-0123456789abcdef0123456789abcdef";
+
+/** Sign a body the way the relay does (documented scheme). */
+function signedHeaders(rawBody: string, tsOverride?: number): Record<string, string> {
+  const ts = tsOverride ?? Math.floor(Date.now() / 1000);
+  const sig = "v1=" + createHmac("sha256", SECRET).update(`${ts}.${rawBody}`).digest("hex");
+  return {
+    "X-Provider-Timestamp": String(ts),
+    "X-Provider-Signature": sig,
+  };
+}
 
 function makeRequest(body: unknown, headers: Record<string, string> = {}) {
+  const raw = typeof body === "string" ? body : JSON.stringify(body);
   return new Request("http://localhost/api/internal/deliverability/provider-events", {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
-    body: typeof body === "string" ? body : JSON.stringify(body),
+    body: raw,
   });
 }
 
@@ -46,28 +60,33 @@ const VALID_EVENT = {
 describe("provider-events ingestion route", () => {
   beforeEach(() => {
     ingestMock.mockReset();
-    process.env.CRON_SECRET = SECRET;
-  });
-
-  afterEach(() => {
+    process.env.PROVIDER_EVENTS_SECRET = SECRET;
     delete process.env.CRON_SECRET;
   });
 
-  it("rejects requests without the secret (401)", async () => {
+  afterEach(() => {
+    delete process.env.PROVIDER_EVENTS_SECRET;
+  });
+
+  it("rejects requests without a signature (401)", async () => {
     const res = await POST(makeRequest({ events: [VALID_EVENT] }));
     expect(res.status).toBe(401);
     expect(ingestMock).not.toHaveBeenCalled();
   });
 
-  it("rejects a wrong secret (401, constant-time generic error)", async () => {
+  it("rejects a wrong signature (401, constant-time generic error)", async () => {
+    const raw = JSON.stringify({ events: [VALID_EVENT] });
     const res = await POST(
-      makeRequest({ events: [VALID_EVENT] }, { "x-cron-secret": "wrong-secret" }),
+      makeRequest(raw, {
+        "X-Provider-Timestamp": String(Math.floor(Date.now() / 1000)),
+        "X-Provider-Signature": "v1=" + "a".repeat(64),
+      }),
     );
     expect(res.status).toBe(401);
     expect(ingestMock).not.toHaveBeenCalled();
   });
 
-  it("accepts the secret via Authorization: Bearer", async () => {
+  it("accepts a correctly signed request (timestamp + HMAC over the exact body)", async () => {
     ingestMock.mockResolvedValue({
       status: "applied",
       stateChanged: true,
@@ -77,7 +96,7 @@ describe("provider-events ingestion route", () => {
       eventId: "e1",
     });
     const res = await POST(
-      makeRequest({ events: [VALID_EVENT] }, { authorization: `Bearer ${SECRET}` }),
+      makeRequest(JSON.stringify({ events: [VALID_EVENT] }), signedHeaders(JSON.stringify({ events: [VALID_EVENT] }))),
     );
     expect(res.status).toBe(200);
     const json = await res.json();
@@ -91,14 +110,15 @@ describe("provider-events ingestion route", () => {
 
   it("returns 400 on invalid JSON", async () => {
     const res = await POST(
-      makeRequest("{not json", { authorization: `Bearer ${SECRET}` }),
+      makeRequest("{not json", signedHeaders("{not json")),
     );
     expect(res.status).toBe(400);
   });
 
   it("returns 400 when events is missing / not an array / empty", async () => {
     for (const body of [{}, { events: "x" }, { events: [] }]) {
-      const res = await POST(makeRequest(body, { authorization: `Bearer ${SECRET}` }));
+      const raw = JSON.stringify(body);
+      const res = await POST(makeRequest(raw, signedHeaders(raw)));
       expect(res.status).toBe(400);
     }
   });
@@ -108,7 +128,8 @@ describe("provider-events ingestion route", () => {
       ...VALID_EVENT,
       providerEventId: `evt-${i}`,
     }));
-    const res = await POST(makeRequest({ events }, { authorization: `Bearer ${SECRET}` }));
+    const raw = JSON.stringify({ events });
+    const res = await POST(makeRequest(raw, signedHeaders(raw)));
     expect(res.status).toBe(400);
   });
 
@@ -126,7 +147,7 @@ describe("provider-events ingestion route", () => {
     ];
     for (const [badEvent, expectedMsg] of cases) {
       const res = await POST(
-        makeRequest({ events: [badEvent] }, { authorization: `Bearer ${SECRET}` }),
+        makeRequest(JSON.stringify({ events: [badEvent] }), signedHeaders(JSON.stringify({ events: [badEvent] }))),
       );
       expect(res.status).toBe(400);
       const json = await res.json();
@@ -138,7 +159,7 @@ describe("provider-events ingestion route", () => {
   it("requires bounceType for bounce events", async () => {
     const { bounceType, ...noBounceType } = VALID_EVENT;
     const res = await POST(
-      makeRequest({ events: [noBounceType] }, { authorization: `Bearer ${SECRET}` }),
+      makeRequest(JSON.stringify({ events: [noBounceType] }), signedHeaders(JSON.stringify({ events: [noBounceType] }))),
     );
     expect(res.status).toBe(400);
     expect((await res.json()).error).toContain("bounceType must be hard or soft");
@@ -153,21 +174,17 @@ describe("provider-events ingestion route", () => {
       suppressedEmail: "a@example.com",
       eventId: "e1",
     });
-    const res = await POST(
-      makeRequest(
+    const raw = JSON.stringify({
+      events: [
         {
-          events: [
-            {
-              ...VALID_EVENT,
-              provider: "  smtp  ",
-              providerEventId: "  evt-1  ",
-              providerMessageId: "  msg-1  ",
-            },
-          ],
+          ...VALID_EVENT,
+          provider: "  smtp  ",
+          providerEventId: "  evt-1  ",
+          providerMessageId: "  msg-1  ",
         },
-        { authorization: `Bearer ${SECRET}` },
-      ),
-    );
+      ],
+    });
+    const res = await POST(makeRequest(raw, signedHeaders(raw)));
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.processed).toBe(1);
@@ -199,17 +216,13 @@ describe("provider-events ingestion route", () => {
         suppressedEmail: null,
         eventId: "e2",
       });
-    const res = await POST(
-      makeRequest(
-        {
-          events: [
-            { ...VALID_EVENT, providerEventId: "evt-bad" },
-            { ...VALID_EVENT, providerEventId: "evt-good", type: "delivered", bounceType: undefined },
-          ],
-        },
-        { authorization: `Bearer ${SECRET}` },
-      ),
-    );
+    const raw = JSON.stringify({
+      events: [
+        { ...VALID_EVENT, providerEventId: "evt-bad" },
+        { ...VALID_EVENT, providerEventId: "evt-good", type: "delivered", bounceType: undefined },
+      ],
+    });
+    const res = await POST(makeRequest(raw, signedHeaders(raw)));
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.results[0]).toEqual({ index: 0, status: "error" });

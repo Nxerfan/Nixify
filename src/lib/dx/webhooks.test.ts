@@ -17,6 +17,23 @@ import {
   type WebhookEvent,
 } from "@/lib/dx/webhooks";
 
+// STRICT-RECHECK ITEM 4: webhook delivery now goes through pinnedWebhookFetch
+// (SSRF-validated + IP-pinned node transport) instead of global fetch. Mock it
+// here so no real network happens; every former fetch stub/assertion uses this
+// mock (the delivery contract is unchanged — the transport underneath changed).
+vi.mock("@/lib/dx/ssrf", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/dx/ssrf")>();
+  return {
+    ...actual,
+    pinnedWebhookFetch: vi.fn(
+      async (_url: string, _init?: Record<string, unknown>) =>
+        ({ ok: true, status: 200, error: null }) as never,
+    ),
+  };
+});
+
+import { pinnedWebhookFetch } from "@/lib/dx/ssrf";
+
 /**
  * Phase 7 Webhook system — DB integration tests.
  *
@@ -65,7 +82,7 @@ import {
  * DB SETUP: mirror messaging service.test.ts. Create User + WebhookEndpoint
  * fixtures. Clean tables between tests. Use email prefix "wh-test-".
  *
- * `fetch` is mocked globally via vi.stubGlobal("fetch", vi.fn()) to avoid
+ * `pinnedWebhookFetch` (the SSRF-pinned delivery transport wrapper) is mocked
  * real network calls. SSRF dns.lookup uses public URLs only — no DNS mocking
  * needed for the DB tests (we use https://example.com / 1.1.1.1 literals).
  */
@@ -144,8 +161,10 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
   beforeEach(async () => {
     if (!setupComplete) return;
 
-    // Reset the global fetch mock between tests.
-    vi.stubGlobal("fetch", vi.fn());
+    // Reset the pinned-delivery mock between tests.
+    vi.mocked(pinnedWebhookFetch).mockClear();
+    vi.mocked(pinnedWebhookFetch).mockReset();
+    vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
     // Clean all webhook rows owned by our test users + system endpoints we
     // created. Same cleanup as the messaging suite.
@@ -419,9 +438,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       await scheduleUserWebhookDeliveries(userA, makeEvent());
 
       // Mock fetch to succeed.
-      vi.mocked(fetch).mockResolvedValue(
-        new Response("ok", { status: 200 }) as any,
-      );
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
       // Run 2 concurrent processors — they should NOT double-deliver.
       const [r1, r2] = await Promise.all([
@@ -433,7 +450,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       expect(totalProcessed).toBe(1); // exactly ONE of them got the job
 
       // fetch called exactly once (no double delivery).
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(pinnedWebhookFetch).toHaveBeenCalledTimes(1);
     });
 
     it("stale lock recovery: job stuck in 'processing' with lockedAt > 5min → reset to pending", async () => {
@@ -450,7 +467,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
 
       // Run the processor — should recover the stale lock + retry.
       // Mock fetch to succeed on the recovery retry.
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
       const result = await processWebhookQueue();
       expect(result.recovered).toBe(1);
@@ -478,11 +495,11 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       });
 
       // Mock fetch — should NOT be called because the job is not stale.
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
       const result = await processWebhookQueue();
       expect(result.recovered).toBe(0); // active lock not stolen
-      expect(fetch).not.toHaveBeenCalled(); // job NOT picked up
+      expect(pinnedWebhookFetch).not.toHaveBeenCalled(); // job NOT picked up
 
       // The job is still locked by the original worker.
       const job = await db.webhookQueue.findFirst({
@@ -512,7 +529,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       });
 
       // fetch should NOT be called — recovery marks as failed.
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
       const result = await processWebhookQueue();
       expect(result.recovered).toBe(0); // recovery didn't re-queue (max attempts)
@@ -536,7 +553,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       const ep = await createEndpoint({ userId: userA, events: "*" });
       await scheduleUserWebhookDeliveries(userA, makeEvent());
 
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
 
       await processWebhookQueue();
 
@@ -558,9 +575,11 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
 
       // Mock fetch to throw an error with a SENSITIVE message — verify it
       // does NOT get persisted to lastError.
-      vi.mocked(fetch).mockRejectedValue(
-        new Error("password=secret token=abc123 RAW_CREDENTIAL_LEAK"),
-      );
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({
+        ok: false,
+        status: null,
+        error: new Error("password=secret token=abc123 RAW_CREDENTIAL_LEAK"),
+      });
 
       await processWebhookQueue();
 
@@ -656,7 +675,7 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       });
 
       // Process — recovery should mark both queue + delivery as failed.
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
       const result = await processWebhookQueue();
       expect(result.recovered).toBe(0);
 
@@ -727,10 +746,10 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
 
       // Process — the failed job should NOT be claimed (claimPendingJobs
       // only claims status=pending).
-      vi.mocked(fetch).mockResolvedValue(new Response("ok", { status: 200 }) as any);
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({ ok: true, status: 200, error: null });
       const result = await processWebhookQueue();
       expect(result.processed).toBe(0);
-      expect(fetch).not.toHaveBeenCalled();
+      expect(pinnedWebhookFetch).not.toHaveBeenCalled();
 
       // Job remains failed.
       const afterJob = await db.webhookQueue.findFirst({ where: { id: job!.id } });
@@ -858,9 +877,11 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
       await scheduleUserWebhookDeliveries(userA, makeEvent());
 
       // Deliberately sensitive error message — verify it does NOT leak.
-      vi.mocked(fetch).mockRejectedValue(
-        new Error("password=secret api_key=sk_live_xyz RAW_CREDENTIAL_LEAK"),
-      );
+      vi.mocked(pinnedWebhookFetch).mockResolvedValue({
+        ok: false,
+        status: null,
+        error: new Error("password=secret api_key=sk_live_xyz RAW_CREDENTIAL_LEAK"),
+      });
 
       await processWebhookQueue();
 

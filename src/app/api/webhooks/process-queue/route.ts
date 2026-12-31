@@ -23,7 +23,7 @@ export const dynamic = "force-dynamic";
  * is missing/placeholder. Development allows without secret.
  */
 export async function POST(req: Request) {
-  const auth = verifyCronSecret(req);
+  const auth = await verifyCronSecret(req);
   if (!auth.ok) return auth.response;
 
   try {

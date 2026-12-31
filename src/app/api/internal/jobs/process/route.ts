@@ -21,7 +21,7 @@ export const dynamic = "force-dynamic";
  */
 export async function POST(req: Request) {
   // ---- CRON_SECRET verification (canonical helper). ----
-  const auth = verifyCronSecret(req);
+  const auth = await verifyCronSecret(req);
   if (!auth.ok) return auth.response;
 
   // ---- Recover stale locks first ----

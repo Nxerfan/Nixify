@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "crypto";
 import { db } from "@/lib/db";
+import { isProductionLikeRuntime } from "@/lib/dx/runtime";
 
 /**
  * API key generation, hashing, and verification.
@@ -111,10 +112,13 @@ export async function verifyApiKey(rawKey: string, ip?: string): Promise<Verifie
   if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) {
     return { ok: false, reason: "expired" };
   }
-  // Fail closed: dev/test keys are unusable against a production runtime.
+  // Fail closed: dev/test keys are unusable against a production-like runtime.
   // (Vercel sets NODE_ENV=production for both production AND preview builds —
-  // preview deployments are equally public URLs and get the same gate.)
-  if (record.environment === "development" && process.env.NODE_ENV === "production") {
+  // and VERCEL_ENV=preview must ALSO reject dev keys INDEPENDENT of NODE_ENV,
+  // e.g. a preview deploy running with NODE_ENV unset/development. Preview
+  // deployments are equally public URLs and get the same gate. Strict recheck
+  // item 5.)
+  if (record.environment === "development" && isProductionLikeRuntime()) {
     return { ok: false, reason: "env_mismatch", keyId: record.id };
   }
   // Update last-used (best-effort, non-blocking).

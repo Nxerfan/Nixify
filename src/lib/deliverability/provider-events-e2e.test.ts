@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
+import { createHmac } from "crypto";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/password";
 import { createTemplate } from "@/lib/transactional-templates";
@@ -17,8 +18,10 @@ import { POST as ingestProviderEventsRoute } from "@/app/api/internal/deliverabi
  *
  * GATED — runs when RUN_DELIVERABILITY_INTEGRATION=1 AND TEST_DATABASE_URL is
  * set (the CI "Deliverability Integration Tests" job). Uses the REAL route
- * handler (no mocking of the deliverability service) with a CRON_SECRET
- * request — the same authentication an operator relay uses.
+ * handler (no mocking of the deliverability service) with a SIGNED request —
+ * X-Provider-Timestamp + X-Provider-Signature HMAC over the raw body with
+ * the dedicated PROVIDER_EVENTS_SECRET (strict recheck item 6) — the same
+ * authentication an operator relay uses.
  */
 
 const RUN = process.env.RUN_DELIVERABILITY_INTEGRATION === "1";
@@ -49,13 +52,14 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
   let setupComplete = false;
   const provider = new FakeSmtpProvider();
   const RECIPIENT = "e2e-recipient@example.com";
-  const SECRET = "e2e-cron-secret-0123456789abcdef";
+  const SECRET = "e2e-provider-relay-secret-0123456789abcdef012345";
   let originalSecret: string | undefined;
 
   beforeAll(async () => {
     await db.$queryRaw`SELECT 1`;
-    originalSecret = process.env.CRON_SECRET;
-    process.env.CRON_SECRET = SECRET;
+    originalSecret = process.env.PROVIDER_EVENTS_SECRET;
+    process.env.PROVIDER_EVENTS_SECRET = SECRET;
+    delete process.env.CRON_SECRET; // must NOT authorize this route
 
     const suppUserIds = (await db.user.findMany({ where: { email: { contains: "deliverability-e2e-" } }, select: { id: true } })).map((u) => u.id);
     await db.suppressionEvent.deleteMany({ where: { userId: { in: suppUserIds } } });
@@ -109,7 +113,7 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
   });
 
   afterAll(async () => {
-    process.env.CRON_SECRET = originalSecret;
+    process.env.PROVIDER_EVENTS_SECRET = originalSecret;
     if (!setupComplete) {
       await db.$disconnect();
       return;
@@ -138,6 +142,22 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
     };
   }
 
+
+  /** Build a SIGNED relay request over the exact raw body (relay auth scheme). */
+  function signedRelayRequest(rawBody: string): Request {
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = "v1=" + createHmac("sha256", SECRET).update(`${ts}.${rawBody}`).digest("hex");
+    return new Request("http://localhost/api/internal/deliverability/provider-events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": sig,
+      },
+      body: rawBody,
+    });
+  }
+
   it("routes a relay bounce event through the state machine into a suppression that blocks the next send", async () => {
     // ---- Step 1: a successful transactional send (provider accepted). ----
     const sendResult = await sendTransactionalEmail(
@@ -155,27 +175,19 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
     const providerMessageId = delivery.providerMessageId as string;
 
     // ---- Step 2: ingest a hard-bounce event through the authenticated route. ----
-    const request = new Request(
-      "http://localhost/api/internal/deliverability/provider-events",
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${SECRET}`,
-        },
-        body: JSON.stringify({
-          events: [
-            {
-              provider: "smtp",
-              providerEventId: `e2e-bounce-${providerMessageId}`,
-              type: "bounced",
-              bounceType: "hard",
-              providerMessageId,
-              occurredAt: new Date().toISOString(),
-            },
-          ],
-        }),
-      },
+    const request = signedRelayRequest(
+      JSON.stringify({
+        events: [
+          {
+            provider: "smtp",
+            providerEventId: `e2e-bounce-${providerMessageId}`,
+            type: "bounced",
+            bounceType: "hard",
+            providerMessageId,
+            occurredAt: new Date().toISOString(),
+          },
+        ],
+      }),
     );
     const routeRes = await ingestProviderEventsRoute(request);
     expect(routeRes.status).toBe(200);
@@ -219,13 +231,8 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
     const providerMessageId = delivery.providerMessageId as string;
 
     const res = await ingestProviderEventsRoute(
-      new Request("http://localhost/api/internal/deliverability/provider-events", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-cron-secret": SECRET,
-        },
-        body: JSON.stringify({
+      signedRelayRequest(
+        JSON.stringify({
           events: [
             {
               provider: "smtp",
@@ -235,7 +242,7 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
             },
           ],
         }),
-      }),
+      ),
     );
     expect(res.status).toBe(200);
     const json = await res.json();
@@ -272,12 +279,7 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
         },
       ],
     });
-    const mkReq = () =>
-      new Request("http://localhost/api/internal/deliverability/provider-events", {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${SECRET}` },
-        body,
-      });
+    const mkReq = () => signedRelayRequest(body);
     const first = await ingestProviderEventsRoute(mkReq());
     const second = await ingestProviderEventsRoute(mkReq());
     const firstJson = await first.json();
@@ -292,10 +294,8 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
 
   it("an unknown providerMessageId is reported as unknown_delivery (no crash, no state change)", async () => {
     const res = await ingestProviderEventsRoute(
-      new Request("http://localhost/api/internal/deliverability/provider-events", {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${SECRET}` },
-        body: JSON.stringify({
+      signedRelayRequest(
+        JSON.stringify({
           events: [
             {
               provider: "smtp",
@@ -305,7 +305,7 @@ describe.skipIf(!RUN)("Provider-event ingestion → suppression → blocked send
             },
           ],
         }),
-      }),
+      ),
     );
     expect(res.status).toBe(200);
     const json = await res.json();

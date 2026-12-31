@@ -22,14 +22,12 @@ import { localizeAuthError } from "@/lib/auth/errors";
  * The previous broken flow:
  *   1. sendOtp(email, "signup") → POST /signup with a RANDOM temp password
  *   2. verifyOtp → mark verified + session
- *   3. signup(name, email, realPassword) → POST /signup AGAIN → EMAIL_EXISTS
- *
- * The old `sendOtp(email, "signup")` generated `temppass_${random}` and called
- * /signup with it. The real password was only sent in a SECOND /signup call
- * after OTP verification — which correctly failed with EMAIL_EXISTS because
- * the user was already verified. That left the account with the TEMP password
- * hash, not the real one, and the client showed a failure after a successful
- * OTP verification.
+ *   3. signup(name, email, realPassword) → POST /signup AGAIN → the old server
+ *      rejected this with EMAIL_EXISTS because the user was already verified
+ *      (today the server answers uniformly — 201 "code sent" — for
+ *      enumeration resistance, so this legacy failure mode no longer occurs).
+ *      That left the account with the TEMP password hash, not the real one,
+ *      and the client showed a failure after a successful OTP verification.
  *
  * The fix: `signup()` is the single entry point for account creation. It
  * sends the real password + fullName once. `sendOtp(email, "signup")` is

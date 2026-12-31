@@ -12,6 +12,7 @@ import {
 } from "@/lib/auth/admin-token";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
+import { validateAdminPasswordStrength } from "@/lib/db/seed-guard";
 
 /**
  * Admin authentication (separate from user auth — different cookie, different
@@ -136,6 +137,7 @@ const KNOWN_PLACEHOLDER_PASSWORDS: readonly string[] = [
  *   - empty/whitespace             → "empty" (fail closed)
  *   - known placeholder email      → "placeholder_email" (fail closed)
  *   - known placeholder password   → "placeholder_password" (fail closed)
+ *   - weak password (short/common/one-class/derived) → "weak_password" (fail closed)
  *   - valid complete config        → null (proceed to create)
  *
  * Only the BOTH-absent state is a silent skip. Every partial config is treated
@@ -154,6 +156,11 @@ function validateBootstrapConfig(email: string | undefined, password: string | u
   // Check for known placeholder/example values.
   if (KNOWN_PLACEHOLDER_EMAILS.includes(trimmedEmail)) return "placeholder_email";
   if (KNOWN_PLACEHOLDER_PASSWORDS.includes(trimmedPassword)) return "placeholder_password";
+  // Strength gate (strict recheck item 2): the runtime bootstrap admin must
+  // satisfy the SAME canonical strength policy as prisma/seed.ts — a known
+  // placeholder list alone misses short/common/one-class passwords.
+  const strength = validateAdminPasswordStrength(trimmedEmail, password);
+  if (!strength.ok) return "weak_password";
   return null;
 }
 

@@ -46,7 +46,15 @@ model User {
   // ---- Account lock (§9) ----
   lockedReason String? // "brute_force" | "admin" | null
   lockedUntil  DateTime?
-  lockedAt     DateTime?
+  lockedAt    DateTime?
+
+  // ---- Login throttling (strict recheck item 3) ----
+  // Consecutive failed password attempts on /api/auth/login. Reset to 0 on a
+  // successful login. When the count crosses LOGIN_FAILURE_LOCK_THRESHOLD the
+  // account is locked with escalating backoff (never a silent per-request
+  // counter — the value lives in the DB so serverless invocations share it).
+  failedLoginAttempts Int       @default(0)
+  lastFailedLoginAt   DateTime?
 
   // ---- Session revocation (session-version security) ----
   // Monotonically increasing version. Included in newly issued JWTs as
