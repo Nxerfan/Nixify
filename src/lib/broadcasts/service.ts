@@ -358,10 +358,24 @@ export async function updateBroadcast(
     targetGroupId: merged.audienceType === AUDIENCE_TYPES.ALL_CONTACTS ? null : merged.targetGroupId,
   };
 
-  const updated = await db.broadcast.update({
-    where: { id: broadcast.id },
+  // ATOMIC edit guard (audited TOCTOU fix): the status filter lives in the
+  // UPDATE's WHERE clause, not in a prior read. A concurrent launch that
+  // flips draft → queued between our read and this write can no longer land
+  // content edits on a non-draft campaign — the CAS simply matches zero rows
+  // and we re-read to produce the correct error.
+  const updatedCount = await db.broadcast.updateMany({
+    where: { id: broadcast.id, userId, status: { in: [...EDITABLE_STATUSES] } },
     data,
   });
+  if (updatedCount.count === 0) {
+    const current = await db.broadcast.findUnique({
+      where: { id: broadcast.id },
+      select: { status: true },
+    });
+    if (!current) return null; // deleted concurrently — same as not found
+    throw new BroadcastValidationError("Broadcast content can only be edited while in draft status.");
+  }
+  const updated = await db.broadcast.findUniqueOrThrow({ where: { id: broadcast.id } });
   return toSummary(updated, await deriveCounts(updated.id));
 }
 
@@ -375,8 +389,25 @@ export async function deleteBroadcast(userId: number, broadcastId: string): Prom
   if (broadcast.status !== BROADCAST_STATUSES.DRAFT) {
     throw new BroadcastValidationError("Only draft broadcasts can be deleted. Use cancel instead.");
   }
-  await db.broadcast.delete({ where: { id: broadcast.id } });
-  return true;
+
+  // ATOMIC draft-only delete (audited TOCTOU fix): the status filter lives in
+  // the DELETE's WHERE clause. A concurrent launch that flips draft → queued
+  // between the read above and this write can no longer cascade-delete a
+  // queued/sending campaign's recipient snapshot — the CAS matches zero rows
+  // and we re-read to produce the correct error.
+  const deleted = await db.broadcast.deleteMany({
+    where: { id: broadcast.id, userId, status: BROADCAST_STATUSES.DRAFT },
+  });
+  if (deleted.count === 1) return true;
+
+  // Zero rows matched — either deleted by a concurrent request (idempotent
+  // not-found) or its status changed (concurrent launch/review downgrade).
+  const current = await db.broadcast.findUnique({
+    where: { id: broadcast.id },
+    select: { status: true },
+  });
+  if (!current) return false;
+  throw new BroadcastValidationError("Only draft broadcasts can be deleted. Use cancel instead.");
 }
 
 // ---- Preview (DB-side aggregation) ---------------------------------------
@@ -584,6 +615,36 @@ export async function launchBroadcast(
         },
       });
       if (claimed.count === 0) {
+        // CAS lost — a concurrent launch (different idempotency key, e.g. a
+        // double-click where the dashboard minted a fresh key per click)
+        // already flipped draft → queued/review_pending. The winner created
+        // the recipient snapshot; this call must NOT error (the user's intent
+        // — launch this campaign — is already satisfied). Return the CURRENT
+        // state as a replay-style success instead of a misleading 400.
+        const current = await tx.broadcast.findUnique({
+          where: { id: broadcast.id },
+          select: { status: true, reviewStatus: true },
+        });
+        const LAUNCHED_STATES = new Set<string>([
+          BROADCAST_STATUSES.QUEUED,
+          BROADCAST_STATUSES.REVIEW_PENDING,
+          BROADCAST_STATUSES.SENDING,
+          BROADCAST_STATUSES.PAUSED_QUOTA,
+          BROADCAST_STATUSES.COMPLETED,
+        ]);
+        if (current && LAUNCHED_STATES.has(current.status)) {
+          const recipientCount = await tx.broadcastRecipient.count({
+            where: { broadcastId: broadcast.id },
+          });
+          return {
+            launched: false, // we did not launch it — a concurrent request did
+            broadcastId,
+            status: current.status,
+            reviewStatus: current.reviewStatus,
+            recipientCount,
+            requiresReview: current.status === BROADCAST_STATUSES.REVIEW_PENDING,
+          };
+        }
         throw new BroadcastValidationError("Broadcast is no longer in draft status (concurrent launch).");
       }
 
@@ -970,6 +1031,64 @@ export interface ProcessResult {
 }
 
 /**
+ * Deterministic, starvation-free selection of due campaigns for the queue
+ * processor.
+ *
+ * Contract (audited defects fixed here):
+ *   1. STABLE ORDERING — createdAt asc, id asc (launch order). A Postgres
+ *      unordered LIMIT is not FIFO: with more due campaigns than the batch
+ *      size, some campaigns could be starved indefinitely.
+ *   2. QUOTA-PAUSED STABILITY — a `paused_quota` campaign with a FUTURE
+ *      `quotaResumeAt` is EXCLUDED. It stays in its stable paused state
+ *      (no per-tick status flip-flop, no 2 writes + full pipeline per minute
+ *      for up to a month) and does not occupy selection slots that active
+ *      queued campaigns need.
+ *   3. SCHEDULING GATE — future-scheduled campaigns are excluded (same as
+ *      the per-campaign re-check inside processBroadcast).
+ */
+export async function selectDueBroadcastIds(limit = 10): Promise<number[]> {
+  const now = new Date();
+  const rows = await db.broadcast.findMany({
+    where: {
+      AND: [
+        { status: { in: [BROADCAST_STATUSES.QUEUED, BROADCAST_STATUSES.PAUSED_QUOTA, BROADCAST_STATUSES.SENDING] } },
+        // Future-scheduled campaigns are not due yet.
+        { OR: [{ scheduledAt: null }, { scheduledAt: { lte: now } }] },
+        // Quota-paused campaigns retry only at/after their resume time.
+        {
+          OR: [
+            { status: { not: BROADCAST_STATUSES.PAUSED_QUOTA } },
+            { quotaResumeAt: null },
+            { quotaResumeAt: { lte: now } },
+          ],
+        },
+      ],
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: { id: true },
+    take: limit, // Bounded per invocation.
+  });
+  return rows.map((r) => r.id);
+}
+
+/**
+ * Compute the bounded quota-retry time when a campaign pauses for quota
+ * exhaustion.
+ *
+ * - Normal case: the entitlements engine's `resetAt` (next quota period
+ *   start) — the campaign resumes exactly when quota is available again.
+ * - Unknown resetAt (engine could not determine it): a bounded 1-hour
+ *   backoff instead of an unbounded retry loop.
+ * - Floor of 5 minutes: even if resetAt is (stale-)in the past, the next
+ *   retry is at least 5 minutes away — never a per-tick hot loop.
+ */
+export function computeQuotaResumeAt(resetAt: Date | null, now = new Date()): Date {
+  const target = resetAt ? resetAt.getTime() : now.getTime() + 60 * 60 * 1000;
+  const floored = Math.max(target, now.getTime() + 5 * 60 * 1000);
+  return new Date(floored);
+}
+
+/**
  * Process a single broadcast: claim a batch, send each recipient, finalize.
  *
  * Per-recipient flow:
@@ -1016,11 +1135,14 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
   // Don't process future-scheduled broadcasts.
   if (broadcast.scheduledAt && broadcast.scheduledAt.getTime() > Date.now()) return result;
 
-  // Transition queued → sending (CAS).
+  // Transition queued/paused_quota → sending (CAS). Clearing quotaResumeAt on
+  // resume: the campaign is leaving its stable paused state and will either
+  // send (quota reset — the intended resume path) or re-pause with a FRESH,
+  // monotonic resume time (bounded backoff).
   if (broadcast.status === BROADCAST_STATUSES.QUEUED || broadcast.status === BROADCAST_STATUSES.PAUSED_QUOTA) {
     await db.broadcast.updateMany({
       where: { id: broadcast.id, status: { in: [BROADCAST_STATUSES.QUEUED, BROADCAST_STATUSES.PAUSED_QUOTA] } },
-      data: { status: BROADCAST_STATUSES.SENDING, startedAt: new Date() },
+      data: { status: BROADCAST_STATUSES.SENDING, startedAt: new Date(), quotaResumeAt: null },
     });
   }
 
@@ -1037,6 +1159,13 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
   for (const recipientId of recipientIds) {
     result.processed++;
     await processRecipient(broadcast, recipientId, workerId, emailProvider, result);
+    // Quota exhausted mid-batch: STOP. The campaign is paused, every claimed
+    // but unprocessed recipient has been safely re-pended by the pause path —
+    // but the remaining claimed recipients in THIS batch must not each burn
+    // contact reads + eligibility + JWE mint + render + quota transactions
+    // just to be denied again. Break with a clear resume condition
+    // (quotaResumeAt) instead of churning through the rest of the batch.
+    if (result.quotaPaused) break;
   }
 
   // Try to finalize after the batch.
@@ -1184,10 +1313,20 @@ async function processRecipient(
     if (usage.reason === "quota_exhausted") {
       // Quota exhausted — pause the broadcast, transition dispatching → pending
       // (no provider call has happened, so safe to re-queue).
+      // quotaResumeAt is set at pause time (computed from the entitlements
+      // resetAt with a bounded floor) — the queue selection skips this
+      // campaign until then, so it stays in a stable paused state instead of
+      // hot-looping every cron tick.
       // Only set quotaPaused if the Broadcast actually transitions sending → paused_quota.
       const pauseResult = await db.broadcast.updateMany({
         where: { id: broadcast.id, status: BROADCAST_STATUSES.SENDING },
-        data: { status: BROADCAST_STATUSES.PAUSED_QUOTA },
+        data: {
+          status: BROADCAST_STATUSES.PAUSED_QUOTA,
+          quotaResumeAt: computeQuotaResumeAt(usage.resetAt ?? null),
+          // Surface the pause reason on the campaign record (observability —
+          // was previously never written anywhere).
+          lastError: "quota_exhausted",
+        },
       });
       await db.broadcastRecipient.updateMany({
         where: { id: recipientId, status: RECIPIENT_STATUSES.DISPATCHING, lockedBy: workerId },
@@ -1202,9 +1341,18 @@ async function processRecipient(
       if (pauseResult.count === 1) {
         result.quotaPaused = true;
       } else {
-        const recheck = await db.broadcast.findUnique({ where: { id: broadcast.id }, select: { status: true } });
+        const recheck = await db.broadcast.findUnique({ where: { id: broadcast.id }, select: { status: true, quotaResumeAt: true } });
         if (recheck?.status === BROADCAST_STATUSES.PAUSED_QUOTA) {
           result.quotaPaused = true;
+          // A concurrent worker paused first but (older code path) without a
+          // resume time — backfill a bounded one so the campaign cannot
+          // hot-loop.
+          if (!recheck.quotaResumeAt) {
+            await db.broadcast.updateMany({
+              where: { id: broadcast.id, status: BROADCAST_STATUSES.PAUSED_QUOTA, quotaResumeAt: null },
+              data: { quotaResumeAt: computeQuotaResumeAt(usage.resetAt ?? null) },
+            });
+          }
         }
       }
       return;

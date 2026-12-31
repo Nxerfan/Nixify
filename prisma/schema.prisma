@@ -1071,6 +1071,13 @@ model Broadcast {
   reviewedByAdminId Int?
   reviewReason      String?
   lastError         String?
+  // Set when the campaign pauses for quota exhaustion: the earliest time the
+  // queue processor may RETRY the campaign (quota period reset, floored to a
+  // bounded backoff). NULL = no quota pause / immediately retryable. The
+  // process-queue selection EXCLUDES paused_quota campaigns whose
+  // quotaResumeAt is in the future — they stay in a stable paused state
+  // instead of hot-looping every cron tick.
+  quotaResumeAt     DateTime?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
