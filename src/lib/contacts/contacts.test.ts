@@ -187,6 +187,62 @@ describe.skipIf(!RUN)("Contacts Service", () => {
     expect(eventsAfterRepeat).toBe(1); // Still just "contact.created"
   });
 
+  // ─── STRICT-RECHECK ITEM 14 — attributes preservation + race safety ───
+
+  it("an upsert that OMITS attributes preserves the stored attributes (no wipe)", async () => {
+    // Seed with attributes.
+    const seeded = await upsertContact(userA, {
+      email: "attrs-preserve@example.com",
+      name: "Ada",
+      attributes: { tier: "gold", region: "eu" },
+    });
+    expect(seeded.created).toBe(true);
+
+    // Re-upsert with ONLY a name change — attributes omitted.
+    const r = await upsertContact(userA, {
+      email: "attrs-preserve@example.com",
+      name: "Ada Lovelace",
+    });
+    expect(r.created).toBe(false);
+    expect(r.changed).toBe(true);
+
+    const after = await db.contact.findUnique({
+      where: { userId_email: { userId: userA, email: "attrs-preserve@example.com" } },
+    });
+    // The stored attributes are INTACT — not {}, not null.
+    expect(after!.attributes).toEqual({ tier: "gold", region: "eu" });
+  });
+
+  it("an explicit attributes object still REPLACES the stored one (real update path)", async () => {
+    await upsertContact(userA, {
+      email: "attrs-replace@example.com",
+      attributes: { tier: "gold" },
+    });
+    const r = await upsertContact(userA, {
+      email: "attrs-replace@example.com",
+      attributes: { tier: "silver" },
+    });
+    expect(r.changed).toBe(true);
+    const after = await db.contact.findUnique({
+      where: { userId_email: { userId: userA, email: "attrs-replace@example.com" } },
+    });
+    expect(after!.attributes).toEqual({ tier: "silver" });
+  });
+
+  it("CONCURRENT upserts of a brand-new contact: exactly one created, no 500, no duplicate", async () => {
+    const email = `race-${Date.now()}@example.com`;
+    // Two upserts race on the same (user, email). The (userId, email) UNIQUE
+    // constraint decides: one INSERT wins, the loser completes as an UPDATE.
+    const [a, b] = await Promise.all([
+      upsertContact(userA, { email, name: "Winner" }),
+      upsertContact(userA, { email, name: "Loser" }),
+    ]);
+    const createdCount = [a, b].filter((r) => r.created).length;
+    expect(createdCount).toBe(1); // EXACTLY one created
+    const total = await db.contact.count({ where: { userId: userA, email } });
+    expect(total).toBe(1); // no duplicate rows
+  });
+
   it("same email under two different users creates separate contacts", async () => {
     const cA = await upsertContact(userA, {
       email: "shared@example.com",

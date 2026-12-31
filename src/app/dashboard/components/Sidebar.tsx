@@ -24,6 +24,7 @@ import {
   ShieldOff,
   Megaphone,
   LogOut,
+  Folder,
   type LucideIcon,
 } from "lucide-react";
 import { useTranslations } from "@/lib/i18n/LocaleProvider";
@@ -68,6 +69,7 @@ const NAV_ITEMS: NavItem[] = [
   // Content — email, contacts, broadcasts
   { key: "dashboard.nav.deliveries", icon: Mail, href: "/dashboard/deliveries", group: "content" },
   { key: "dashboard.nav.contacts", icon: Users, href: "/dashboard/contacts", group: "content" },
+  { key: "dashboard.nav.groupsNav", icon: Folder, href: "/dashboard/groups", group: "content" },
   { key: "dashboard.nav.suppressions", icon: ShieldOff, href: "/dashboard/suppressions", group: "content" },
   { key: "dashboard.nav.broadcasts", icon: Megaphone, href: "/dashboard/broadcasts", group: "content" },
   { key: "dashboard.nav.templates", icon: FileText, href: "/dashboard/templates", group: "content" },

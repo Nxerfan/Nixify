@@ -55,6 +55,26 @@ interface DeliveriesState {
   page_size: number;
 }
 
+interface DeliveryEventRow {
+  id: number;
+  eventType: string;
+  occurredAt: string;
+  metadataJson: string | null;
+}
+
+interface DeliveryDetail {
+  deliveryId: string;
+  sourceType: string;
+  sourceId: string | null;
+  provider: string;
+  providerMessageId: string | null;
+  currentStatus: string;
+  lastErrorCode: string | null;
+  createdAt: string;
+  updatedAt: string;
+  events: DeliveryEventRow[];
+}
+
 export default function DeliveriesPage() {
   const router = useRouter();
   const t = useTranslations();
@@ -67,6 +87,35 @@ export default function DeliveriesPage() {
   const [sourceType, setSourceType] = useState<string>("");
   const [status, setStatus] = useState<string>("");
   const [provider, setProvider] = useState<string>("");
+  // STRICT-RECHECK ITEM 12 — expandable row detail + event history.
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [detailCache, setDetailCache] = useState<Record<string, DeliveryDetail>>({});
+  const [detailLoading, setDetailLoading] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  async function toggleExpanded(deliveryId: string) {
+    if (expandedId === deliveryId) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(deliveryId);
+    if (detailCache[deliveryId]) return; // already loaded
+    setDetailLoading(deliveryId);
+    setDetailError(null);
+    try {
+      const res = await fetch(`/api/dashboard/deliveries/${encodeURIComponent(deliveryId)}`);
+      if (!res.ok) {
+        setDetailError(t("dashboard.deliveries.detailFailed"));
+        return;
+      }
+      const json = (await res.json()) as { delivery: DeliveryDetail };
+      setDetailCache((prev) => ({ ...prev, [deliveryId]: json.delivery }));
+    } catch {
+      setDetailError(t("dashboard.deliveries.detailFailed"));
+    } finally {
+      setDetailLoading(null);
+    }
+  }
 
   const fetchDeliveries = useCallback(async () => {
     setLoading(true);
@@ -257,25 +306,15 @@ export default function DeliveriesPage() {
                   </thead>
                   <tbody>
                     {data.deliveries.map((d) => (
-                      <tr key={d.deliveryId} className="border-b last:border-0 hover:bg-muted/30">
-                        <td className="px-3 py-2">
-                          <StatusBadge
-                            status={d.currentStatus}
-                            label={t(`dashboard.deliveries.status_${d.currentStatus}`) || d.currentStatus}
-                          />
-                        </td>
-                        <td className="px-3 py-2">{t(`dashboard.deliveries.source_${d.sourceType}`) || d.sourceType}</td>
-                        <td className="px-3 py-2 font-mono text-xs">{d.provider}</td>
-                        <td dir="ltr" className="max-w-40 truncate px-3 py-2 font-mono text-xs text-muted-foreground" title={d.providerMessageId ?? undefined}>
-                          {d.providerMessageId ?? "—"}
-                        </td>
-                        <td dir="ltr" className="max-w-32 truncate px-3 py-2 font-mono text-xs text-muted-foreground" title={d.lastErrorCode ?? undefined}>
-                          {d.lastErrorCode ?? "—"}
-                        </td>
-                        <td className="px-3 py-2 text-xs text-muted-foreground">
-                          {new Date(d.createdAt).toLocaleString()}
-                        </td>
-                      </tr>
+                      <RowGroup
+                        key={d.deliveryId}
+                        row={d}
+                        expanded={expandedId === d.deliveryId}
+                        detail={detailCache[d.deliveryId] ?? null}
+                        detailLoading={detailLoading === d.deliveryId}
+                        detailError={expandedId === d.deliveryId ? detailError : null}
+                        onToggle={() => toggleExpanded(d.deliveryId)}
+                      />
                     ))}
                   </tbody>
                 </table>
@@ -315,6 +354,123 @@ export default function DeliveriesPage() {
       </div>
       <GuideBanner guideSlug="emails" />
     </>
+  );
+}
+
+/** A delivery row + its expandable detail/event-history row (strict recheck item 12). */
+function RowGroup({
+  row,
+  expanded,
+  detail,
+  detailLoading,
+  detailError,
+  onToggle,
+}: {
+  row: DeliveryRow;
+  expanded: boolean;
+  detail: DeliveryDetail | null;
+  detailLoading: boolean;
+  detailError: string | null;
+  onToggle: () => void;
+}) {
+  const t = useTranslations();
+  return (
+    <>
+      <tr
+        className={`cursor-pointer border-b last:border-0 hover:bg-muted/30 ${expanded ? "bg-muted/40" : ""}`}
+        onClick={onToggle}
+        aria-expanded={expanded}
+        data-testid={`delivery-row-${row.deliveryId}`}
+      >
+        <td className="px-3 py-2">
+          <span className="inline-flex items-center gap-1">
+            <ChevronRight
+              className={`h-3.5 w-3.5 text-muted-foreground/60 transition-transform ${expanded ? "rotate-90" : ""}`}
+              aria-hidden
+            />
+            <StatusBadge
+              status={row.currentStatus}
+              label={t(`dashboard.deliveries.status_${row.currentStatus}`) || row.currentStatus}
+            />
+          </span>
+        </td>
+        <td className="px-3 py-2">{t(`dashboard.deliveries.source_${row.sourceType}`) || row.sourceType}</td>
+        <td className="px-3 py-2 font-mono text-xs">{row.provider}</td>
+        <td dir="ltr" className="max-w-40 truncate px-3 py-2 font-mono text-xs text-muted-foreground" title={row.providerMessageId ?? undefined}>
+          {row.providerMessageId ?? "—"}
+        </td>
+        <td dir="ltr" className="max-w-32 truncate px-3 py-2 font-mono text-xs text-muted-foreground" title={row.lastErrorCode ?? undefined}>
+          {row.lastErrorCode ?? "—"}
+        </td>
+        <td className="px-3 py-2 text-xs text-muted-foreground">
+          {new Date(row.createdAt).toLocaleString()}
+        </td>
+      </tr>
+      {expanded && (
+        <tr className="border-b bg-muted/20">
+          <td colSpan={6} className="px-4 py-4">
+            <div className="grid gap-3 lg:grid-cols-[2fr_3fr]">
+              {/* Delivery detail */}
+              <div className="space-y-1.5 text-xs">
+                <p className="font-semibold text-foreground">{t("dashboard.deliveries.detailTitle")}</p>
+                <DetailLine label={t("dashboard.deliveries.deliveryIdLabel")} value={row.deliveryId} mono />
+                <DetailLine label={t("dashboard.deliveries.sourceIdLabel")} value={row.sourceId ?? "—"} mono />
+                <DetailLine
+                  label={t("dashboard.deliveries.columnMessageId")}
+                  value={row.providerMessageId ?? "—"}
+                  mono
+                />
+                <DetailLine
+                  label={t("dashboard.deliveries.columnError")}
+                  value={row.lastErrorCode ?? "—"}
+                  mono
+                />
+              </div>
+              {/* Event history */}
+              <div className="space-y-1.5 text-xs">
+                <p className="font-semibold text-foreground">{t("dashboard.deliveries.eventHistory")}</p>
+                {detailLoading ? (
+                  <p className="text-muted-foreground">{t("dashboard.deliveries.loadingDetail")}</p>
+                ) : detailError ? (
+                  <p className="text-rose-600 dark:text-rose-400">{detailError}</p>
+                ) : !detail ? (
+                  <p className="text-muted-foreground">{t("dashboard.deliveries.loadingDetail")}</p>
+                ) : detail.events.length === 0 ? (
+                  <p className="text-muted-foreground">{t("dashboard.deliveries.noEvents")}</p>
+                ) : (
+                  <ol className="space-y-1">
+                    {detail.events.map((e) => (
+                      <li
+                        key={e.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border/50 bg-background/60 px-2 py-1"
+                      >
+                        <span dir="ltr" className="font-mono text-[11px] text-foreground">
+                          {e.eventType}
+                        </span>
+                        <span dir="ltr" className="text-[11px] text-muted-foreground">
+                          {new Date(e.occurredAt).toLocaleString()}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+function DetailLine({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+  return (
+    <p className="flex items-baseline justify-between gap-2">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span dir="ltr" className={`truncate text-right text-foreground ${mono ? "font-mono text-[11px]" : ""}`}>
+        {value}
+      </span>
+    </p>
   );
 }
 

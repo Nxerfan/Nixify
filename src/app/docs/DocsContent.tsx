@@ -14,6 +14,7 @@ import { useToast } from "@/hooks/use-toast";
 import {
   BookOpen, Copy, Rocket, KeyRound, Package, Send,
   Webhook, Gauge, AlertCircle, History, ChevronRight, Sparkles, ExternalLink,
+  Layers,
 } from "lucide-react";
 
 /**
@@ -236,7 +237,7 @@ console.log((await verify.json()).verified); // true`}
               <Card className="border-border bg-card/60 backdrop-blur-xl">
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2 text-foreground"><Send className="h-5 w-5 text-emerald-600 dark:text-emerald-400" /> API Reference</CardTitle>
-                  <CardDescription className="text-muted-foreground">Three endpoints, one purpose: verify an email address.</CardDescription>
+                  <CardDescription className="text-muted-foreground">The complete v1 REST surface: OTP, contacts, groups, messages, broadcasts, deliveries, suppressions, and events.</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-6">
                   <EndpointDoc
@@ -333,6 +334,94 @@ console.log((await verify.json()).verified); // true`}
                     and plan-entitlement errors (<code dir="ltr" className="font-mono">quota_exceeded</code>,
                     <code dir="ltr" className="font-mono">feature_not_available</code>). See the Error Codes section below for the full catalog.
                   </p>
+                </CardContent>
+              </Card>
+
+              <Card className="border-border bg-card/60 backdrop-blur-xl">
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2 text-foreground"><Layers className="h-5 w-5 text-emerald-600 dark:text-emerald-400" /> REST Resources (complete v1 surface)</CardTitle>
+                  <CardDescription className="text-muted-foreground">Every public v1 endpoint. All require <code dir="ltr" className="font-mono">Authorization: Bearer &lt;API key&gt;</code>; tenant-scoped to the key owner.</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4 text-sm">
+                  <p className="text-muted-foreground">
+                    The OTP endpoints above are the verification core. The platform also exposes the full resource API below —
+                    every route is tenant-scoped, rate-limited, and quota-metered like the OTP endpoints.
+                  </p>
+                  {[
+                    { group: "OTP (verification)", rows: [
+                      ["POST", "/api/v1/otp/send", "Issue + deliver a new OTP code"],
+                      ["POST", "/api/v1/otp/verify", "Verify a code (single-use, max 5 attempts)"],
+                      ["POST", "/api/v1/otp/resend", "Resend the current code for an email/purpose"],
+                    ]},
+                    { group: "Contacts", rows: [
+                      ["GET", "/api/v1/contacts", "List the key owner\u2019s contacts (paginated)"],
+                      ["POST", "/api/v1/contacts", "Create or idempotently upsert a contact"],
+                      ["GET", "/api/v1/contacts/{id}", "Fetch one contact"],
+                      ["PATCH", "/api/v1/contacts/{id}", "Update name/attributes/marketing status"],
+                      ["DELETE", "/api/v1/contacts/{id}", "Delete a contact"],
+                      ["POST", "/api/v1/contacts/{id}/subscribe", "Re-subscribe a contact (marketing consent)"],
+                      ["POST", "/api/v1/contacts/{id}/unsubscribe", "Unsubscribe a contact (sets marketing status)"],
+                      ["GET", "/api/v1/contacts/{id}/consent", "Read the consent state + history"],
+                    ]},
+                    { group: "Groups", rows: [
+                      ["GET", "/api/v1/groups", "List groups with member counts"],
+                      ["POST", "/api/v1/groups", "Create a group (unique name per account)"],
+                      ["GET", "/api/v1/groups/{groupId}", "Fetch one group"],
+                      ["PATCH", "/api/v1/groups/{groupId}", "Rename / edit the description"],
+                      ["DELETE", "/api/v1/groups/{groupId}", "Delete a group (contacts are kept)"],
+                      ["GET", "/api/v1/groups/{groupId}/contacts", "List group members (paginated)"],
+                      ["POST", "/api/v1/groups/{groupId}/contacts", "Add an existing contact as a member"],
+                      ["DELETE", "/api/v1/groups/{groupId}/contacts/{contactId}", "Remove a member from the group"],
+                    ]},
+                    { group: "Messages", rows: [
+                      ["POST", "/api/v1/messages/send", "Send a transactional email from a template (requires an Idempotency-Key header)"],
+                    ]},
+                    { group: "Broadcasts", rows: [
+                      ["GET", "/api/v1/broadcasts", "List broadcasts (paginated)"],
+                      ["POST", "/api/v1/broadcasts", "Create a draft broadcast (all contacts, or a target group)"],
+                      ["GET", "/api/v1/broadcasts/{broadcastId}", "Fetch one broadcast with counters"],
+                      ["PATCH", "/api/v1/broadcasts/{broadcastId}", "Edit a draft (subject, content, audience, target group)"],
+                      ["POST", "/api/v1/broadcasts/{broadcastId}/launch", "Queue the broadcast for sending"],
+                      ["POST", "/api/v1/broadcasts/{broadcastId}/preview", "Render a preview for a test contact"],
+                      ["POST", "/api/v1/broadcasts/{broadcastId}/cancel", "Cancel a queued/sending broadcast"],
+                    ]},
+                    { group: "Deliveries (deliverability)", rows: [
+                      ["GET", "/api/v1/deliveries", "List the key owner\u2019s email deliveries with filters"],
+                      ["GET", "/api/v1/deliveries/{deliveryId}", "Fetch one delivery with its full event history"],
+                    ]},
+                    { group: "Suppressions", rows: [
+                      ["GET", "/api/v1/suppressions", "List suppression entries (reason filters)"],
+                      ["POST", "/api/v1/suppressions", "Add a suppression entry"],
+                      ["DELETE", "/api/v1/suppressions/{suppressionId}", "Remove a suppression entry"],
+                    ]},
+                    { group: "Events", rows: [
+                      ["GET", "/api/v1/events", "Query the key owner\u2019s event log (type + date filters)"],
+                    ]},
+                  ].map((g) => (
+                    <div key={g.group}>
+                      <h4 className="mb-1.5 font-medium text-foreground">{g.group}</h4>
+                      <div className="overflow-x-auto rounded-lg border border-border">
+                        <table className="w-full text-xs">
+                          <tbody>
+                            {g.rows.map(([method, path, desc]) => (
+                              <tr key={method + path} className="border-b last:border-0">
+                                <td className="w-16 px-3 py-1.5 font-mono font-semibold text-emerald-600 dark:text-emerald-400" dir="ltr">{method}</td>
+                                <td className="whitespace-nowrap px-3 py-1.5 font-mono text-muted-foreground" dir="ltr">{path}</td>
+                                <td className="px-3 py-1.5 text-muted-foreground">{desc}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-muted-foreground">
+                    <strong className="text-foreground">Dashboard-only (no public API):</strong> transactional email templates
+                    are created and edited in the dashboard (<code dir="ltr" className="font-mono">/dashboard/templates</code>) and
+                    referenced by slug from <code dir="ltr" className="font-mono">POST /api/v1/messages/send</code>. There is
+                    deliberately no public templates endpoint in v1 — do not expect
+                    <code dir="ltr" className="font-mono"> /api/v1/templates</code> to exist.
+                  </div>
                 </CardContent>
               </Card>
             </section>
@@ -518,9 +607,14 @@ function verify(secret, payload, signatureHeader) {
                   <CardDescription className="text-muted-foreground">Notable changes to the v1 API.</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4 text-sm">
+                  <ChangeItem version="v1.3" date="2026-12-31">
+                    <li>API reference now documents the COMPLETE v1 REST surface (contacts, groups, messages, broadcasts, deliveries, suppressions, events) — previously the docs presented only the three OTP endpoints.</li>
+                    <li>Transaction templates are documented as dashboard-only: referenced by slug from <code dir="ltr" className="font-mono">POST /api/v1/messages/send</code>; there is deliberately no public templates endpoint in v1.</li>
+                    <li>Playground snippets now respect the HTTP method and produce correctly escaped, copy-ready code in all 8 languages; every snippet for <code dir="ltr" className="font-mono">messages/send</code> carries a fresh Idempotency-Key.</li>
+                  </ChangeItem>
                   <ChangeItem version="v1.0.0" date="2026-07-06">
                     <li>Initial public release.</li>
-                    <li>Endpoints: <code dir="ltr" className="font-mono">/api/v1/otp/send</code>, <code dir="ltr" className="font-mono">/api/v1/otp/verify</code>, <code dir="ltr" className="font-mono">/api/v1/otp/resend</code>.</li>
+                    <li>OTP endpoints: <code dir="ltr" className="font-mono">/api/v1/otp/send</code>, <code dir="ltr" className="font-mono">/api/v1/otp/verify</code>, <code dir="ltr" className="font-mono">/api/v1/otp/resend</code>.</li>
                     <li>API keys (mg_test_ / mg_live_) with full + read_only scopes.</li>
                     <li>Webhooks with HMAC-SHA256 signed deliveries (<code dir="ltr" className="font-mono">Nixify-Signature</code> + <code dir="ltr" className="font-mono">Nixify-Event</code> headers).</li>
                     <li>Sandbox mode is automatic for <code dir="ltr" className="font-mono">mg_test_</code> keys: OTPs are persisted but not emailed; the plaintext code is returned in the response. The optional <code dir="ltr" className="font-mono">X-Sandbox-Simulate</code> header forces simulated errors (rate_limited, locked, expired, mismatch, smtp_error) for testing.</li>
