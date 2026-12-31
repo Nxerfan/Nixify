@@ -293,6 +293,55 @@ export function DocsContent() {
         </Note>
       </DocsChapter>
 
+      {/* ─── Send Message (transactional) ─── */}
+      <DocsChapter
+        id="send-message"
+        icon={Send}
+        title={isFa ? "ارسال پیام تراکنشی" : "Send Transactional Message"}
+        description={isFa ? "یک ایمیل تراکنشی از یکی از قالب‌های خود ارسال کنید." : "Send a transactional email from one of your templates."}
+        badge="POST"
+      >
+        <EndpointBlock method="POST" path="/api/v1/messages/send" />
+        <ParamTable params={[
+          { name: "to", type: "string", required: true, description: isFa ? "ایمیل گیرنده" : "Recipient email address" },
+          { name: "template_slug", type: "string", required: true, description: isFa ? "نامک قالب تراکنشی شما (از صفحهٔ قالب‌ها)" : "Your transactional template slug (from the Templates page)" },
+          { name: "template_version", type: "number", required: false, description: isFa ? "نسخهٔ تاریخی مشخص؛ حذف = نسخهٔ فعلی" : "Explicit historical version; omit = current version" },
+          { name: "variables", type: "object", required: true, description: isFa ? "مقادیر متغیرهای قالب (فقط مقادیر اسکالر)" : "Template variable values (scalar values only)" },
+        ]} />
+        <p className="font-medium text-foreground">{isFa ? "هدر الزامی" : "Required header"}</p>
+        <ParamTable params={[
+          { name: "Idempotency-Key", type: "header", required: true, description: isFa ? "۸ تا ۱۲۸ نویسه — یکتا در هر عملیات منطقی. ارسال مجدد همان کلید + همان بدنه، همان پیام را بازمی‌گرداند (بدون ارسال دوباره یا کسر دوبارهٔ سهمیه). همان کلید با بدنهٔ متفاوت → خطای 409." : "8-128 characters — unique per logical operation. Retrying the same key + same body returns the same message (no re-send, no double quota). Same key with a different body → 409 conflict." },
+        ]} />
+        <CodeBlock
+          lang="curl"
+          label="curl"
+          code={`curl -X POST ${API_BASE}/messages/send \\
+  -H "Authorization: Bearer $NIXIFY_API_KEY" \\
+  -H "Idempotency-Key: my-unique-key-123" \\
+  -H "Content-Type: application/json" \\
+  -d '{"to":"user@example.com","template_slug":"welcome","variables":{"name":"Alice"}}'`}
+        />
+        <CodeBlock
+          lang="json"
+          label={isFa ? "پاسخ (ایجاد موفق)" : "Response (created)"}
+          code={`{
+  "message_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "sent",
+  "request_id": "req_abc123"
+}`}
+        />
+        <Note type="info">
+          {isFa
+            ? "کلید تولیدی (mg_live_) لازم است؛ در محیط تولید کلید آزمایشی (mg_test_) با خطای live_key_required (403) رد می‌شود. گیرنده‌ای که آدرسش سرکوب شده (bounce سخت یا شکایت هرزنامه) با خطای recipient_suppressed رد می‌شود — ایمیل OTP هیچ‌وقت سرکوب نمی‌شود."
+            : "A user-owned live key (mg_live_) is required; a test key (mg_test_) is rejected with live_key_required (403) in production. A recipient whose address is suppressed (hard bounce or spam complaint) is rejected with recipient_suppressed — OTP mail is never suppressed."}
+        </Note>
+        <Note type="warning">
+          {isFa
+            ? "این نقطهٔ انتهایی قالب شما را رندر می‌کند و از سهمیهٔ MESSAGING_EMAILS کسر می‌کند. پاسخ 202 با status=pending یعنی همان درخواست هنوز در حال پردازش است — با همان Idempotency-Key دوباره poll کنید."
+            : "This endpoint renders YOUR template and consumes MESSAGING_EMAILS quota. A 202 with status=pending means the same request is still in flight — poll again with the same Idempotency-Key."}
+        </Note>
+      </DocsChapter>
+
       {/* ─── Webhooks ─── */}
       <DocsChapter
         id="webhooks"

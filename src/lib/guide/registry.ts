@@ -202,8 +202,20 @@ export const GUIDE_REGISTRY: GuideRegistry = {
     },
   ]),
 
-  // ─── Emails ─────────────────────────────────────────────────────────
+  // ─── Emails / Deliveries ───────────────────────────────────────────
   "/dashboard/emails": guide("/dashboard/emails", [
+    {
+      id: "intro",
+      steps: [
+        { id: "whatIs", duration: 4000, scene: "emailsIntro" },
+        { id: "delivery", duration: 4000, scene: "delivery" },
+        { id: "status", duration: 4000, scene: "status" },
+      ],
+    },
+  ]),
+  // The real deliveries page (the /dashboard/emails placeholder now
+  // redirects here) reuses the same guide.
+  "/dashboard/deliveries": guide("/dashboard/deliveries", [
     {
       id: "intro",
       steps: [

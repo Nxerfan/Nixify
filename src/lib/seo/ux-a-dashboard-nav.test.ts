@@ -139,12 +139,30 @@ describe("UX-A — dashboard page i18n coverage", () => {
     expect(page).not.toContain(">Activity<");
   });
 
-  it("emails page uses useTranslations for title/subtitle/back", () => {
-    const page = readSrc("app/dashboard/emails/page.tsx");
+  it("deliveries page uses useTranslations and is wired to the real deliveries API (no mock data)", () => {
+    const page = readSrc("app/dashboard/deliveries/page.tsx");
     expect(page).toContain("useTranslations");
-    expect(page).toContain("dashboard.emails.title");
+    expect(page).toContain("dashboard.deliveries.title");
+    expect(page).toContain("dashboard.deliveries.subtitle");
+    expect(page).toContain("dashboard.deliveries.backToDashboard");
+    // Real data wiring: the page fetches the authenticated deliveries API and
+    // supports every filter the API exposes + pagination.
+    expect(page).toContain("/api/dashboard/deliveries");
+    expect(page).toContain("sourceType");
+    expect(page).toContain("status");
+    expect(page).toContain("provider");
+    expect(page).toContain("page_size");
+    // No mock data.
+    expect(page).not.toContain("mock");
+    expect(page).not.toContain("MOCK_");
     expect(page).not.toContain("Back to Dashboard");
-    expect(page).not.toContain(">Emails<");
+  });
+
+  it("emails route redirects to the deliveries page (no placeholder)", () => {
+    const page = readSrc("app/dashboard/emails/page.tsx");
+    expect(page).toContain('redirect("/dashboard/deliveries")');
+    // The old placeholder empty-state is gone.
+    expect(page).not.toContain("dashboard.emails.empty");
   });
 
   it("notifications page uses useTranslations for title/subtitle/back", () => {
@@ -157,11 +175,45 @@ describe("UX-A — dashboard page i18n coverage", () => {
 
   it("dashboard i18n has section keys for all pages in both en and fa", () => {
     const sections = [
-      "activity", "emails", "branding", "apiKeys", "playground", "logs", "docs", "notifications",
+      "activity", "deliveries", "branding", "apiKeys", "playground", "logs", "docs", "notifications",
     ];
     for (const section of sections) {
       expect(EN_TS).toContain(`${section}: {`);
       expect(FA_TS).toContain(`${section}: {`);
     }
+  });
+});
+
+// ─── Playground coverage contract (supplement item 4) ─────────────────────
+
+describe("UX-A — playground coverage is explicit (no silent omissions)", () => {
+  const PAGE = readSrc("app/dashboard/playground/page.tsx");
+
+  it("supports the transactional send flow (not OTP-only)", () => {
+    expect(PAGE).toContain("/api/v1/messages/send");
+    expect(PAGE).toContain("requiresIdempotencyKey");
+    expect(PAGE).toContain("template_slug");
+  });
+
+  it("generates and forwards a REAL Idempotency-Key for flows that require it", () => {
+    // A fresh UUID is minted per send and forwarded in the request headers —
+    // never a dummy/placeholder key.
+    expect(PAGE).toContain("crypto.randomUUID");
+    expect(PAGE).toContain("\"Idempotency-Key\"");
+    expect(PAGE).not.toContain("dummy-idempotency-key");
+  });
+
+  it("states explicitly which flows are NOT available and why (no silent omissions)", () => {
+    expect(PAGE).toContain("coverageTitle");
+    expect(PAGE).toContain("coverageNotSupported");
+    expect(PAGE).toContain("coverageNoBroadcasts");
+    expect(PAGE).toContain("coverageNoImports");
+    expect(PAGE).toContain("coverageNoDestructive");
+  });
+
+  it("keeps the OTP flows (send / verify / resend)", () => {
+    expect(PAGE).toContain("/api/v1/otp/send");
+    expect(PAGE).toContain("/api/v1/otp/verify");
+    expect(PAGE).toContain("/api/v1/otp/resend");
   });
 });

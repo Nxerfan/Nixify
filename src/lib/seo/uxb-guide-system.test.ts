@@ -26,6 +26,7 @@ const EXPECTED_ROUTES = [
   "/dashboard",
   "/dashboard/activity",
   "/dashboard/emails",
+  "/dashboard/deliveries",
   "/dashboard/contacts",
   "/dashboard/contacts/import",
   "/dashboard/suppressions",

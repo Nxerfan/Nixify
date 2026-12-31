@@ -299,14 +299,14 @@ const REGISTRATIONS: Record<string, GuideRegistration> = {
       slug: "emails",
       routeKey: "emails",
       category: "messaging",
-      dashboardRoute: "/dashboard/emails",
+      dashboardRoute: "/dashboard/deliveries",
       title: {
-        en: "Sent Emails",
+        en: "Deliveries",
         fa: "ایمیل‌های ارسال‌شده",
       },
       description: {
-        en: "Track every email Nixify has delivered on your behalf. The dashboard page is a placeholder today; this guide teaches the concept of email delivery tracking honestly.",
-        fa: "ردیابی هر ایمیلی که Nixify از طرف شما ارسال کرده است. صفحهٔ داشبورد در حال حاضر یک نگه‌دارنده است؛ این راهنما مفهوم ردیابی تحویل ایمیل را صادقانه آموزش می‌دهد.",
+        en: "Track every email Nixify has delivered on your behalf. The Deliveries page is live and wired to the real deliveries API.",
+        fa: "ردیابی هر ایمیلی که Nixify از طرف شما ارسال کرده است. صفحهٔ تحویل‌ها زنده است و به API واقعی تحویل متصل شده.",
       },
       stepCount: 6,
       durationMin: 5,
