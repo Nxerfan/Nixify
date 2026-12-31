@@ -2,7 +2,20 @@
 
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Check } from "lucide-react";
+import { useTranslations } from "@/lib/i18n/LocaleProvider";
 import type { WidgetConfig } from "@/hooks/useWidgets";
+
+/**
+ * Stable per-widget dictionary keys (names/descriptions render localized;
+ * the persisted WidgetConfig keeps English defaults for backward-compatible
+ * localStorage entries from before localization).
+ */
+const WIDGET_META: Record<string, { nameKey: string; descriptionKey: string }> = {
+  "usage-chart": { nameKey: "dashboard.widgets.usageChart.title", descriptionKey: "dashboard.widgets.descriptions.usageChart" },
+  "quick-actions": { nameKey: "dashboard.widgets.quickActions.title", descriptionKey: "dashboard.widgets.descriptions.quickActions" },
+  "recent-activity": { nameKey: "dashboard.widgets.recentActivity.title", descriptionKey: "dashboard.widgets.descriptions.recentActivity" },
+  "tip-of-the-day": { nameKey: "dashboard.widgets.tips.title", descriptionKey: "dashboard.widgets.descriptions.tipOfTheDay" },
+};
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -26,7 +39,11 @@ export function WidgetLibrary({
   enabledWidgets,
   onToggle,
 }: WidgetLibraryProps) {
-  const allWidgets = [...enabledWidgets, ...availableWidgets].sort((a, b) => a.name.localeCompare(b.name));
+  const t = useTranslations();
+  const allWidgets = [...enabledWidgets, ...availableWidgets].sort((a, b) =>
+    (WIDGET_META[a.id] ? t(WIDGET_META[a.id].nameKey) : a.name)
+      .localeCompare(WIDGET_META[b.id] ? t(WIDGET_META[b.id].nameKey) : b.name),
+  );
 
   return (
     <AnimatePresence>
@@ -48,7 +65,7 @@ export function WidgetLibrary({
             transition={{ type: "spring", stiffness: 350, damping: 35 }}
           >
             <div className="mb-6 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-foreground">Widget Library</h2>
+              <h2 className="text-sm font-semibold text-foreground">{t("dashboard.widgets.library.title")}</h2>
               <button
                 onClick={onClose}
                 className="rounded-lg p-1.5 text-muted-foreground/70 transition-colors hover:bg-border/50 hover:text-foreground"
@@ -67,15 +84,19 @@ export function WidgetLibrary({
                   transition={{ delay: i * 0.05, duration: 0.3, ease: EASE }}
                 >
                   <div className="min-w-0 flex-1 pr-3">
-                    <p className="truncate text-sm font-medium text-foreground">{widget.name}</p>
-                    <p className="truncate text-xs text-muted-foreground/50">{widget.description}</p>
+                    <p className="truncate text-sm font-medium text-foreground">
+                      {WIDGET_META[widget.id] ? t(WIDGET_META[widget.id].nameKey) : widget.name}
+                    </p>
+                    <p className="truncate text-xs text-muted-foreground/50">
+                      {WIDGET_META[widget.id] ? t(WIDGET_META[widget.id].descriptionKey) : widget.description}
+                    </p>
                   </div>
                   <button
                     onClick={() => onToggle(widget.id)}
                     className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
                       widget.enabled ? "bg-emerald-600" : "bg-gray-700"
                     }`}
-                    aria-label={`Toggle ${widget.name}`}
+                    aria-label={t("dashboard.widgets.library.toggle").replace("{name}", WIDGET_META[widget.id] ? t(WIDGET_META[widget.id].nameKey) : widget.name)}
                   >
                     <motion.div
                       className="absolute top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-white"

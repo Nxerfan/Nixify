@@ -25,11 +25,11 @@ import { useTranslations } from "@/lib/i18n/LocaleProvider";
 
 type Plan = "FREE" | "PRO" | "MAX" | "ADMIN";
 
-const PRO_FEATURES = [
-  "Verification success/failure trends over time",
-  "Traffic heatmap by hour × day of week",
-  "Error reports with last occurrence",
-  "CSV exports for offline analysis",
+const PRO_FEATURE_KEYS = [
+  "dashboard.analyticsPage.proFeatures.trends",
+  "dashboard.analyticsPage.proFeatures.heatmap",
+  "dashboard.analyticsPage.proFeatures.errorReports",
+  "dashboard.analyticsPage.proFeatures.csvExports",
 ];
 
 /**
@@ -169,15 +169,15 @@ function UpgradeCta() {
         <CardContent className="space-y-6">
           {/* Feature list */}
           <ul className="space-y-3">
-            {PRO_FEATURES.map((feature) => (
+            {PRO_FEATURE_KEYS.map((featureKey) => (
               <li
-                key={feature}
+                key={featureKey}
                 className="flex items-start gap-3 text-sm text-muted-foreground"
               >
                 <span className="mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
                   <Check className="h-3 w-3" />
                 </span>
-                <span>{feature}</span>
+                <span>{t(featureKey)}</span>
               </li>
             ))}
           </ul>

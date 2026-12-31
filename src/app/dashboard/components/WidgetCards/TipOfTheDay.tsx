@@ -3,17 +3,18 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Lightbulb } from "lucide-react";
+import { useTranslations } from "@/lib/i18n/LocaleProvider";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
-const TIPS = [
-  "Use sandbox mode with mg_test_ keys to test OTP flows without sending real emails.",
-  "Webhooks can be signed with HMAC-SHA256 — always verify the signature on your server.",
-  "Rate limits are 3 sends/min per email. Implement exponential backoff in your HTTP client.",
-  "OTP codes expire after 10 minutes. Request a new code if the user takes longer.",
-  "Customize email themes in the Branding page. Template availability varies by plan.",
-  "Check the Analytics page for real-time verification trends and heatmaps.",
-  "Use the command palette (⌘K) to navigate the dashboard faster.",
+const TIP_KEYS = [
+  "dashboard.widgets.tips.tip1",
+  "dashboard.widgets.tips.tip2",
+  "dashboard.widgets.tips.tip3",
+  "dashboard.widgets.tips.tip4",
+  "dashboard.widgets.tips.tip5",
+  "dashboard.widgets.tips.tip6",
+  "dashboard.widgets.tips.tip7",
 ];
 
 /**
@@ -22,11 +23,12 @@ const TIPS = [
  */
 
 export function TipOfTheDay() {
+  const t = useTranslations();
   const [index, setIndex] = useState(0);
 
   useEffect(() => {
     const interval = setInterval(() => {
-      setIndex((i) => (i + 1) % TIPS.length);
+      setIndex((i) => (i + 1) % TIP_KEYS.length);
     }, 10000);
     return () => clearInterval(interval);
   }, []);
@@ -40,7 +42,7 @@ export function TipOfTheDay() {
         >
           <Lightbulb className="h-4 w-4 text-amber-400" />
         </motion.div>
-        <h3 className="text-sm font-medium text-foreground">Tip of the Day</h3>
+        <h3 className="text-sm font-medium text-foreground">{t("dashboard.widgets.tips.title")}</h3>
       </div>
 
       <div className="relative h-16">
@@ -53,14 +55,14 @@ export function TipOfTheDay() {
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.4, ease: EASE }}
           >
-            {TIPS[index]}
+            {t(TIP_KEYS[index])}
           </motion.p>
         </AnimatePresence>
       </div>
 
       {/* Dots */}
       <div className="mt-2 flex gap-1">
-        {TIPS.map((_, i) => (
+        {TIP_KEYS.map((_, i) => (
           <button
             key={i}
             onClick={() => setIndex(i)}

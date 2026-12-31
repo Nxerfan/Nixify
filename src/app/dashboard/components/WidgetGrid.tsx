@@ -2,6 +2,7 @@
 
 import { Reorder, useDragControls } from "framer-motion";
 import { GripVertical } from "lucide-react";
+import { useTranslations } from "@/lib/i18n/LocaleProvider";
 import type { WidgetConfig } from "@/hooks/useWidgets";
 import { UsageChart } from "./WidgetCards/UsageChart";
 import { QuickActions } from "./WidgetCards/QuickActions";
@@ -35,6 +36,7 @@ const WIDGET_COMPONENTS: Record<string, React.ComponentType<any>> = {
 const SPAN_2 = new Set(["recent-activity"]);
 
 export function WidgetGrid({ widgets, onReorder, activities, loading, dailyOtpSeries }: WidgetGridProps) {
+  const t = useTranslations();
   return (
     <Reorder.Group
       axis="y"
@@ -60,7 +62,7 @@ export function WidgetGrid({ widgets, onReorder, activities, loading, dailyOtpSe
             <div className="absolute -top-2 left-1/2 z-10 -translate-x-1/2 opacity-0 transition-opacity group-hover:opacity-100">
               <div className="flex items-center gap-1 rounded-full border border-border/50 bg-muted/80 px-2 py-0.5 text-xs text-muted-foreground/70 backdrop-blur">
                 <GripVertical className="h-3 w-3" />
-                <span>Drag to reorder</span>
+                <span>{t("dashboard.widgets.widgetGrid.dragToReorder")}</span>
               </div>
             </div>
 

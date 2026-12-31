@@ -3,6 +3,7 @@
 import { useEffect, useRef, type CSSProperties } from "react";
 import { motion, useMotionValue, useSpring, useTransform } from "framer-motion";
 import { Activity, Mail, UserPlus, CheckCircle2 } from "lucide-react";
+import { useTranslations } from "@/lib/i18n/LocaleProvider";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -25,13 +26,14 @@ interface StatsGridProps {
  * user dashboard — misleading at best, a platform-size disclosure at worst.
  */
 const CARD_CONFIG = [
-  { key: "otpSentToday", label: "OTPs Sent Today", icon: Mail, color: "#34d399" },
-  { key: "otpsVerifiedAllTime", label: "Verified (All Time)", icon: CheckCircle2, color: "#2dd4bf" },
-  { key: "otpsFailedAllTime", label: "Failed (All Time)", icon: Activity, color: "#6ee7b7" },
-  { key: "daysSinceJoined", label: "Days Since Joined", icon: UserPlus, color: "#14b8a6" },
+  { key: "otpSentToday", labelKey: "dashboard.widgets.stats.otpSentToday", icon: Mail, color: "#34d399" },
+  { key: "otpsVerifiedAllTime", labelKey: "dashboard.widgets.stats.verifiedAllTime", icon: CheckCircle2, color: "#2dd4bf" },
+  { key: "otpsFailedAllTime", labelKey: "dashboard.widgets.stats.failedAllTime", icon: Activity, color: "#6ee7b7" },
+  { key: "daysSinceJoined", labelKey: "dashboard.widgets.stats.daysSinceJoined", icon: UserPlus, color: "#14b8a6" },
 ] as const;
 
 export function StatsGrid({ stats, loading }: StatsGridProps) {
+  const t = useTranslations();
   return (
     <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
       {CARD_CONFIG.map((card, i) => (
@@ -42,7 +44,7 @@ export function StatsGrid({ stats, loading }: StatsGridProps) {
           transition={{ delay: i * 0.08, duration: 0.4, ease: EASE }}
         >
           <StatCard
-            label={card.label}
+            label={t(card.labelKey)}
             value={stats ? stats[card.key] : 0}
             icon={card.icon}
             color={card.color}

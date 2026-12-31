@@ -155,38 +155,38 @@ const PURPOSES = [
 type Purpose = (typeof PURPOSES)[number];
 
 const LANGUAGES = [
-  { id: "en", label: "English" },
-  { id: "fa", label: "Persian" },
-  { id: "ar", label: "Arabic" },
-  { id: "tr", label: "Turkish" },
-  { id: "de", label: "German" },
+  { id: "en", labelKey: "dashboard.brandingExtras.languages.en" },
+  { id: "fa", labelKey: "dashboard.brandingExtras.languages.fa" },
+  { id: "ar", labelKey: "dashboard.brandingExtras.languages.ar" },
+  { id: "tr", labelKey: "dashboard.brandingExtras.languages.tr" },
+  { id: "de", labelKey: "dashboard.brandingExtras.languages.de" },
 ] as const;
 type Language = (typeof LANGUAGES)[number]["id"];
 
 const INBOX_CLIENTS = [
-  { id: "gmail-desktop", label: "Gmail Desktop", width: 600 },
-  { id: "gmail-mobile", label: "Gmail Mobile", width: 375 },
-  { id: "outlook", label: "Outlook", width: 600 },
-  { id: "apple-mail", label: "Apple Mail", width: 375 },
-  { id: "yahoo", label: "Yahoo Mail", width: 600 },
+  { id: "gmail-desktop", labelKey: "dashboard.brandingExtras.inboxClients.gmailDesktop", width: 600 },
+  { id: "gmail-mobile", labelKey: "dashboard.brandingExtras.inboxClients.gmailMobile", width: 375 },
+  { id: "outlook", labelKey: "dashboard.brandingExtras.inboxClients.outlook", width: 600 },
+  { id: "apple-mail", labelKey: "dashboard.brandingExtras.inboxClients.appleMail", width: 375 },
+  { id: "yahoo", labelKey: "dashboard.brandingExtras.inboxClients.yahooMail", width: 600 },
 ] as const;
 
 const COMPONENT_TYPES = [
-  { id: "header", label: "Header" },
-  { id: "logo", label: "Logo" },
-  { id: "title", label: "Title" },
-  { id: "otp-box", label: "OTP Box" },
-  { id: "info-block", label: "Information Block" },
-  { id: "security-notice", label: "Security Notice" },
-  { id: "button", label: "Button" },
-  { id: "footer", label: "Footer" },
+  { id: "header", labelKey: "dashboard.brandingExtras.componentTypes.header" },
+  { id: "logo", labelKey: "dashboard.brandingExtras.componentTypes.logo" },
+  { id: "title", labelKey: "dashboard.brandingExtras.componentTypes.title" },
+  { id: "otp-box", labelKey: "dashboard.brandingExtras.componentTypes.otpBox" },
+  { id: "info-block", labelKey: "dashboard.brandingExtras.componentTypes.infoBlock" },
+  { id: "security-notice", labelKey: "dashboard.brandingExtras.componentTypes.securityNotice" },
+  { id: "button", labelKey: "dashboard.brandingExtras.componentTypes.button" },
+  { id: "footer", labelKey: "dashboard.brandingExtras.componentTypes.footer" },
 ] as const;
 
 const SHADOW_OPTIONS = [
-  { value: "none", label: "None" },
-  { value: "small", label: "Small" },
-  { value: "medium", label: "Medium" },
-  { value: "large", label: "Large" },
+  { value: "none", labelKey: "dashboard.brandingExtras.shadows.none" },
+  { value: "small", labelKey: "dashboard.brandingExtras.shadows.small" },
+  { value: "medium", labelKey: "dashboard.brandingExtras.shadows.medium" },
+  { value: "large", labelKey: "dashboard.brandingExtras.shadows.large" },
 ];
 
 const SHADOW_VALUES: Record<string, string> = {
@@ -388,7 +388,19 @@ export default function EmailThemesPage() {
   const [brandKit, setBrandKit] = useState<BrandKit | null>(null);
   const [loadingData, setLoadingData] = useState(true);
 
-  const [config, setConfig] = useState<ThemeConfig>(deepClone(DEFAULT_CONFIG));
+  // Localized default header copy (DEFAULT_CONFIG's English literals are the
+  // SSR-safe fallback; the dictionary provides the localized defaults).
+  const [config, setConfig] = useState<ThemeConfig>(() => {
+    const base = deepClone(DEFAULT_CONFIG);
+    return {
+      ...base,
+      header: {
+        ...base.header,
+        title: tr("dashboard.brandingExtras.defaults.headerTitle"),
+        subtitle: tr("dashboard.brandingExtras.defaults.headerSubtitle"),
+      },
+    };
+  });
   const [templateId, setTemplateId] = useState<string>("minimal");
   const [themeName, setThemeName] = useState("My Custom Theme");
   const [purpose, setPurpose] = useState<Purpose>("all");
@@ -556,11 +568,11 @@ export default function EmailThemesPage() {
         // a fallback so the preview pane isn't blank.
         if (r.status === 403) {
           setPreviewError(
-            d.message ?? "Your plan doesn't include this feature.",
+            d.message ?? tr("dashboard.brandingExtras.toasts.planNotIncluded"),
           );
           toast({
-            title: "Preview limited",
-            description: d.message ?? "Your plan doesn't include this feature.",
+            title: tr("dashboard.brandingExtras.toasts.previewLimited"),
+            description: d.message ?? tr("dashboard.brandingExtras.toasts.planNotIncluded"),
             variant: "destructive",
           });
           setPreviewHtml(
@@ -581,10 +593,10 @@ export default function EmailThemesPage() {
         }
         // Auth errors (401) — don't render fallback; keep last preview.
         if (r.status === 401) {
-          setPreviewError("Session expired. Please sign in again.");
+          setPreviewError(tr("dashboard.brandingExtras.toasts.sessionExpiredDesc"));
           toast({
-            title: "Session expired",
-            description: "Please sign in again.",
+            title: tr("dashboard.brandingExtras.toasts.sessionExpired"),
+            description: tr("dashboard.brandingExtras.toasts.sessionExpiredDesc"),
             variant: "destructive",
           });
           return;
@@ -705,9 +717,8 @@ export default function EmailThemesPage() {
   function loadTemplate(t: Template) {
     if (isFreeUser) {
       toast({
-        title: "Upgrade to edit",
-        description:
-          "FREE plan can browse templates but only PRO/MAX can load and customize them.",
+        title: tr("dashboard.brandingExtras.toasts.upgradeToEdit"),
+        description: tr("dashboard.brandingExtras.toasts.upgradeToEditDesc"),
       });
       return;
     }
@@ -721,8 +732,8 @@ export default function EmailThemesPage() {
   function loadSavedTheme(t: SavedTheme) {
     if (!t.canModify) {
       toast({
-        title: "Cannot edit",
-        description: "You don't own this theme.",
+        title: tr("dashboard.brandingExtras.toasts.cannotEdit"),
+        description: tr("dashboard.brandingExtras.toasts.notOwnTheme"),
         variant: "destructive",
       });
       return;
@@ -756,7 +767,7 @@ export default function EmailThemesPage() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         toast({
-          title: "Failed to save brand kit",
+          title: tr("dashboard.brandingExtras.toasts.failedSaveBrandKit"),
           description: d.message ?? r.statusText,
           variant: "destructive",
         });
@@ -776,7 +787,7 @@ export default function EmailThemesPage() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         toast({
-          title: "Failed to load brand kit",
+          title: tr("dashboard.brandingExtras.toasts.failedLoadBrandKit"),
           description: d.message ?? r.statusText,
           variant: "destructive",
         });
@@ -791,7 +802,7 @@ export default function EmailThemesPage() {
       if (bk.website) updateFooter("website", bk.website);
       if (bk.defaultFont) updateTypo("fontFamily", bk.defaultFont);
       toast({
-        title: "Brand kit applied",
+        title: tr("dashboard.brandingExtras.toasts.brandKitApplied"),
         description: bk.appName ?? "Loaded saved kit",
       });
     } catch {
@@ -821,7 +832,7 @@ export default function EmailThemesPage() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         toast({
-          title: "Save failed",
+          title: tr("dashboard.brandingExtras.toasts.saveFailed"),
           description: d.message ?? r.statusText,
           variant: "destructive",
         });
@@ -840,8 +851,8 @@ export default function EmailThemesPage() {
   async function activateTheme(id?: number) {
     if (isFreeUser) {
       toast({
-        title: "Upgrade required",
-        description: "Dynamic theme rules are a PRO+ feature.",
+        title: tr("dashboard.brandingExtras.toasts.upgradeRequired"),
+        description: tr("dashboard.brandingExtras.toasts.dynamicRulesProPlus"),
         variant: "destructive",
       });
       return;
@@ -849,8 +860,8 @@ export default function EmailThemesPage() {
     const targetId = id ?? editingId;
     if (!targetId) {
       toast({
-        title: "Save the theme first",
-        description: "Activate works on saved themes.",
+        title: tr("dashboard.brandingExtras.toasts.saveThemeFirst"),
+        description: tr("dashboard.brandingExtras.toasts.activateNeedsSaved"),
         variant: "destructive",
       });
       return;
@@ -864,7 +875,7 @@ export default function EmailThemesPage() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         toast({
-          title: "Activate failed",
+          title: tr("dashboard.brandingExtras.toasts.activateFailed"),
           description: d.message ?? r.statusText,
           variant: "destructive",
         });
@@ -886,7 +897,7 @@ export default function EmailThemesPage() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         toast({
-          title: "Delete failed",
+          title: tr("dashboard.brandingExtras.toasts.deleteFailed"),
           description: d.message ?? r.statusText,
           variant: "destructive",
         });
@@ -920,16 +931,16 @@ export default function EmailThemesPage() {
     }
     toast(
       ok
-        ? { title: "All rules saved" }
-        : { title: "Some rules failed to save", variant: "destructive" },
+        ? { title: tr("dashboard.brandingExtras.toasts.allRulesSaved") }
+        : { title: tr("dashboard.brandingExtras.toasts.someRulesFailed"), variant: "destructive" },
     );
     await loadAll();
   }
 
   function sendTestEmail() {
     toast({
-      title: "Test email sent",
-      description: "Preview delivered to admin inbox (if configured).",
+      title: tr("dashboard.brandingExtras.toasts.testEmailSent"),
+      description: tr("dashboard.brandingExtras.toasts.testEmailDesc"),
     });
   }
 
@@ -1044,7 +1055,7 @@ export default function EmailThemesPage() {
                       </div>
                       {lockedForFree && (
                         <div className="mt-2 inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-600">
-                          <Lock className="mr-1 h-2.5 w-2.5" /> Upgrade to edit
+                          <Lock className="mr-1 h-2.5 w-2.5" /> {tr("dashboard.brandingExtras.toasts.upgradeToEdit")}
                         </div>
                       )}
                     </button>
@@ -1067,12 +1078,11 @@ export default function EmailThemesPage() {
             {isFreeUser && (
               <div className="border-b border-amber-500/30 bg-amber-500/10 px-6 py-3 text-sm text-amber-700 dark:text-amber-400">
                 <div className="flex items-center gap-2 font-semibold">
-                  <Lock className="h-4 w-4" /> FREE plan — only Template Name is
-                  editable.
+                  <Lock className="h-4 w-4" />{" "}
+                  {tr("dashboard.brandingExtras.notices.freePlanOnlyName")}
                 </div>
                 <div className="mt-0.5 text-xs text-amber-700/80 dark:text-amber-400/80">
-                  Upgrade to PRO or MAX to unlock the full editor (colors,
-                  fonts, components, brand kit, activation rules).
+                  {tr("dashboard.brandingExtras.notices.upgradeForEditor")}
                 </div>
               </div>
             )}
@@ -1118,9 +1128,7 @@ export default function EmailThemesPage() {
                 <TabsContent value="branding" className="mt-4 space-y-4">
                   {isFreeUser && (
                     <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800/40 dark:bg-amber-950/30 dark:text-amber-300">
-                      <span className="font-medium">🔒 Upgrade to PRO</span> to
-                      customize visual branding (colors, logo, company name).
-                      You can edit text content in the Header and Footer tabs.
+                      {tr("dashboard.brandingExtras.notices.upgradeForBranding")}
                     </div>
                   )}
                   <Field label={tr("dashboard.common.appName")} htmlFor="bk-app">
@@ -1415,7 +1423,7 @@ export default function EmailThemesPage() {
                       <SelectContent>
                         {SHADOW_OPTIONS.map((o) => (
                           <SelectItem key={o.value} value={o.value}>
-                            {o.label}
+                            {tr(o.labelKey)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -1791,7 +1799,7 @@ export default function EmailThemesPage() {
                     <SelectContent>
                       {LANGUAGES.map((l) => (
                         <SelectItem key={l.id} value={l.id}>
-                          {l.label}
+                          {tr(l.labelKey)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1803,7 +1811,7 @@ export default function EmailThemesPage() {
                     <SelectContent>
                       {INBOX_CLIENTS.map((c) => (
                         <SelectItem key={c.id} value={c.id}>
-                          {c.label}
+                          {tr(c.labelKey)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1991,7 +1999,7 @@ export default function EmailThemesPage() {
                         : ""
                     }
                   >
-                    {l.label}
+                    {tr(l.labelKey)}
                     {(l.id === "fa" || l.id === "ar") && (
                       <span className="ml-1 text-[10px]">RTL</span>
                     )}
@@ -2026,7 +2034,7 @@ export default function EmailThemesPage() {
                         : ""
                     }
                   >
-                    {c.label} · {c.width}px
+                    {tr(c.labelKey)} · {c.width}px
                   </Badge>
                 ))}
               </div>
@@ -2272,7 +2280,7 @@ function ComponentsEditor({
                     id={`chk-${c.id}`}
                     disabled={disabled}
                   />
-                  <span>{c.label}</span>
+                  <span>{tr(c.labelKey)}</span>
                 </label>
                 {!enabled && (
                   <Button
@@ -2310,7 +2318,7 @@ function ComponentsEditor({
                   <span className="mr-2 font-mono text-xs text-muted-foreground">
                     {idx + 1}.
                   </span>
-                  {meta?.label ?? id}
+                  {(meta ? tr(meta.labelKey) : null) ?? id}
                 </span>
                 <div className="flex items-center gap-1">
                   <Button
@@ -2336,7 +2344,7 @@ function ComponentsEditor({
                     variant="ghost"
                     onClick={() => remove(id)}
                     disabled={disabled}
-                    aria-label={`Remove ${meta?.label}`}
+                    aria-label={`Remove ${meta ? tr(meta.labelKey) : id}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
