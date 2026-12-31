@@ -129,6 +129,59 @@ const store = {
 
 const userUpdates: { userId: number; plan: string; planExpiresAt: Date | null }[] = [];
 
+/** STRICT-RECHECK ITEM 8: the BankSmsReceipt exactly-once ingestion ledger.
+ *  The mock models the DB UNIQUE constraint on smsReference: the FIRST insert
+ *  of a reference wins; concurrent/re-played inserts throw a P2002-shaped
+ *  error (the unique constraint, not application code, decides). */
+interface ReceiptRow {
+  id: number;
+  smsReference: string;
+  amountMinor: number;
+  seenAt: Date;
+  matchedPaymentId: number | null;
+}
+
+const receipts = {
+  rows: [] as ReceiptRow[],
+  nextId: 1,
+  reset() {
+    this.rows = [];
+    this.nextId = 1;
+  },
+  async create(args: { data: { smsReference: string; amountMinor: number } }) {
+    if (this.rows.some((r) => r.smsReference === args.data.smsReference)) {
+      store.uniqueViolations++;
+      const err = new (class extends Error {
+        code = "P2002";
+      })("Unique constraint failed on the fields: (`smsReference`)");
+      throw err;
+    }
+    const row: ReceiptRow = {
+      id: this.nextId++,
+      smsReference: args.data.smsReference,
+      amountMinor: args.data.amountMinor,
+      seenAt: new Date(),
+      matchedPaymentId: null,
+    };
+    this.rows.push(row);
+    return row;
+  },
+  async updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }) {
+    const m = this.rows.filter((r) =>
+      Object.entries(args.where).every(([k, v]) => (r as unknown as Record<string, unknown>)[k] === v),
+    );
+    for (const r of m) Object.assign(r, args.data);
+    return { count: m.length };
+  },
+};
+
+/** The user state confirmCardPayment reads (plan + current term). */
+const userState = {
+  userId: 1,
+  plan: "FREE",
+  planExpiresAt: null as Date | null,
+};
+
 vi.mock("@/lib/db", () => {
   const dbMock = {
     cardPayment: {
@@ -139,7 +192,17 @@ vi.mock("@/lib/db", () => {
       updateMany: (a: unknown) =>
         store.updateMany(a as { where: Record<string, unknown>; data: Record<string, unknown> }),
     },
+    bankSmsReceipt: {
+      create: (a: unknown) => receipts.create(a as { data: { smsReference: string; amountMinor: number } }),
+      updateMany: (a: unknown) =>
+        receipts.updateMany(a as { where: Record<string, unknown>; data: Record<string, unknown> }),
+    },
     user: {
+      findUnique: vi.fn(async (a: { where: { id: number } }) =>
+        userState.userId === a.where.id
+          ? { plan: userState.plan, planExpiresAt: userState.planExpiresAt }
+          : { plan: "FREE", planExpiresAt: null },
+      ),
       update: vi.fn(async (a: { where: { id: number }; data: { plan: string; planExpiresAt?: Date | null } }) => {
         userUpdates.push({ userId: a.where.id, plan: a.data.plan, planExpiresAt: a.data.planExpiresAt ?? null });
       }),
@@ -174,7 +237,11 @@ beforeEach(() => {
     delete process.env[k];
   }
   store.reset();
+  receipts.reset();
   userUpdates.length = 0;
+  userState.userId = 1;
+  userState.plan = "FREE";
+  userState.planExpiresAt = null;
 });
 
 afterEach(() => {
@@ -374,7 +441,7 @@ describe("exact-amount SMS matching — atomic + idempotent", () => {
     expect(store.rows[0].status).toBe("matched");
   });
 
-  it("a duplicate SMS for the same (already matched) amount is a safe no-op", async () => {
+  it("the SAME reference re-delivered is already_matched (exactly-once); a DIFFERENT reference for the same amount finds nothing pending", async () => {
     enable();
     const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
     const req = await createCardPaymentRequest(1, "PRO", "monthly");
@@ -382,9 +449,15 @@ describe("exact-amount SMS matching — atomic + idempotent", () => {
 
     const first = await processIncomingBankSms(total, "SMS-REF-001");
     expect(first.ok).toBe(true);
-    const second = await processIncomingBankSms(total, "SMS-REF-002");
-    expect(second.ok).toBe(true);
-    expect(second.reason).toBe("already_matched");
+    // Re-delivery of the SAME bank notification → exactly-once, no credit.
+    const replay = await processIncomingBankSms(total, "SMS-REF-001");
+    expect(replay.ok).toBe(true);
+    expect(replay.reason).toBe("already_matched");
+    // A DIFFERENT reference (a genuinely different transfer of the same
+    // amount) matches no pending — the pending was already consumed.
+    const other = await processIncomingBankSms(total, "SMS-REF-002");
+    expect(other.ok).toBe(false);
+    expect(other.reason).toBe("no_pending_match");
     // Still exactly one matched row.
     expect(store.rows.filter((r) => r.status === "matched")).toHaveLength(1);
   });
@@ -450,8 +523,9 @@ describe("exact-amount SMS matching — atomic + idempotent", () => {
     const req = await createCardPaymentRequest(1, "PRO", "monthly");
     const total = req.payment!.totalAmountMinor;
     await processIncomingBankSms(total, "ref with spaces! and <script>alert(1)</script> " + "x".repeat(100));
-    expect(store.rows[0].smsReference).toMatch(/^[A-Za-z0-9-]{1,64}$/);
+    expect(store.rows[0].smsReference).toMatch(/^[A-Z0-9-]{1,64}$/);
     expect(store.rows[0].smsReference!.length).toBeLessThanOrEqual(64);
+    expect(receipts.rows).toHaveLength(1); // the receipt ledger recorded it
   });
 });
 
@@ -534,5 +608,247 @@ describe("manual receipt review — confirm / reject", () => {
     const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
     const res = await confirmCardPayment(99999);
     expect(res.error).toBe("not_found");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// STRICT-RECHECK ITEM 8 — exactly-once SMS ingestion (reference required,
+// atomic dedupe, collision-safe normalization, concurrent replay)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("SMS ingestion — reference required (strict recheck item 8)", () => {
+  it("an SMS WITHOUT a reference is refused fail-closed — nothing is matched, nothing recorded", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    for (const ref of [undefined, null, "", "   ", "!!!"]) {
+      const res = await processIncomingBankSms(req.payment!.totalAmountMinor, ref as string | null);
+      expect(res.ok, `ref=${JSON.stringify(ref)}`).toBe(false);
+      expect(res.reason).toBe("missing_reference");
+    }
+    expect(store.rows[0].status).toBe("pending"); // untouched
+    expect(receipts.rows).toHaveLength(0); // nothing recorded either
+  });
+});
+
+describe("SMS ingestion — atomic dedupe + concurrent replay (strict recheck item 8)", () => {
+  it("CONCURRENT REPLAY of the same bank SMS produces EXACTLY ONE credit (the unique constraint decides, not a read-then-write)", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    const total = req.payment!.totalAmountMinor;
+
+    // Fire N truly concurrent replays of the SAME notification. Every one of
+    // them races on the SAME unique smsReference insert; exactly one wins the
+    // ledger, so at most one can ever reach the amount-matching step.
+    const N = 12;
+    const results = await Promise.all(
+      Array.from({ length: N }, () => processIncomingBankSms(total, "CONCUR-REF-1")),
+    );
+    const credited = results.filter((r) => r.matched);
+    const already = results.filter((r) => r.reason === "already_matched");
+    expect(credited).toHaveLength(1); // EXACTLY ONE credit
+    expect(already).toHaveLength(N - 1); // all other replays are no-ops
+    // DB invariants: exactly one receipt, exactly one matched payment.
+    expect(receipts.rows).toHaveLength(1);
+    expect(store.rows.filter((r) => r.status === "matched")).toHaveLength(1);
+    expect(receipts.rows[0].smsReference).toBe("CONCUR-REF-1");
+  });
+
+  it("an EARLY SMS (no pending yet) still records the reference — a later re-delivery can never credit a recycled pending total", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms, CARD_PAYMENT_TTL_MS } = await import("@/lib/payments/bank-melli");
+
+    // The SMS arrives BEFORE any payment exists for the amount.
+    const early = await processIncomingBankSms(200500, "EARLY-1");
+    expect(early.ok).toBe(false);
+    expect(early.reason).toBe("no_pending_match");
+    expect(receipts.rows).toHaveLength(1); // the reference IS recorded
+
+    // Much later a fresh pending is created that recycles the same total.
+    store.rows.push({
+      id: 555,
+      userId: 2,
+      plan: "PRO",
+      interval: "monthly",
+      baseAmountMinor: 200000,
+      suffixMinor: 500,
+      totalAmountMinor: 200500,
+      status: "pending",
+      expiresAt: new Date(Date.now() + CARD_PAYMENT_TTL_MS),
+      matchedAt: null,
+      smsReference: null,
+      confirmedAt: null,
+      confirmedByAdminId: null,
+      rejectedAt: null,
+      rejectedByAdminId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // The bank RE-DELIVERS the early SMS — it must NOT match the recycled pending.
+    const replay = await processIncomingBankSms(200500, "EARLY-1");
+    expect(replay.reason).toBe("already_matched");
+    expect(store.rows.find((r) => r.id === 555)!.status).toBe("pending");
+  });
+
+  it("COLLISION-SAFE normalization: case/separator variants of the same reference dedupe to one credit", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    const total = req.payment!.totalAmountMinor;
+    expect((await processIncomingBankSms(total, "ab 123")).ok).toBe(true);
+    // A differently-spelled delivery of the SAME machine identifier.
+    const variant = await processIncomingBankSms(total, "AB123");
+    expect(variant.reason).toBe("already_matched");
+    expect(receipts.rows).toHaveLength(1);
+    expect(store.rows.filter((r) => r.status === "matched")).toHaveLength(1);
+  });
+
+  it("the receipt ledger stores the canonical reference and the parsed amount — never the raw body", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    await processIncomingBankSms(
+      req.payment!.totalAmountMinor,
+      "  ref with spaces and symbols $$!!  ",
+    );
+    expect(receipts.rows[0].smsReference).toBe("REFWITHSPACESANDSYMBOLS");
+    expect(receipts.rows[0].amountMinor).toBe(req.payment!.totalAmountMinor);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// STRICT-RECHECK ITEM 9 — extend/upgrade-only confirm, CSPRNG suffix,
+// non-creditable plans fail closed
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("confirm — extend/upgrade ONLY (never downgrade, never shorten)", () => {
+  async function matchedPayment(plan: "PRO" | "MAX" = "PRO", interval: "monthly" | "yearly" = "monthly") {
+    const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, plan, interval);
+    await processIncomingBankSms(req.payment!.totalAmountMinor, "R-" + Math.random().toString(36).slice(2, 10));
+    return req.payment!.id;
+  }
+
+  it("a MAX user confirming a PRO purchase KEEPS MAX — the term credits the MAX plan", async () => {
+    enable();
+    const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    userState.plan = "MAX";
+    userState.planExpiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000); // 30d left
+    const id = await matchedPayment("PRO", "monthly");
+    const res = await confirmCardPayment(id, 7);
+    expect(res.ok).toBe(true);
+    expect(userUpdates).toHaveLength(1);
+    expect(userUpdates[0].plan).toBe("MAX"); // NEVER downgraded
+    // Term = max(now, 30d left) + 30d = ~60d.
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(59 * 24 * 3600 * 1000);
+    expect(term).toBeLessThan(61 * 24 * 3600 * 1000);
+  });
+
+  it("a PRO user with 350 days left confirming a MONTHLY purchase gets EXTENDED (≈380d) — never reset to 30d", async () => {
+    enable();
+    const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    userState.plan = "PRO";
+    userState.planExpiresAt = new Date(Date.now() + 350 * 24 * 3600 * 1000);
+    const id = await matchedPayment("PRO", "monthly");
+    const res = await confirmCardPayment(id, 7);
+    expect(res.ok).toBe(true);
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(379 * 24 * 3600 * 1000);
+    expect(term).toBeLessThan(381 * 24 * 3600 * 1000);
+  });
+
+  it("a PRO user with 25 days left confirming a MONTHLY purchase keeps the full remaining time (≈55d)", async () => {
+    enable();
+    const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    userState.plan = "PRO";
+    userState.planExpiresAt = new Date(Date.now() + 25 * 24 * 3600 * 1000);
+    const id = await matchedPayment("PRO", "monthly");
+    await confirmCardPayment(id, 7);
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(54 * 24 * 3600 * 1000);
+    expect(term).toBeLessThan(56 * 24 * 3600 * 1000);
+  });
+
+  it("a FREE user confirming PRO yearly gets PRO for ~365 days (the baseline upgrade)", async () => {
+    enable();
+    const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    userState.plan = "FREE";
+    userState.planExpiresAt = null;
+    const id = await matchedPayment("PRO", "yearly");
+    await confirmCardPayment(id, 7);
+    expect(userUpdates[0].plan).toBe("PRO");
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(364 * 24 * 3600 * 1000);
+    expect(term).toBeLessThan(366 * 24 * 3600 * 1000);
+  });
+
+  it("an EXPIRED term is treated as no remaining time (term from now, not from the past)", async () => {
+    enable();
+    const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    userState.plan = "PRO";
+    userState.planExpiresAt = new Date(Date.now() - 40 * 24 * 3600 * 1000); // expired
+    const id = await matchedPayment("PRO", "monthly");
+    await confirmCardPayment(id, 7);
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(29 * 24 * 3600 * 1000);
+    expect(term).toBeLessThan(31 * 24 * 3600 * 1000);
+  });
+
+  it("a payment whose plan is NOT creditable (legacy/operator-only key) can NEVER be confirmed — fail closed, stays matched, no plan applied", async () => {
+    enable();
+    const { confirmCardPayment, CARD_PAYMENT_TTL_MS } = await import("@/lib/payments/bank-melli");
+    // Craft a legacy matched payment for a plan outside the creditable set —
+    // e.g. an operator once added "TEAM" to the price table.
+    store.rows.push({
+      id: 777,
+      userId: 1,
+      plan: "TEAM",
+      interval: "monthly",
+      baseAmountMinor: 500000,
+      suffixMinor: 900,
+      totalAmountMinor: 500900,
+      status: "matched",
+      expiresAt: new Date(Date.now() + CARD_PAYMENT_TTL_MS),
+      matchedAt: new Date(),
+      smsReference: "TEAM-LEGACY-1",
+      confirmedAt: null,
+      confirmedByAdminId: null,
+      rejectedAt: null,
+      rejectedByAdminId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const res = await confirmCardPayment(777, 7);
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("invalid_plan");
+    // Fail closed: payment NOT confirmed, plan NOT applied.
+    expect(store.rows.find((r) => r.id === 777)!.status).toBe("matched");
+    expect(userUpdates).toHaveLength(0);
+  });
+
+  it("creation fails closed for a plan that exists in the price table but is NOT creditable (e.g. TEAM)", async () => {
+    enable();
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    process.env.BANK_MELLI_PRICES_MINOR = '{"PRO":200000,"MAX":1000000,"TEAM":300000}';
+    const res = await createCardPaymentRequest(1, "TEAM", "monthly");
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("invalid_plan");
+    expect(store.rows).toHaveLength(0); // nothing persisted
+  });
+});
+
+describe("suffix generation — CSPRNG (strict recheck item 9)", () => {
+  it("uses crypto.randomInt, not Math.random (structural)", async () => {
+    const src = (
+      await import("fs")
+    ).readFileSync("src/lib/payments/bank-melli.ts", "utf-8");
+    expect(src).toMatch(/randomInt\(SUFFIX_MIN, SUFFIX_MAX \+ 1\)/);
+    // No executable Math.random call (the comment may name it — a call shape
+    // like `Math.floor(Math.random()...` must be gone).
+    expect(src).not.toMatch(/Math\.floor\(Math\.random/);
+    expect(src).not.toMatch(/=\s*Math\.random\(/);
   });
 });

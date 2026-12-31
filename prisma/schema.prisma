@@ -46,15 +46,7 @@ model User {
   // ---- Account lock (§9) ----
   lockedReason String? // "brute_force" | "admin" | null
   lockedUntil  DateTime?
-  lockedAt    DateTime?
-
-  // ---- Login throttling (strict recheck item 3) ----
-  // Consecutive failed password attempts on /api/auth/login. Reset to 0 on a
-  // successful login. When the count crosses LOGIN_FAILURE_LOCK_THRESHOLD the
-  // account is locked with escalating backoff (never a silent per-request
-  // counter — the value lives in the DB so serverless invocations share it).
-  failedLoginAttempts Int       @default(0)
-  lastFailedLoginAt   DateTime?
+  lockedAt     DateTime?
 
   // ---- Session revocation (session-version security) ----
   // Monotonically increasing version. Included in newly issued JWTs as
@@ -1461,6 +1453,11 @@ model OnboardingProgress {
 //     in the migration SQL — enforced by the DB, retried in the lib).
 //   - The SMS body is NEVER stored — only a bounded alphanumeric reference.
 //   - All endpoints fail closed when BANK_MELLI_PAYMENTS_ENABLED != "true".
+//   - SMS DEDUPE IS ATOMIC (strict recheck item 8): every ingested bank
+//     reference is recorded in BankSmsReceipt UNDER A UNIQUE CONSTRAINT — a
+//     concurrent or re-delivered SMS with the same reference can insert
+//     exactly once, so exactly one credit can ever be produced per transfer.
+//     CardPayment.smsReference is ALSO unique (belt-and-braces).
 model CardPayment {
   id            Int        @id @default(autoincrement())
   userId        Int
@@ -1480,9 +1477,12 @@ model CardPayment {
   status        String     @default("pending")
   expiresAt     DateTime
   matchedAt     DateTime?
-  // Bounded alphanumeric SMS reference (delivery id from the SMS provider).
-  // NEVER the raw SMS body (may contain PII).
-  smsReference  String?
+  // Bounded canonical SMS reference (delivery id from the SMS provider).
+  // NEVER the raw SMS body (may contain PII). UNIQUE — a reference already
+  // recorded on a payment can never be attached to another payment (the
+  // BankSmsReceipt ledger is the primary atomic dedupe; this is the
+  // belt-and-braces guarantee, strict recheck item 8).
+  smsReference  String?   @unique
   confirmedAt   DateTime?
   rejectedAt    DateTime?
   // Manual receipt review audit trail — WHICH admin confirmed/rejected.
@@ -1499,4 +1499,24 @@ model CardPayment {
   @@index([expiresAt])
   @@index([confirmedByAdminId])
   @@index([rejectedByAdminId])
+}
+
+/** EXACTLY-ONCE ingestion ledger for Bank Melli SMS notifications
+ *  (strict recheck item 8). The unique smsReference is the atomic dedupe:
+ *  the FIRST insert of a reference wins; every later insert (concurrent
+ *  replay, bank re-delivery) fails the unique constraint and is treated as
+ *  an already-seen notification — exactly one credit per real transfer.
+ *  A receipt is recorded even when NO pending payment matches yet, so a
+ *  re-delivered SMS can never later match a recycled pending total. */
+model BankSmsReceipt {
+  id            Int      @id @default(autoincrement())
+  // Canonical (uppercase, alphanumeric+dashes, ≤64 chars) bank reference.
+  smsReference  String   @unique
+  // Parsed transfer amount (minor units) as delivered by the SMS.
+  amountMinor   Int
+  seenAt        DateTime @default(now())
+  // The payment this receipt matched (null when no pending matched).
+  matchedPaymentId Int?
+
+  @@index([seenAt])
 }

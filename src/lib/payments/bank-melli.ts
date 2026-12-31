@@ -51,6 +51,17 @@
 
 import { db } from "@/lib/db";
 import { isInsecureSecretValue } from "@/lib/security/secret-strength";
+import { randomInt } from "crypto";
+
+/** Plans that can ever be APPLIED to a User via a card payment. An operator
+ *  may list any keys in BANK_MELLI_PRICES_MINOR, but a payment for a plan
+ *  outside this set can never be created AND never be confirmed — it must
+ *  fail closed at CREATION (strict recheck item 9), never settle without
+ *  applying a plan. */
+const CREDITABLE_PLANS = ["PRO", "MAX"] as const;
+
+/** Plan ranking for extend/upgrade-only confirm semantics. */
+const PLAN_RANK: Record<string, number> = { FREE: 0, PRO: 1, MAX: 2 };
 
 /** Payment lifetime: a request expires after 30 minutes. */
 export const CARD_PAYMENT_TTL_MS = 30 * 60 * 1000;
@@ -176,6 +187,13 @@ export async function createCardPaymentRequest(
     interval === "monthly" || interval === "yearly" ? interval : null;
   if (!intervalOk) return { ok: false, error: "invalid_plan" };
 
+  // STRICT-RECHECK ITEM 9 — fail closed at CREATION for any plan that could
+  // never be applied: an unknown/price-table-only key (e.g. "TEAM") must be
+  // refused here, not settle later without applying a plan.
+  if (!(CREDITABLE_PLANS as readonly string[]).includes(plan)) {
+    return { ok: false, error: "invalid_plan" };
+  }
+
   const prices = getBankMelliPrices();
   const base = prices[plan];
   if (typeof base !== "number") return { ok: false, error: "invalid_plan" };
@@ -207,11 +225,12 @@ export async function createCardPaymentRequest(
   // Unique total: base rounded down to hundreds + a random 3-digit suffix.
   // The partial unique index (uq_card_payment_pending_total) is the true
   // guarantee; collisions are retried with a fresh suffix.
+  // STRICT-RECHECK ITEM 9: the suffix comes from the CSPRNG (crypto.randomInt)
+  // — Math.random() is not a security-relevant RNG.
   const baseRounded = Math.floor(base / 1000) * 1000;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < SUFFIX_RETRIES; attempt++) {
-    const suffix =
-      SUFFIX_MIN + Math.floor(Math.random() * (SUFFIX_MAX - SUFFIX_MIN + 1));
+    const suffix = randomInt(SUFFIX_MIN, SUFFIX_MAX + 1);
     const total = baseRounded + suffix;
     try {
       const created = await db.cardPayment.create({
@@ -280,48 +299,89 @@ export async function expireStalePayments(): Promise<number> {
 
 // ─── SMS matching ───────────────────────────────────────────────────────────
 
-/** Sanitize a provider reference: alphanumeric + dashes, max 64 chars. */
+/**
+ * Canonicalize a provider reference (STRICT-RECHECK ITEM 8 — collision-safe
+ * normalization): uppercase, alphanumeric + dashes only, max 64 chars.
+ *
+ * COLLISION SEMANTICS: two distinct raw references that normalize to the
+ * same canonical form are treated as the SAME bank notification (deduped).
+ * That is the SAFE direction — an over-merge can at worst delay a match
+ * (the admin confirm/reject path still exists), while an under-merge could
+ * double-credit one real transfer. Bank references are case-stable machine
+ * identifiers, so distinct genuine transfers colliding is not realistic.
+ */
 export function sanitizeSmsReference(raw: string | undefined | null): string | null {
   if (!raw) return null;
-  const cleaned = raw.replace(/[^A-Za-z0-9-]/g, "").slice(0, 64);
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, "")
+    .slice(0, 64);
   return cleaned.length > 0 ? cleaned : null;
 }
 
 export interface SmsMatchResult {
   ok: boolean;
   matched?: { paymentId: number; userId: number; plan: string };
-  reason?: "no_pending_match" | "already_matched";
+  reason?: "no_pending_match" | "already_matched" | "missing_reference";
+}
+
+/** True when a thrown error is a Prisma unique-constraint violation. */
+function isPrismaUniqueViolation(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === "object" &&
+    (err as { code?: string }).code === "P2002"
+  );
 }
 
 /**
- * Process an incoming Bank SMS notification: atomically transition the ONE
- * pending payment with the EXACT total amount to `matched`.
- * Idempotent (duplicate SMS → already_matched no-op). Expired pendings are
- * expired first and never match. The raw SMS body is never stored.
+ * Process an incoming Bank SMS notification — EXACTLY-ONCE ingestion
+ * (STRICT-RECHECK ITEM 8):
  *
- * SMS DEDUPE: a bank reference that has EVER been recorded on a payment is
- * treated as a re-delivery and ignored. Without this, a bank re-delivery
- * hitting a FUTURE pending that recycled a historical total (the pending
- * unique index only constrains pending rows — 1/900 suffix draws) could
- * double-match a single real transfer.
+ *   1. The reference is REQUIRED. Without one the SMS is refused — a credit
+ *      that cannot be deduped must never be applied.
+ *   2. ATOMIC DEDUPE: the canonical reference is FIRST inserted into the
+ *      BankSmsReceipt ledger under a UNIQUE constraint. Concurrent or
+ *      re-delivered SMS with the same reference lose the insert race and
+ *      return already_matched WITHOUT ever attempting a credit — the DB,
+ *      not application code, guarantees exactly one credit per transfer.
+ *      (This also closes the recycled-total hole: a receipt is recorded even
+ *      when nothing matches yet, so the re-delivery can never later match a
+ *      new pending that drew the same 3-digit suffix.)
+ *   3. First sighting: the ONE pending payment with the EXACT total
+ *      transitions to matched (CAS on status); the reference is stored on
+ *      the payment row too (also unique — belt-and-braces).
+ *
+ * Expired pendings are expired first and never match. The raw SMS body is
+ * never stored.
  */
 export async function processIncomingBankSms(
   amountMinor: number,
   reference?: string | null,
 ): Promise<SmsMatchResult> {
-  await expireStalePayments();
-
+  // 1. Reference is REQUIRED (fail closed).
   const sanitizedRef = sanitizeSmsReference(reference);
-
-  // Dedupe by bank reference: if any payment already carries this reference,
-  // this is a re-delivery — a no-op regardless of which amounts are pending.
-  if (sanitizedRef) {
-    const seen = await db.cardPayment.findFirst({
-      where: { smsReference: sanitizedRef },
-      select: { id: true },
-    });
-    if (seen) return { ok: true, reason: "already_matched" };
+  if (!sanitizedRef) {
+    return { ok: false, reason: "missing_reference" };
   }
+
+  // 2. ATOMIC exactly-once ingestion — the unique constraint on
+  //    BankSmsReceipt.smsReference decides, not a read-then-write check.
+  try {
+    await db.bankSmsReceipt.create({
+      data: { smsReference: sanitizedRef, amountMinor },
+    });
+  } catch (err) {
+    if (isPrismaUniqueViolation(err)) {
+      // A concurrent or re-delivered notification with this reference — the
+      // original delivery already had its chance to credit. Exactly-once.
+      return { ok: true, reason: "already_matched" };
+    }
+    throw err;
+  }
+
+  // 3. First sighting of this reference — expire stale pendings, then match.
+  await expireStalePayments();
 
   const updated = await db.cardPayment.updateMany({
     where: { status: "pending", totalAmountMinor: amountMinor },
@@ -339,16 +399,21 @@ export async function processIncomingBankSms(
       select: { id: true, userId: true, plan: true },
     });
     if (row) {
+      // Best-effort back-fill of the receipt's matchedPaymentId (the credit
+      // itself was already decided atomically above).
+      await db.bankSmsReceipt
+        .updateMany({
+          where: { smsReference: sanitizedRef },
+          data: { matchedPaymentId: row.id },
+        })
+        .catch(() => {});
       return { ok: true, matched: { paymentId: row.id, userId: row.userId, plan: row.plan } };
     }
   }
 
-  // No pending matched — duplicate SMS for an already-matched amount, or none.
-  const alreadyMatched = await db.cardPayment.findFirst({
-    where: { totalAmountMinor: amountMinor, status: "matched" },
-    select: { id: true },
-  });
-  if (alreadyMatched) return { ok: true, reason: "already_matched" };
+  // No pending matched — the amount matches nothing. The reference is
+  // already recorded, so a re-delivery can never later credit a recycled
+  // pending total.
   return { ok: false, reason: "no_pending_match" };
 }
 
@@ -358,9 +423,28 @@ export async function processIncomingBankSms(
  * Confirm a matched payment: apply the plan AND its expiry term to the user.
  * Only `matched` payments can be confirmed (CAS on status).
  *
- * TRANSACTIONAL (audit fix): the status CAS and the plan application commit
- * or roll back TOGETHER — the previous two-statement version could leave a
- * payment "confirmed" with the plan never applied and no retry path.
+ * TRANSACTIONAL: the status CAS and the plan application commit or roll back
+ * TOGETHER — a payment can never end up "confirmed" with the plan never
+ * applied.
+ *
+ * ─── EXTEND / UPGRADE-ONLY SEMANTICS (STRICT-RECHECK ITEM 9) ─────────────
+ * The applied state is computed so a confirm can NEVER downgrade the user's
+ * plan or SHORTEN their remaining term:
+ *
+ *   appliedPlan    = the HIGHER of (user's current plan, purchased plan)
+ *   appliedExpiry = max(now, user's current planExpiresAt) + purchased interval
+ *
+ *   - MAX user confirming a PRO purchase: plan stays MAX (never downgraded);
+ *     the purchased term is credited to the MAX term (no time lost).
+ *   - PRO user with 350 days left confirming a monthly PRO purchase: term
+ *     becomes 380 days (extended from the LATER of now/expiry — never
+ *     reset, never shortened).
+ *   - FREE user (or expired term) confirming PRO yearly: PRO, 365 days.
+ *
+ * A payment whose plan is NOT creditable (outside {PRO, MAX} — e.g. a legacy
+ * or operator-price-table-only key) can NEVER be confirmed: the confirm
+ * fails closed BEFORE the status CAS (the payment stays `matched` for admin
+ * review) — it can never settle without applying a plan.
  *
  * @param paymentId the payment to confirm
  * @param adminId   the acting AdminUser.id — persisted for the audit trail
@@ -368,39 +452,58 @@ export async function processIncomingBankSms(
 export async function confirmCardPayment(
   paymentId: number,
   adminId: number | null = null,
-): Promise<{ ok: boolean; error?: "not_matched" | "not_found" }> {
+): Promise<{
+  ok: boolean;
+  error?: "not_matched" | "not_found" | "invalid_plan";
+}> {
   return db.$transaction(async (tx) => {
+    // Read FIRST: validate the payment can actually be applied before ANY
+    // write (a non-creditable plan must not even transition to confirmed).
+    const payment = await tx.cardPayment.findUnique({
+      where: { id: paymentId },
+      select: { userId: true, plan: true, interval: true, status: true },
+    });
+    if (!payment) return { ok: false, error: "not_found" as const };
+    if (payment.status !== "matched") {
+      return { ok: false, error: "not_matched" as const };
+    }
+    if (!(CREDITABLE_PLANS as readonly string[]).includes(payment.plan)) {
+      // STRICT-RECHECK ITEM 9 — never settle without applying a plan. The
+      // payment stays `matched`; an admin must resolve it out-of-band.
+      return { ok: false, error: "invalid_plan" as const };
+    }
+    const interval: CardPaymentInterval =
+      payment.interval === "yearly" ? "yearly" : "monthly";
+
+    const user = await tx.user.findUnique({
+      where: { id: payment.userId },
+      select: { plan: true, planExpiresAt: true },
+    });
+    if (!user) return { ok: false, error: "not_found" as const };
+
+    // Extend/upgrade-only computation (never downgrade, never shorten).
+    const purchasedRank = PLAN_RANK[payment.plan] ?? 0;
+    const currentRank = PLAN_RANK[user.plan] ?? 0;
+    const appliedPlan = purchasedRank >= currentRank ? payment.plan : user.plan;
+    const now = Date.now();
+    const currentExpiryMs = user.planExpiresAt?.getTime() ?? 0;
+    const baseExpiry = Math.max(now, currentExpiryMs);
+    const appliedExpiry = new Date(baseExpiry + PLAN_INTERVAL_MS[interval]);
+
+    // Status CAS (matched → confirmed).
     const cas = await tx.cardPayment.updateMany({
       where: { id: paymentId, status: "matched" },
       data: { status: "confirmed", confirmedAt: new Date(), confirmedByAdminId: adminId },
     });
     if (cas.count === 0) {
-      const exists = await tx.cardPayment.findUnique({
-        where: { id: paymentId },
-        select: { status: true },
-      });
-      return { ok: false, error: exists ? ("not_matched" as const) : ("not_found" as const) };
+      return { ok: false, error: "not_matched" as const };
     }
-    const payment = await tx.cardPayment.findUnique({
-      where: { id: paymentId },
-      select: { userId: true, plan: true, interval: true },
-    });
-    if (!payment) return { ok: false, error: "not_found" as const };
 
-    // Apply the plan — only catalog-valid plans are ever applied, WITH a
-    // term derived from the purchased interval (monthly=30d, yearly=365d).
-    // Without a term a monthly buyer would keep the plan forever.
-    if (payment.plan === "PRO" || payment.plan === "MAX") {
-      const interval: CardPaymentInterval =
-        payment.interval === "yearly" ? "yearly" : "monthly";
-      await tx.user.update({
-        where: { id: payment.userId },
-        data: {
-          plan: payment.plan,
-          planExpiresAt: new Date(Date.now() + PLAN_INTERVAL_MS[interval]),
-        },
-      });
-    }
+    // Apply the plan + term atomically with the CAS (same transaction).
+    await tx.user.update({
+      where: { id: payment.userId },
+      data: { plan: appliedPlan, planExpiresAt: appliedExpiry },
+    });
     return { ok: true };
   });
 }

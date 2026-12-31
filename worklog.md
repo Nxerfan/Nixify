@@ -2868,3 +2868,24 @@ Tests added/updated (all green):
 - src/app/api/internal/deliverability/provider-events/route.test.ts (auth scheme rewritten to signed requests — the old CRON_SECRET assertions asserted the shared-secret design the audit rejected)
 - src/lib/deliverability/provider-events-e2e.test.ts (signed relay requests via helper)
 - src/lib/imports/zip-guard.test.ts (REWRITTEN: real archive builder + crafted-header bypass matrix, 21 tests)
+
+---
+Task ID: strict-recheck-pr2-bank-melli-hardening
+Agent: main (Z.ai Code)
+Task: Strict recheck PR 2 — Bank Melli hardening (items 8-9). Flag stays OFF; no production env changes.
+
+Work Log:
+8. SMS reference exactly-once (item 8):
+- Schema: CardPayment.smsReference now @unique; NEW BankSmsReceipt model (smsReference @unique, amountMinor, seenAt, matchedPaymentId) — the EXACTLY-ONCE ingestion ledger. Migration 20261231000200_bank_melli_sms_reference_unique.
+- processIncomingBankSms rewritten: reference REQUIRED (missing/whitespace/symbols-only → { ok:false, reason:"missing_reference" } — nothing matched, nothing recorded); ATOMIC DEDUPE — the canonical reference is inserted into BankSmsReceipt under the unique constraint FIRST; a concurrent or re-delivered SMS with the same reference fails the insert (P2002) and returns already_matched WITHOUT ever attempting a credit. This also closes the recycled-total hole: a receipt is recorded even when no pending matches yet, so a re-delivery can never later credit a recycled pending total.
+- Collision-safe normalization: canonical form = uppercase + alphanumeric/dashes + ≤64 chars; distinct spellings that normalize identically dedupe to one credit (the SAFE direction — an over-merge can at worst delay a match; an under-merge could double-credit a transfer). Documented in-code.
+- SMS webhook route schema: reference now REQUIRED (min 1) — a credit that cannot be deduped is refused 400 before the lib is called.
+- Removed the old amount-based already-matched fallback: a DIFFERENT reference for an already-consumed amount is genuinely a different notification → no_pending_match (corrected; the test asserting the old behavior was updated and the new semantics are covered explicitly).
+- Concurrent replay proofs: (a) mocked-DB suite — 12 concurrent replays of one SMS → exactly 1 credit, 1 receipt, 1 matched row; early-SMS + recycled-pending; normalization-collision variants; (b) NEW REAL-Postgres suite src/lib/payments/bank-melli-concurrency.test.ts (runs in the CI Plans & Billing Integration job via test:billing): 10 truly concurrent replays against real Postgres → exactly one BankSmsReceipt, one matched payment, one applied plan; concurrent distinct references for one amount → exactly one credit; concurrent no-match replays → one receipt, zero credits.
+9. Confirm + creation semantics (item 9):
+- CREDITABLE_PLANS = {PRO, MAX}: creation fails closed for ANY plan outside the set even when present in the operator price table ({"TEAM":...} → invalid_plan, nothing persisted) — an unknown plan can never settle without applying a plan.
+- confirmCardPayment: reads the payment FIRST and fails closed (invalid_plan, payment stays matched, plan never applied) for non-creditable plans BEFORE the status CAS; status CAS + plan application in one transaction.
+- EXTEND/UPGRADE-ONLY semantics: appliedPlan = the HIGHER of (current, purchased) — a MAX user confirming a PRO purchase KEEPS MAX (term credited to MAX); appliedExpiry = max(now, current planExpiresAt) + purchased interval — a PRO user with 350d left buying monthly gets ~380d (never reset to 30d); expired terms count as zero remaining time. Full matrix tested (MAX-keeps, 350d-extension, 25d-full-remainder, FREE-baseline, expired-term, non-creditable fail-closed).
+- Admin confirm route surfaces invalid_plan as an explicit 409 ("resolve out of band"); suffix generation now uses crypto.randomInt (CSPRNG) — Math.random removed from executable code.
+
+Tests: bank-melli.test.ts 41 (28 updated + 13 new), bank-melli-concurrency.test.ts NEW (3, real DB), sms-route.test.ts +2 (required reference 400s). All green locally.
