@@ -85,8 +85,11 @@ export async function recordArticleView(opts: {
   slug: string;
   userId?: number | null;
   ip: string | null;
+  /** Locale edition the view belongs to ("en" | "fa"). Default "en". */
+  locale?: string | null;
 }): Promise<{ counted: boolean; viewCount: number }> {
-  const { slug, userId = null, ip } = opts;
+  const { slug, userId = null, ip, locale = "en" } = opts;
+  const viewLocale = locale === "fa" ? "fa" : "en";
 
   // Blocker 2: verify the slug is a real published article. Reject fabricated
   // slugs so fake rows can't pollute view counts / Most Viewed.
@@ -94,8 +97,11 @@ export async function recordArticleView(opts: {
     return { counted: false, viewCount: 0 };
   }
 
+  // Dedup is per (ipHash, slug, LOCALE) — reading both editions of the same
+  // article counts once per edition, which is the truthful behavior now that
+  // rankings are locale-scoped.
   const ipHash = hashIp(ip);
-  const dedupKey = `blog_view:${ipHash}:${slug}`;
+  const dedupKey = `blog_view:${ipHash}:${slug}:${viewLocale}`;
   const allowed = await rateLimit(dedupKey, 1, VIEW_DEDUP_WINDOW_MS);
   if (!allowed.allowed) {
     // Already viewed in this window — don't insert a duplicate row. Return
@@ -104,7 +110,7 @@ export async function recordArticleView(opts: {
     return { counted: false, viewCount };
   }
   await db.articleView.create({
-    data: { slug, userId, ipHash },
+    data: { slug, userId, ipHash, locale: viewLocale },
   });
   const viewCount = await getArticleViewCount(slug);
   return { counted: true, viewCount };
@@ -146,15 +152,23 @@ export async function getArticleViewCounts(
  * { slug, viewCount } sorted by viewCount desc, then slug asc. Limited to
  * articles that actually have views.
  *
+ * LOCALE-SCOPED RANKING: EN and FA editions share the same slug (one article,
+ * two editions). Views are recorded per edition; the ranking counts only the
+ * views recorded for the REQUESTED locale, PLUS legacy rows (locale NULL —
+ * recorded before per-locale tracking existed) which count for both locales.
+ * A Persian view no longer boosts the English edition's rank and vice versa.
+ *
  * Blocker 3 — canonical pre-filter:
  *   Canonical slugs are pre-filtered BEFORE ranking/take so fabricated
  *   rows cannot consume ranking slots. The `slug: { in: canonicalSlugs }`
  *   clause means only real published articles are ever ranked.
  *
  * @param limit Max number of results (default 5).
+ * @param locale Locale edition to rank ("en" | "fa"; default "en").
  */
 export async function getMostViewedArticles(
   limit = 5,
+  locale: "en" | "fa" = "en",
 ): Promise<Array<{ slug: string; viewCount: number }>> {
   // Pre-filter canonical slugs BEFORE ranking so fabricated rows can't
   // displace real articles.
@@ -163,7 +177,11 @@ export async function getMostViewedArticles(
 
   const grouped = await db.articleView.groupBy({
     by: ["slug"],
-    where: { slug: { in: canonicalSlugs } },
+    where: {
+      slug: { in: canonicalSlugs },
+      // This edition's views + legacy rows (pre-locale-tracking).
+      OR: [{ locale }, { locale: null }],
+    },
     _count: { _all: true },
     orderBy: { _count: { slug: "desc" } },
     take: limit,

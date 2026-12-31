@@ -13,7 +13,7 @@ const SHARED_ENV: Record<string, string> = {
   SMTP_PASS: "shared-pass",
   SMTP_FROM: "Shared <shared@from.com>",
   MAIL_REPLY_TO: "shared-reply@from.com",
-  DKIM_DOMAIN: "shared-dkim.com",
+  DKIM_DOMAIN: "from.com",
   DKIM_SELECTOR: "shared-selector",
   DKIM_PRIVATE_KEY: "shared-key-data",
 };
@@ -23,9 +23,9 @@ const OTP_ENV: Record<string, string> = {
   OTP_SMTP_PORT: "587",
   OTP_SMTP_USER: "otp@user.com",
   OTP_SMTP_PASS: "otp-pass",
-  OTP_SMTP_FROM: "OTP <otp@from.com>",
+  OTP_SMTP_FROM: "OTP <otp@otp-from.com>",
   OTP_MAIL_REPLY_TO: "otp-reply@from.com",
-  OTP_DKIM_DOMAIN: "otp-dkim.com",
+  OTP_DKIM_DOMAIN: "otp-from.com",
   OTP_DKIM_SELECTOR: "otp-selector",
   OTP_DKIM_PRIVATE_KEY: "otp-key-data",
 };
@@ -35,9 +35,9 @@ const TRANSACTIONAL_ENV: Record<string, string> = {
   TRANSACTIONAL_SMTP_PORT: "465",
   TRANSACTIONAL_SMTP_USER: "trans@user.com",
   TRANSACTIONAL_SMTP_PASS: "trans-pass",
-  TRANSACTIONAL_SMTP_FROM: "Trans <trans@from.com>",
+  TRANSACTIONAL_SMTP_FROM: "Trans <trans@trans-from.com>",
   TRANSACTIONAL_MAIL_REPLY_TO: "trans-reply@from.com",
-  TRANSACTIONAL_DKIM_DOMAIN: "trans-dkim.com",
+  TRANSACTIONAL_DKIM_DOMAIN: "trans-from.com",
   TRANSACTIONAL_DKIM_SELECTOR: "trans-selector",
   TRANSACTIONAL_DKIM_PRIVATE_KEY: "trans-key-data",
 };
@@ -47,9 +47,9 @@ const BROADCAST_ENV: Record<string, string> = {
   BROADCAST_SMTP_PORT: "465",
   BROADCAST_SMTP_USER: "broadcast@user.com",
   BROADCAST_SMTP_PASS: "broadcast-pass",
-  BROADCAST_SMTP_FROM: "Broadcast <broadcast@from.com>",
+  BROADCAST_SMTP_FROM: "Broadcast <broadcast@bcast-from.com>",
   BROADCAST_MAIL_REPLY_TO: "broadcast-reply@from.com",
-  BROADCAST_DKIM_DOMAIN: "broadcast-dkim.com",
+  BROADCAST_DKIM_DOMAIN: "bcast-from.com",
   BROADCAST_DKIM_SELECTOR: "broadcast-selector",
   BROADCAST_DKIM_PRIVATE_KEY: "broadcast-key-data",
 };
@@ -124,7 +124,7 @@ describe("legacy compatibility — no service-specific vars", () => {
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("transactional");
     expect(config.dkim).not.toBeNull();
-    expect(config.dkim!.domainName).toBe("shared-dkim.com");
+    expect(config.dkim!.domainName).toBe("from.com");
     expect(config.dkim!.keySelector).toBe("shared-selector");
     expect(config.dkim!.privateKey).toBe("shared-key-data");
   });
@@ -140,7 +140,7 @@ describe("OTP isolation — service-specific overrides legacy", () => {
     expect(otpConfig.host).toBe("smtp.otp.com");
     expect(otpConfig.user).toBe("otp@user.com");
     expect(otpConfig.pass).toBe("otp-pass");
-    expect(otpConfig.from).toBe("OTP <otp@from.com>");
+    expect(otpConfig.from).toBe("OTP <otp@otp-from.com>");
     expect(otpConfig.replyTo).toBe("otp-reply@from.com");
   });
 
@@ -164,11 +164,11 @@ describe("OTP isolation — service-specific overrides legacy", () => {
     setEnv(OTP_ENV);
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const otpConfig = loadSmtpConfig("otp");
-    expect(otpConfig.dkim!.domainName).toBe("otp-dkim.com");
+    expect(otpConfig.dkim!.domainName).toBe("otp-from.com");
     expect(otpConfig.dkim!.privateKey).toBe("otp-key-data");
     // Transactional still uses shared DKIM
     const transConfig = loadSmtpConfig("transactional");
-    expect(transConfig.dkim!.domainName).toBe("shared-dkim.com");
+    expect(transConfig.dkim!.domainName).toBe("from.com");
   });
 });
 
@@ -208,7 +208,7 @@ describe("partial configuration fails closed", () => {
     process.env.OTP_SMTP_PORT = "465";
     process.env.OTP_SMTP_USER = "otp@user.com";
     // OTP_SMTP_PASS intentionally NOT set
-    process.env.OTP_SMTP_FROM = "OTP <otp@from.com>";
+    process.env.OTP_SMTP_FROM = "OTP <otp@otp-from.com>";
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     expect(() => loadSmtpConfig("otp")).toThrow(/OTP_SMTP_PASS/);
   });
@@ -251,7 +251,7 @@ describe("DKIM atomicity", () => {
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("otp");
     expect(config.dkim).not.toBeNull();
-    expect(config.dkim!.domainName).toBe("otp-dkim.com");
+    expect(config.dkim!.domainName).toBe("otp-from.com");
   });
 
   it("partial service-specific DKIM (DOMAIN set, SELECTOR missing) fails closed", async () => {
@@ -511,7 +511,7 @@ describe("legacy shared DKIM backward compatibility (permissive)", () => {
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("transactional");
     expect(config.dkim).not.toBeNull();
-    expect(config.dkim!.domainName).toBe("shared-dkim.com");
+    expect(config.dkim!.domainName).toBe("from.com");
   });
 
   it("no DKIM vars set → dkim === null (no throw)", async () => {
@@ -559,7 +559,7 @@ describe("service-specific DKIM remains strict", () => {
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("otp");
     expect(config.dkim).not.toBeNull();
-    expect(config.dkim!.domainName).toBe("otp-dkim.com");
+    expect(config.dkim!.domainName).toBe("otp-from.com");
   });
 });
 
@@ -620,7 +620,7 @@ describe("service-specific DKIM empty-value validation (strict once activated)",
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("otp");
     expect(config.dkim).not.toBeNull();
-    expect(config.dkim!.domainName).toBe("otp-dkim.com");
+    expect(config.dkim!.domainName).toBe("otp-from.com");
     expect(config.dkim!.keySelector).toBe("otp-selector");
     expect(config.dkim!.privateKey).toBe("otp-key-data");
   });

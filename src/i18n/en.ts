@@ -371,7 +371,6 @@ export const en = {
       playground: "Playground",
       logs: "Logs",
       docs: "Docs",
-      notifications: "Notifications",
       settings: "Settings",
       groups: {
         content: "Content",
@@ -1046,7 +1045,9 @@ export const en = {
       title: "Activity",
       subtitle: "Your recent OTP events and authentication activity.",
       backToDashboard: "Back to Dashboard",
-      empty: "Activity feed loads here. Connect to /api/dashboard/activity for real data.",
+      emptyReal: "No activity yet. Sign-ups, sign-ins, and OTP events will appear here.",
+      loadError: "Could not load activity. Please try again.",
+      recent: "Most recent first",
     },
     widgets: {
       stats: {
@@ -1541,12 +1542,6 @@ export const en = {
       recommendedFix: "Recommended fix",
       publicDocs: "Public docs",
       permalink: "Permalink",
-    },
-    notifications: {
-      title: "Notifications",
-      subtitle: "Account and system notifications.",
-      backToDashboard: "Back to Dashboard",
-      empty: "No notifications.",
     },
     common: {
       name: "Name",

@@ -250,16 +250,6 @@ export const GUIDE_REGISTRY: GuideRegistry = {
     },
   ]),
 
-  // ─── Notifications ─────────────────────────────────────────────────
-  "/dashboard/notifications": guide("/dashboard/notifications", [
-    {
-      id: "intro",
-      steps: [
-        { id: "whatIs", duration: 4000, scene: "notificationsIntro" },
-        { id: "types", duration: 4000, scene: "notificationTypes" },
-      ],
-    },
-  ]),
 
   // ─── Settings ───────────────────────────────────────────────────────
   "/dashboard/settings": guide("/dashboard/settings", [

@@ -41,7 +41,6 @@ const EXPECTED_ROUTES = [
   "/dashboard/logs",
   "/dashboard/errors",
   "/dashboard/groups",
-  "/dashboard/notifications",
   "/dashboard/settings",
   "/dashboard/docs",
   "/dashboard/contacts/[id]",

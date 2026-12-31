@@ -377,7 +377,6 @@ export const fa: Dict = {
       playground: "محیط تست API",
       logs: "گزارش درخواست‌ها",
       docs: "راهنمای API",
-      notifications: "اعلان‌ها",
       settings: "تنظیمات",
       groups: {
         content: "محتوا",
@@ -1046,9 +1045,11 @@ export const fa: Dict = {
     },
     activity: {
       title: "فعالیت‌ها",
-      subtitle: "رویدادهای اخیر OTP و فعالیت‌های احراز هویت شما.",
-      backToDashboard: "بازگشت به نمای کلی",
-      empty: "فید فعالیت‌ها اینجا بارگذاری می‌شود. به /api/dashboard/activity متصل کنید.",
+      subtitle: "رویدادهای OTP و فعالیت‌های احراز هویت اخیر شما.",
+      backToDashboard: "بازگشت به داشبورد",
+      emptyReal: "هنوز فعالیتی نیست. ثبت‌نام‌ها، ورودها و رویدادهای OTP اینجا نمایش داده می‌شوند.",
+      loadError: "بارگذاری فعالیت‌ها ناموفق بود. دوباره تلاش کنید.",
+      recent: "جدیدترین در ابتدا",
     },
     widgets: {
       stats: {
@@ -1543,12 +1544,6 @@ export const fa: Dict = {
       recommendedFix: "راه‌حل پیشنهادی",
       publicDocs: "مستندات عمومی",
       permalink: "لینک دائمی",
-    },
-    notifications: {
-      title: "اعلان‌ها",
-      subtitle: "اعلان‌های حساب و سیستم.",
-      backToDashboard: "بازگشت به نمای کلی",
-      empty: "اعلانی وجود ندارد.",
     },
     common: {
       name: "نام",

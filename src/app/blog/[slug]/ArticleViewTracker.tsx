@@ -11,7 +11,7 @@ import { useEffect, useRef } from "react";
  * fire the request twice (the server dedups anyway, but this avoids the extra
  * network round-trip).
  */
-export function ArticleViewTracker({ slug }: { slug: string }) {
+export function ArticleViewTracker({ slug, locale }: { slug: string; locale: "en" | "fa" }) {
   const fired = useRef(false);
 
   useEffect(() => {
@@ -22,12 +22,12 @@ export function ArticleViewTracker({ slug }: { slug: string }) {
     fetch("/api/blog/views", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slug }),
+      body: JSON.stringify({ slug, locale }),
       keepalive: true,
     }).catch(() => {
       // Network failure / 5xx — ignore. Views are best-effort.
     });
-  }, [slug]);
+  }, [slug, locale]);
 
   return null;
 }

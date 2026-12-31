@@ -123,8 +123,9 @@ function loadServiceSpecificConfig(service: EmailService): SmtpAccountConfig {
   const dkimSelector = process.env[`${p}_DKIM_SELECTOR`];
   const dkimRawKey = process.env[`${p}_DKIM_PRIVATE_KEY`];
   const dkim = resolveServiceDkim(dkimDomain, dkimSelector, dkimRawKey);
-
-  return { host, port, user, pass, from, replyTo, dkim };
+  const config: SmtpAccountConfig = { host, port, user, pass, from, replyTo, dkim };
+  assertDkimAlignment(config);
+  return config;
 }
 
 /**
@@ -151,8 +152,9 @@ function loadLegacyConfig(): SmtpAccountConfig {
   const dkimSelector = process.env.DKIM_SELECTOR;
   const dkimRawKey = process.env.DKIM_PRIVATE_KEY;
   const dkim = resolveLegacyDkim(dkimDomain, dkimSelector, dkimRawKey);
-
-  return { host, port, user, pass, from, replyTo, dkim };
+  const config: SmtpAccountConfig = { host, port, user, pass, from, replyTo, dkim };
+  assertDkimAlignment(config);
+  return config;
 }
 
 /**
@@ -212,6 +214,55 @@ function resolveServiceDkim(
     ? rawKey.replace(/\\n/g, "\n")
     : rawKey;
   return { domainName: domain, keySelector: selector, privateKey };
+}
+
+
+/**
+ * Extract the domain from a From header value ("Name <user@domain>" or
+ * "user@domain"). Returns null when no domain is parseable.
+ */
+export function extractFromDomain(from: string): string | null {
+  const match = from.match(/<([^<>\s]+@[^<>\s]+)>/);
+  const addr = match ? match[1] : from.trim();
+  const at = addr.lastIndexOf("@");
+  if (at <= 0 || at === addr.length - 1) return null;
+  return addr.slice(at + 1).toLowerCase();
+}
+
+/**
+ * DMARC-RELAXED alignment check between the From domain and the DKIM domain:
+ * aligned when equal, or when one is a subdomain of the other. A misaligned
+ * pair (e.g. From alice@sendgrid.net signed with d=example.com) fails DMARC
+ * for every recipient — the signature is useless, so shipping it is a config
+ * error, not a degraded mode.
+ */
+export function isDkimAligned(fromDomain: string, dkimDomain: string): boolean {
+  const a = fromDomain.toLowerCase();
+  const b = dkimDomain.toLowerCase();
+  if (a === b) return true;
+  return a.endsWith("." + b) || b.endsWith("." + a);
+}
+
+/**
+ * Fail-closed DKIM alignment validation. When DKIM is configured, the From
+ * header domain and the DKIM d= domain must be DMARC-aligned (relaxed
+ * alignment: equal or subdomain). Misaligned DKIM silently ships mail that
+ * fails DMARC at every receiver — the audited defect — so it throws with a
+ * clear, secret-free error naming only the two domains.
+ */
+export function assertDkimAlignment(config: SmtpAccountConfig): void {
+  if (!config.dkim) return;
+  const fromDomain = extractFromDomain(config.from);
+  if (!fromDomain) {
+    throw new Error(
+      "SMTP_FROM is not a parseable email address — DKIM alignment cannot be validated.",
+    );
+  }
+  if (!isDkimAligned(fromDomain, config.dkim.domainName)) {
+    throw new Error(
+      `DKIM misalignment: the From domain (${fromDomain}) is not aligned with the DKIM domain (${config.dkim.domainName}). Aligned mail requires the domains to match (or be subdomains of each other) — otherwise every signed message fails DMARC. Fix SMTP_FROM or the DKIM_DOMAIN pair.`,
+    );
+  }
 }
 
 /**
