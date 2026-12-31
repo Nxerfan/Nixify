@@ -99,64 +99,121 @@ export async function upsertContact(
   }
   const attributes = attributesResult.value;
 
+  // STRICT-RECHECK ITEM 14 — omitting `attributes` must NOT wipe them: an
+  // upsert that does not send attributes leaves the stored value untouched
+  // (previously the omitted value defaulted to {} and REPLACED the stored
+  // object with an empty one).
+  const attributesProvided = input.attributes != null;
+
   // Check if contact already exists
   const existing = await db.contact.findUnique({
     where: { userId_email: { userId, email } },
   });
 
   if (existing) {
-    // Determine if any field actually changed
-    const nameChanged = name !== null && name !== existing.name;
-    const attrsChanged = JSON.stringify(attributes) !== JSON.stringify(existing.attributes);
+    return updateExistingContact(userId, existing, {
+      name,
+      attributes,
+      attributesProvided,
+    });
+  }
 
-    if (!nameChanged && !attrsChanged) {
-      // No-op — return existing contact without mutation or event
-      return {
-        contact: toContactWithEvents(existing),
-        created: false,
-        changed: false,
-      };
-    }
-
-    // Update with only changed fields
-    const updates: Record<string, unknown> = {};
-    if (nameChanged) updates.name = name;
-    if (attrsChanged) updates.attributes = attributes as any;
-
-    const updated = await db.contact.update({
-      where: { id: existing.id },
-      data: updates,
+  // Create new contact.
+  try {
+    const contact = await db.contact.create({
+      data: {
+        userId,
+        email,
+        name,
+        attributes: attributes as any,
+        source,
+      },
     });
 
-    await addContactEvent(userId, updated.id, "contact.updated", {
-      fields: Object.keys(updates),
-    });
+    await addContactEvent(userId, contact.id, "contact.created");
 
     return {
-      contact: toContactWithEvents(updated),
-      created: false,
+      contact: toContactWithEvents(contact),
+      created: true,
       changed: true,
+    };
+  } catch (err) {
+    // STRICT-RECHECK ITEM 14 — RACE-SAFE upsert: the (userId, email) unique
+    // constraint is the authority, not the read-then-write pre-check. When two
+    // concurrent upserts create the same contact, exactly one INSERT wins;
+    // the loser gets the P2002 unique violation and completes as an UPDATE of
+    // the row that won (never a 500, never a duplicate).
+    if (isPrismaUniqueViolation(err)) {
+      const winner = await db.contact.findUnique({
+        where: { userId_email: { userId, email } },
+      });
+      if (winner) {
+        return updateExistingContact(userId, winner, {
+          name,
+          attributes,
+          attributesProvided,
+        });
+      }
+    }
+    throw err;
+  }
+}
+
+/** Apply the update half of the upsert (shared by the direct + race paths). */
+async function updateExistingContact(
+  userId: number,
+  existing: NonNullable<Awaited<ReturnType<typeof db.contact.findUnique>>>,
+  input: {
+    name: string | null;
+    attributes: Record<string, unknown>;
+    attributesProvided: boolean;
+  },
+): Promise<UpsertResult> {
+  // Determine if any field actually changed
+  const nameChanged = input.name !== null && input.name !== existing.name;
+  // Only compare + write attributes when the caller actually PROVIDED them —
+  // an omitted attributes field must never count as a change (or a wipe).
+  const attrsChanged =
+    input.attributesProvided &&
+    JSON.stringify(input.attributes) !== JSON.stringify(existing.attributes);
+
+  if (!nameChanged && !attrsChanged) {
+    // No-op — return existing contact without mutation or event
+    return {
+      contact: toContactWithEvents(existing),
+      created: false,
+      changed: false,
     };
   }
 
-  // Create new contact
-  const contact = await db.contact.create({
-    data: {
-      userId,
-      email,
-      name,
-      attributes: attributes as any,
-      source,
-    },
+  // Update with only changed fields
+  const updates: Record<string, unknown> = {};
+  if (nameChanged) updates.name = input.name;
+  if (attrsChanged) updates.attributes = input.attributes as any;
+
+  const updated = await db.contact.update({
+    where: { id: existing.id },
+    data: updates,
   });
 
-  await addContactEvent(userId, contact.id, "contact.created");
+  await addContactEvent(userId, updated.id, "contact.updated", {
+    fields: Object.keys(updates),
+  });
 
   return {
-    contact: toContactWithEvents(contact),
-    created: true,
+    contact: toContactWithEvents(updated),
+    created: false,
     changed: true,
   };
+}
+
+/** True when a thrown error is a Prisma unique-constraint violation (P2002). */
+function isPrismaUniqueViolation(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === "object" &&
+    (err as { code?: string }).code === "P2002"
+  );
 }
 
 /**

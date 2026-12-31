@@ -8,7 +8,12 @@ export const dynamic = "force-dynamic";
 
 /**
  * GET /api/dashboard/activity — real activity for the logged-in user.
- * Returns the user's own OTP events (not admin-scoped).
+ * Returns the user's OWN OTP events (not admin-scoped).
+ *
+ * SCOPING (strict recheck item 13): scoped by OtpEvent.userId (the OWNER at
+ * log time) — NEVER by the recipient email. Email scoping showed events TO
+ * the user's own address (their login OTPs, and any other sender's OTPs to
+ * that address) instead of the OTPs the USER sends through the platform.
  */
 export async function GET() {
   const user = await getAuthenticatedUser();
@@ -17,7 +22,7 @@ export async function GET() {
   }
 
   const events = await db.otpEvent.findMany({
-    where: { email: user.email },
+    where: { userId: user.id },
     orderBy: { createdAt: "desc" },
     take: 12,
   });

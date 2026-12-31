@@ -77,6 +77,12 @@ export default function BroadcastsPage() {
   const [newHtml, setNewHtml] = useState("<p>Hello {{contact.name}}!</p>\n<p>Welcome to our newsletter.</p>");
   const [newAudience, setNewAudience] = useState("all_contacts");
   const [creating, setCreating] = useState(false);
+  // STRICT-RECHECK ITEM 11 — real group targeting: the user's groups are
+  // loaded for the selector, and the selected group's id is sent as
+  // targetGroupId. A "Specific group" broadcast without a selected group can
+  // NEVER be submitted (the create button stays disabled + the guard refuses).
+  const [groups, setGroups] = useState<{ id: number; name: string; member_count: number }[]>([]);
+  const [targetGroupId, setTargetGroupId] = useState<string>("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -99,7 +105,33 @@ export default function BroadcastsPage() {
 
   useEffect(() => { load(); }, [load]);
 
+  // Load the user's groups for the audience selector (strict recheck item 11).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/dashboard/groups?page=1&pageSize=100");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled) setGroups(data.groups ?? []);
+      } catch {
+        // Selector stays empty — "Specific group" without a group cannot be
+        // submitted (fail-closed by design).
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   async function handleCreate() {
+    // STRICT-RECHECK ITEM 11 — a "Specific group" broadcast REQUIRES a
+    // selected group. Impossible to submit without one.
+    if (newAudience === "group" && !targetGroupId) {
+      toast({
+        title: t("dashboard.broadcasts.groupRequired"),
+        variant: "destructive",
+      });
+      return;
+    }
     setCreating(true);
     try {
       const res = await fetch("/api/dashboard/broadcasts", {
@@ -110,6 +142,7 @@ export default function BroadcastsPage() {
           subject: newSubject.trim(),
           htmlContent: newHtml,
           audienceType: newAudience,
+          targetGroupId: newAudience === "group" ? Number(targetGroupId) : null,
         }),
       });
       if (!res.ok) {
@@ -118,7 +151,7 @@ export default function BroadcastsPage() {
         return;
       }
       toast({ title: t("dashboard.broadcasts.draftCreated") });
-      setNewName(""); setNewSubject(""); setNewHtml("<p>Hello!</p>"); setNewAudience("all_contacts");
+      setNewName(""); setNewSubject(""); setNewHtml("<p>Hello!</p>"); setNewAudience("all_contacts"); setTargetGroupId("");
       setCreateOpen(false);
       load();
     } catch {
@@ -331,9 +364,9 @@ export default function BroadcastsPage() {
               <p className="text-xs text-muted-foreground mt-1">{t("dashboard.broadcasts.htmlContentHelp")}</p>
             </div>
             <div>
-              <Label>{t("dashboard.broadcasts.audience")}</Label>
+              <Label htmlFor="bc-audience">{t("dashboard.broadcasts.audience")}</Label>
               <Select value={newAudience} onValueChange={setNewAudience}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger id="bc-audience"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all_contacts">{t("dashboard.broadcasts.allContacts")}</SelectItem>
                   <SelectItem value="group">{t("dashboard.broadcasts.specificGroup")}</SelectItem>
@@ -341,10 +374,42 @@ export default function BroadcastsPage() {
               </Select>
               <p className="text-xs text-muted-foreground mt-1">{t("dashboard.broadcasts.audienceHelp")}</p>
             </div>
+            {newAudience === "group" && (
+              <div data-testid="group-selector">
+                <Label htmlFor="bc-group">{t("dashboard.broadcasts.targetGroupLabel")}</Label>
+                <Select value={targetGroupId} onValueChange={setTargetGroupId}>
+                  <SelectTrigger id="bc-group" aria-label={t("dashboard.broadcasts.targetGroupLabel")}>
+                    <SelectValue placeholder={t("dashboard.broadcasts.selectGroup")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {groups.map((g) => (
+                      <SelectItem key={g.id} value={String(g.id)}>
+                        {g.name} ({g.member_count})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {groups.length === 0 && (
+                  <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                    {t("dashboard.broadcasts.noGroupsForTarget")}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)} disabled={creating}>{t("common.buttons.cancel")}</Button>
-            <Button className="bg-emerald-600 text-white hover:bg-emerald-500" onClick={handleCreate} disabled={creating || !newName.trim() || !newSubject.trim()}>
+            <Button
+              className="bg-emerald-600 text-white hover:bg-emerald-500"
+              onClick={handleCreate}
+              disabled={
+                creating ||
+                !newName.trim() ||
+                !newSubject.trim() ||
+                (newAudience === "group" && !targetGroupId)
+              }
+              data-testid="create-broadcast"
+            >
               {creating ? t("dashboard.broadcasts.creating") : t("dashboard.broadcasts.createDraft")}
             </Button>
           </DialogFooter>

@@ -17,6 +17,12 @@ export const dynamic = "force-dynamic";
  * Scope note: this route deliberately returns NO platform-wide numbers
  * (total users, signups this week, active sessions) — a user dashboard must
  * not disclose platform size, and per-user numbers are what the UI needs.
+ *
+ * SCOPING (strict recheck item 13): every query is scoped by OtpEvent.userId
+ * (the OWNER resolved at log time from the API key or session) — NEVER by the
+ * recipient email. Email scoping counted events TO the user's own address
+ * (their personal login OTPs, plus any other sender's OTPs to that address)
+ * instead of the OTPs the USER sends through the platform.
  */
 export async function GET() {
   const user = await getAuthenticatedUser();
@@ -32,27 +38,27 @@ export async function GET() {
     await Promise.all([
       db.otpEvent.count({
         where: {
-          email: user.email,
+          userId: user.id,
           eventType: { in: ["requested", "resent"] },
           createdAt: { gte: todayStart },
         },
       }),
       db.otpEvent.count({
         where: {
-          email: user.email,
+          userId: user.id,
           eventType: "verified",
           status: "success",
         },
       }),
       db.otpEvent.count({
         where: {
-          email: user.email,
+          userId: user.id,
           eventType: "failed",
         },
       }),
       db.otpEvent.findMany({
         where: {
-          email: user.email,
+          userId: user.id,
           eventType: { in: ["requested", "resent"] },
           createdAt: { gte: weekStart },
         },

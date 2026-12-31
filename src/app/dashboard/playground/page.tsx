@@ -110,6 +110,17 @@ export default function PlaygroundPage() {
   // UUID per send — regenerated on each request so re-clicking Send is a NEW
   // request, exactly like a client retrying with a new key.
   const [idempotencyKey, setIdempotencyKey] = useState("");
+  // STRICT-RECHECK ITEM 15 — the SNIPPET key is separate from the request
+  // key: every snippet regeneration and every copy produces a FRESH UNUSED
+  // key. Copying an example must never hand the user an already-consumed key.
+  const [snippetKey, setSnippetKey] = useState("");
+  useEffect(() => {
+    setSnippetKey(
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `pg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    );
+  }, [endpointId, lang, body, apiKey]);
 
   useEffect(() => {
     // Middleware already guards /admin/* — auth is guaranteed. Just render.
@@ -190,6 +201,19 @@ export default function PlaygroundPage() {
     catch { toast({ title: t("dashboard.playground.copyFailed"), variant: "destructive" }); }
   }
 
+  /** Copy the snippet AND rotate its Idempotency-Key: the NEXT snippet shown
+   *  never reuses the key that was just handed out (strict recheck item 15). */
+  async function copySnippet() {
+    await copy(snippet, t("dashboard.playground.snippetCopied").replace("{lang}", lang));
+    if (endpoint.requiresIdempotencyKey) {
+      setSnippetKey(
+        typeof crypto !== "undefined" && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `pg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      );
+    }
+  }
+
   const snippet = useMemo(() => {
     let parsed: Record<string, unknown> | null = null;
     try { parsed = body.trim() ? JSON.parse(body) : null; } catch { /* ignore */ }
@@ -200,10 +224,10 @@ export default function PlaygroundPage() {
       body: parsed,
       language: lang,
       idempotencyKey: endpoint.requiresIdempotencyKey
-        ? idempotencyKey || undefined
+        ? snippetKey || undefined
         : undefined,
     });
-  }, [endpoint, apiKey, body, lang, idempotencyKey]);
+  }, [endpoint, apiKey, body, lang, snippetKey]);
 
   if (!authChecked) {
     return <div className="flex min-h-[60vh] items-center justify-center"><Skeleton className="h-8 w-8 rounded-full" /></div>;
@@ -330,7 +354,7 @@ export default function PlaygroundPage() {
             {LANGS.map((l) => (
               <TabsContent key={l.id} value={l.id}>
                 <div className="relative">
-                  <Button size="sm" variant="outline" className="absolute right-2 top-2 h-7" onClick={() => copy(snippet, t("dashboard.playground.snippetCopied").replace("{lang}", l.label))}>
+                  <Button size="sm" variant="outline" className="absolute right-2 top-2 h-7" onClick={() => copySnippet()}>
                     <Copy className="mr-1 h-3 w-3" /> {t("dashboard.playground.copy")}
                   </Button>
                   <pre dir="ltr" className="max-h-80 overflow-auto rounded border bg-muted/30 p-3 pr-24 text-xs">{snippet}</pre>
