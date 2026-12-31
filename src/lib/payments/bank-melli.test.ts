@@ -2,14 +2,18 @@
  * Behavioral regression: Bank Melli card-to-card SMS payments.
  *
  * Proves the full payment contract with mocked DB (always-on, no database):
- *   - feature flag OFF by default → every gate fails closed;
- *   - placeholder/missing configuration → disabled;
+ *   - feature flag OFF by default → every gate fails closed (incl. weak
+ *     secrets and a misconfigured price table);
  *   - unique exact-amount suffix generation (100–999, retries on collision);
- *   - ONE active pending payment per user;
+ *   - ONE active pending payment per user (pre-check AND the unique-index
+ *     race path);
  *   - cooldown after expiry/rejection;
  *   - expired payments never match (stale rows expire first);
- *   - exact-amount SMS matching is atomic + idempotent (duplicate SMS no-op);
- *   - confirm applies the plan (PRO/MAX only); reject never touches the plan;
+ *   - exact-amount SMS matching is atomic + idempotent; a RE-DELIVERED bank
+ *     reference can never match a future pending that recycled a historical
+ *     total;
+ *   - confirm is TRANSACTIONAL, applies the plan + its expiry term, and
+ *     records which admin acted; reject never touches the plan;
  *   - SMS reference sanitization (no raw body ever persisted).
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -27,7 +31,9 @@ interface PaymentRow {
   matchedAt: Date | null;
   smsReference: string | null;
   confirmedAt: Date | null;
+  confirmedByAdminId: number | null;
   rejectedAt: Date | null;
+  rejectedByAdminId: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -85,6 +91,13 @@ const store = {
       this.uniqueViolations++;
       throw new Error("Unique constraint failed on CardPayment.totalAmountMinor");
     }
+    // Enforce the partial unique index: one PENDING per USER (the race backstop
+    // for the "active_payment_exists" pre-check).
+    const isPendingCreate = args.data.status === undefined || args.data.status === "pending";
+    if (isPendingCreate && this.rows.some((r) => r.status === "pending" && r.userId === args.data.userId)) {
+      this.uniqueViolations++;
+      throw new Error("Unique constraint failed on CardPayment.userId (uq_card_payment_pending_user)");
+    }
     const row: PaymentRow = {
       id: this.nextId++,
       userId: args.data.userId!,
@@ -98,7 +111,9 @@ const store = {
       matchedAt: null,
       smsReference: null,
       confirmedAt: null,
+      confirmedByAdminId: null,
       rejectedAt: null,
+      rejectedByAdminId: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -112,10 +127,10 @@ const store = {
   },
 };
 
-const userUpdates: { userId: number; plan: string }[] = [];
+const userUpdates: { userId: number; plan: string; planExpiresAt: Date | null }[] = [];
 
-vi.mock("@/lib/db", () => ({
-  db: {
+vi.mock("@/lib/db", () => {
+  const dbMock = {
     cardPayment: {
       findFirst: (a: unknown) => store.findFirst(a as { where: Record<string, unknown> }),
       findUnique: (a: unknown) => store.findUnique(a as { where: { id: number } }),
@@ -125,12 +140,17 @@ vi.mock("@/lib/db", () => ({
         store.updateMany(a as { where: Record<string, unknown>; data: Record<string, unknown> }),
     },
     user: {
-      update: vi.fn(async (a: { where: { id: number }; data: { plan: string } }) => {
-        userUpdates.push({ userId: a.where.id, plan: a.data.plan });
+      update: vi.fn(async (a: { where: { id: number }; data: { plan: string; planExpiresAt?: Date | null } }) => {
+        userUpdates.push({ userId: a.where.id, plan: a.data.plan, planExpiresAt: a.data.planExpiresAt ?? null });
       }),
     },
-  },
-}));
+    // Transactional pass-through: confirmCardPayment wraps its CAS + plan
+    // application in ONE transaction; the mock executes the callback against
+    // the same store so all-or-nothing semantics are observable.
+    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(dbMock),
+  };
+  return { db: dbMock };
+});
 
 const CARD = "6037991234567890";
 const SECRET = "a-real-sms-webhook-secret-32bytes!!";
@@ -177,6 +197,30 @@ describe("feature flag — OFF by default, fails closed", () => {
     process.env.BANK_MELLI_PAYMENTS_ENABLED = "true";
     process.env.BANK_MELLI_CARD_NUMBER = "6037-9999-9999-9999";
     process.env.SMS_WEBHOOK_SECRET = "replace-with-32-char-hex-string";
+    expect(isBankMelliPaymentsEnabled()).toBe(false);
+  });
+
+  it("disabled when the SMS secret is TOO SHORT (< 16 chars — brute-forceable)", async () => {
+    const { isBankMelliPaymentsEnabled } = await import("@/lib/payments/bank-melli");
+    process.env.BANK_MELLI_PAYMENTS_ENABLED = "true";
+    process.env.BANK_MELLI_CARD_NUMBER = CARD;
+    process.env.SMS_WEBHOOK_SECRET = "bank-secret"; // 11 chars
+    process.env.BANK_MELLI_PRICES_MINOR = '{"PRO":200000,"MAX":1000000}';
+    expect(isBankMelliPaymentsEnabled()).toBe(false);
+  });
+
+  it("disabled when the price table is missing or invalid (half-configured feature fails CLOSED)", async () => {
+    const { isBankMelliPaymentsEnabled } = await import("@/lib/payments/bank-melli");
+    process.env.BANK_MELLI_PAYMENTS_ENABLED = "true";
+    process.env.BANK_MELLI_CARD_NUMBER = CARD;
+    process.env.SMS_WEBHOOK_SECRET = SECRET;
+    // Missing prices:
+    expect(isBankMelliPaymentsEnabled()).toBe(false);
+    // Invalid JSON prices:
+    process.env.BANK_MELLI_PRICES_MINOR = "not-json";
+    expect(isBankMelliPaymentsEnabled()).toBe(false);
+    // Invalid price value:
+    process.env.BANK_MELLI_PRICES_MINOR = '{"PRO": 0}';
     expect(isBankMelliPaymentsEnabled()).toBe(false);
   });
 
@@ -251,6 +295,32 @@ describe("payment request — unique exact amount", () => {
     expect(second.error).toBe("active_payment_exists");
   });
 
+  it("a RACING concurrent request (unique-index path) also yields active_payment_exists — not a 500", async () => {
+    enable();
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const first = await createCardPaymentRequest(1, "PRO", "monthly");
+    expect(first.ok).toBe(true);
+    // Simulate the race: the pending-pre-check (the FIRST findFirst call) sees
+    // nothing (a concurrent request wins it), but later reads + the INSERT hit
+    // the real store — the pending-per-user partial unique index fires and the
+    // unique-violation handler must return the friendly error.
+    const origFindFirst = store.findFirst.bind(store);
+    let firstFindFirstCall = true;
+    store.findFirst = (async (args: { where: Record<string, unknown>; orderBy?: Record<string, string> }) => {
+      if (firstFindFirstCall) {
+        firstFindFirstCall = false; // the racing pre-check loses
+        return null;
+      }
+      return origFindFirst(args); // cooldown + post-violation re-check see truth
+    }) as typeof store.findFirst;
+    const racing = await createCardPaymentRequest(1, "MAX", "monthly");
+    store.findFirst = origFindFirst as typeof store.findFirst;
+    // The unique index (userId pending) fires → friendly error, no retry storm.
+    expect(racing.ok).toBe(false);
+    expect(racing.error).toBe("active_payment_exists");
+    expect(store.uniqueViolations).toBeGreaterThanOrEqual(1);
+  });
+
   it("suffix collision with another user's pending → retries to a unique amount", async () => {
     enable();
     const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
@@ -319,6 +389,37 @@ describe("exact-amount SMS matching — atomic + idempotent", () => {
     expect(store.rows.filter((r) => r.status === "matched")).toHaveLength(1);
   });
 
+  it("a RE-DELIVERED bank reference can NEVER match a future pending that recycled a historical total", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms, CARD_PAYMENT_TTL_MS } = await import("@/lib/payments/bank-melli");
+    // Payment 1: matched and confirmed with reference R-100.
+    const req1 = await createCardPaymentRequest(1, "PRO", "monthly");
+    const total1 = req1.payment!.totalAmountMinor;
+    expect((await processIncomingBankSms(total1, "R-100")).ok).toBe(true);
+    store.rows[0].status = "confirmed";
+    store.rows[0].confirmedAt = new Date();
+
+    // Payment 2 (later): a fresh pending that happens to recycle total1.
+    store.rows.push({
+      ...store.rows[0],
+      id: 999,
+      userId: 2,
+      status: "pending",
+      matchedAt: null,
+      smsReference: null,
+      confirmedAt: null,
+      confirmedByAdminId: null,
+      expiresAt: new Date(Date.now() + CARD_PAYMENT_TTL_MS),
+      totalAmountMinor: total1, // recycled total
+    });
+
+    // The bank RE-DELIVERS the original SMS (same reference R-100, same amount).
+    const re = await processIncomingBankSms(total1, "R-100");
+    // Must be a no-op: reference dedupe wins BEFORE amount matching.
+    expect(re.reason).toBe("already_matched");
+    expect(store.rows.find((r) => r.id === 999)!.status).toBe("pending");
+  });
+
   it("an SMS with the WRONG amount matches nothing", async () => {
     enable();
     const { createCardPaymentRequest, processIncomingBankSms } = await import("@/lib/payments/bank-melli");
@@ -368,10 +469,32 @@ describe("manual receipt review — confirm / reject", () => {
     enable();
     const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
     const id = await matchedPayment();
-    const res = await confirmCardPayment(id);
+    const res = await confirmCardPayment(id, 7);
     expect(res.ok).toBe(true);
-    expect(userUpdates).toEqual([{ userId: 1, plan: "PRO" }]);
+    expect(userUpdates).toHaveLength(1);
+    expect(userUpdates[0].userId).toBe(1);
+    expect(userUpdates[0].plan).toBe("PRO");
+    // The plan now carries an expiry TERM — a monthly buyer must not keep it forever.
+    expect(userUpdates[0].planExpiresAt).not.toBeNull();
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(29 * 24 * 60 * 60 * 1000); // ~30 days
+    expect(term).toBeLessThan(31 * 24 * 60 * 60 * 1000);
     expect(store.rows[0].status).toBe("confirmed");
+    // WHO confirmed is persisted (audit trail).
+    expect(store.rows[0].confirmedByAdminId).toBe(7);
+  });
+
+  it("confirm applies a YEARLY term (365 days) for yearly purchases", async () => {
+    enable();
+    const { createCardPaymentRequest, processIncomingBankSms, confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "MAX", "yearly");
+    await processIncomingBankSms(req.payment!.totalAmountMinor, "Y-1");
+    const res = await confirmCardPayment(req.payment!.id, 7);
+    expect(res.ok).toBe(true);
+    expect(userUpdates[0].plan).toBe("MAX");
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(364 * 24 * 60 * 60 * 1000); // ~365 days
+    expect(term).toBeLessThan(366 * 24 * 60 * 60 * 1000);
   });
 
   it("confirm on a non-matched (still pending) payment is refused", async () => {
@@ -395,13 +518,14 @@ describe("manual receipt review — confirm / reject", () => {
     expect(userUpdates).toHaveLength(1); // plan applied exactly once
   });
 
-  it("reject never touches the user's plan", async () => {
+  it("reject never touches the user's plan and records the acting admin", async () => {
     enable();
     const { rejectCardPayment } = await import("@/lib/payments/bank-melli");
     const id = await matchedPayment();
-    const res = await rejectCardPayment(id);
+    const res = await rejectCardPayment(id, 9);
     expect(res.ok).toBe(true);
     expect(store.rows[0].status).toBe("rejected");
+    expect(store.rows[0].rejectedByAdminId).toBe(9);
     expect(userUpdates).toHaveLength(0);
   });
 

@@ -22,14 +22,25 @@ export async function GET() {
   }
   await expireStalePayments();
   const payments = await db.cardPayment.findMany({
-    orderBy: [{ status: "asc" }, { matchedAt: "desc" }, { createdAt: "desc" }],
+    orderBy: [{ createdAt: "desc" }],
     take: 200,
     select: {
       id: true, userId: true, plan: true, interval: true,
       totalAmountMinor: true, status: true, expiresAt: true,
       matchedAt: true, smsReference: true, confirmedAt: true,
-      rejectedAt: true, createdAt: true,
+      rejectedAt: true, confirmedByAdminId: true, rejectedByAdminId: true,
+      createdAt: true,
     },
   });
+  // Review-first ordering: matched (awaiting review) first, then pending,
+  // then terminal rows — newest within each group. A plain status sort puts
+  // "matched" third alphabetically, which buries the review queue.
+  const reviewOrder: Record<string, number> = { matched: 0, pending: 1 };
+  payments.sort(
+    (a, b) =>
+      (reviewOrder[a.status] ?? 2) - (reviewOrder[b.status] ?? 2) ||
+      (b.matchedAt?.getTime() ?? b.createdAt.getTime()) -
+        (a.matchedAt?.getTime() ?? a.createdAt.getTime()),
+  );
   return apiOk({ payments });
 }

@@ -43,16 +43,38 @@ export interface UsageResult {
 
 // ─── Plan resolution ──────────────────────────────────────────────────────
 
-/** Fetch the user's plan from the DB. Falls back to FREE on error. */
+/**
+ * Resolve the user's plan, applying LAZY expiry enforcement.
+ *
+ * A paid plan applied by a card-to-card payment carries a term
+ * (`User.planExpiresAt`). Past the term the effective plan is FREE. The
+ * downgrade is performed here (guarded, atomic — only this exact stale state
+ * is rewritten) so every entitlement decision (canAccess / checkUsage /
+ * peekUsage) observes the term without needing a separate cron sweep.
+ *
+ * The guarded `updateMany` (WHERE plan + planExpiresAt still equal the read
+ * values) means a concurrent legitimate plan change (new payment confirmed,
+ * admin grant) is NEVER clobbered by a stale expiry sweep.
+ */
 export async function getUserPlan(userId: number): Promise<Plan> {
   try {
     const user = await db.user.findUnique({
       where: { id: userId },
-      select: { plan: true },
+      select: { plan: true, planExpiresAt: true },
     });
-    const plan = user?.plan as Plan;
-    if (plan === "FREE" || plan === "PRO" || plan === "MAX") return plan;
-    return "FREE";
+    if (!user) return "FREE";
+    const plan = user.plan as Plan;
+    if (plan !== "FREE" && plan !== "PRO" && plan !== "MAX") return "FREE";
+    // Lazy expiry: a paid plan past its term is effectively FREE.
+    if (plan !== "FREE" && user.planExpiresAt && user.planExpiresAt.getTime() <= Date.now()) {
+      const expiredState = { plan: user.plan, planExpiresAt: user.planExpiresAt };
+      await db.user.updateMany({
+        where: { id: userId, ...expiredState },
+        data: { plan: "FREE", planExpiresAt: null },
+      });
+      return "FREE";
+    }
+    return plan;
   } catch {
     return "FREE"; // Fail-open for plan resolution (treat as FREE = most restrictive paid feature access, but core features still work)
   }
