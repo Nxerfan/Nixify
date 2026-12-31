@@ -133,6 +133,46 @@ describe("provider-events ingestion route", () => {
     expect(res.status).toBe(400);
   });
 
+  it("rejects a FUTURE occurredAt beyond the clock-skew window (strict recheck item 17)", async () => {
+    const raw = JSON.stringify({
+      events: [
+        {
+          provider: "smtp",
+          providerEventId: "future-1",
+          type: "delivered",
+          providerMessageId: "msg-future",
+          occurredAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    const res = await POST(makeRequest(raw, signedHeaders(raw)));
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.error).toMatch(/future/i);
+    expect(ingestMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts occurredAt within the +5-minute clock-skew window", async () => {
+    ingestMock.mockResolvedValue({
+      status: "applied", stateChanged: true, newStatus: "delivered",
+      suppressionApplied: false, suppressedEmail: null, eventId: "e1",
+    });
+    const raw = JSON.stringify({
+      events: [
+        {
+          provider: "smtp",
+          providerEventId: "skew-ok-1",
+          type: "delivered",
+          providerMessageId: "msg-skew",
+          occurredAt: new Date(Date.now() + 3 * 60 * 1000).toISOString(),
+        },
+      ],
+    });
+    const res = await POST(makeRequest(raw, signedHeaders(raw)));
+    expect(res.status).toBe(200);
+    expect(ingestMock).toHaveBeenCalledTimes(1);
+  });
+
   it("validates each event strictly (fail-closed before any DB call)", async () => {
     const cases: Array<[unknown, string]> = [
       [{ ...VALID_EVENT, provider: "" }, "provider must be 1-32"],

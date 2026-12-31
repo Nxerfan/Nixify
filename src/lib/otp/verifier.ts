@@ -118,6 +118,24 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
     }
   }
 
+  // STRICT-RECHECK ITEM 18 — a spam COMPLAINT blocks ALL mail to the
+  // address, including OTP (the recipient's mailbox provider explicitly told
+  // us to stop sending; ignoring that risks CAN-SPAM/anti-spam penalties).
+  //
+  // DOCUMENTED TRANSACTIONAL EXEMPTION: hard_bounce and unsubscribe do NOT
+  // block OTP — authentication mail is critical (password resets, login) and
+  // a marketing unsubscribe must never lock the user out of their account.
+  // Only the complaint signal (a legal stop) is enforced here.
+  if (userId) {
+    const complaint = await db.suppressionEntry.findFirst({
+      where: { userId, email, reason: "complaint", active: true },
+      select: { id: true },
+    });
+    if (complaint) {
+      throw new Error("recipient_complained");
+    }
+  }
+
   // Lockout: if the most recent code for this email+purpose hit max attempts
   // within the lockout window, refuse to issue a new one.
   // §Env + owner scoping: when `environment`/`userId` are set, lockout is

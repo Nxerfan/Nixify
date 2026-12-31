@@ -128,6 +128,21 @@ export async function POST(
       );
     }
 
+    // STRICT-RECHECK ITEM 18 — provider-driven suppressions (spam complaint
+    // / hard bounce) can never be lifted from the dashboard either: the
+    // mailbox provider told us to stop sending to this address.
+    if (result.status === "blocked_non_liftable") {
+      return NextResponse.json(
+        {
+          error: {
+            code: "suppression_not_liftable",
+            message: `This suppression was created by a provider ${result.blockedReason ?? "provider"} signal (complaint or hard bounce) and cannot be lifted from the dashboard. It requires explicit out-of-band administrator action.`,
+          },
+        },
+        { status: 409 },
+      );
+    }
+
     return NextResponse.json({
       suppression_id: suppressionId,
       email: result.email,

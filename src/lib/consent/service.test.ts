@@ -531,6 +531,106 @@ describe.skipIf(!RUN)("Consent & Suppression — DB integration (audit revision)
     expect(events[0].action).toBe("suppressed");
   });
 
+  // ─── STRICT-RECHECK ITEM 18 — reason precedence + lift protection ───
+
+  it("an active COMPLAINT is never downgraded by a later unsubscribe (weak event is a no-op)", async () => {
+    const email = uniqueEmail("cs-precedence-complaint");
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.COMPLAINT, source: CONSENT_SOURCES.SYSTEM,
+    });
+    const weaker = await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.UNSUBSCRIBE, source: CONSENT_SOURCES.UNSUBSCRIBE,
+    });
+    expect(weaker.status).toBe("no_op");
+    expect(weaker.strongerReasonRetained).toBe(SUPPRESSION_REASONS.COMPLAINT);
+    const entry = await db.suppressionEntry.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(entry?.active).toBe(true);
+    expect(entry?.reason).toBe(SUPPRESSION_REASONS.COMPLAINT); // NOT downgraded
+  });
+
+  it("an active HARD_BOUNCE is never downgraded to manual", async () => {
+    const email = uniqueEmail("cs-precedence-hard");
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.HARD_BOUNCE, source: CONSENT_SOURCES.SYSTEM,
+    });
+    const weaker = await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.MANUAL, source: CONSENT_SOURCES.DASHBOARD,
+    });
+    expect(weaker.status).toBe("no_op");
+    const entry = await db.suppressionEntry.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(entry?.reason).toBe(SUPPRESSION_REASONS.HARD_BOUNCE);
+  });
+
+  it("UPGRADES are allowed: unsubscribe → hard_bounce rewrites the reason", async () => {
+    const email = uniqueEmail("cs-precedence-upgrade");
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.UNSUBSCRIBE, source: CONSENT_SOURCES.UNSUBSCRIBE,
+    });
+    const stronger = await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.HARD_BOUNCE, source: CONSENT_SOURCES.SYSTEM,
+    });
+    expect(stronger.status).toBe("applied");
+    const entry = await db.suppressionEntry.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(entry?.reason).toBe(SUPPRESSION_REASONS.HARD_BOUNCE);
+  });
+
+  it("API/dashboard lift of a COMPLAINT is refused (blocked_non_liftable, entry stays active)", async () => {
+    const email = uniqueEmail("cs-lift-complaint");
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.COMPLAINT, source: CONSENT_SOURCES.SYSTEM,
+    });
+    const result = await unsuppressEmail({
+      userId: userA, email, source: CONSENT_SOURCES.API,
+    });
+    expect(result.status).toBe("blocked_non_liftable");
+    expect(result.active).toBe(true);
+    expect(result.blockedReason).toBe(SUPPRESSION_REASONS.COMPLAINT);
+    const entry = await db.suppressionEntry.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(entry?.active).toBe(true); // NOT lifted
+  });
+
+  it("API/dashboard lift of an UNSUBSCRIBE still works (only provider reasons are protected)", async () => {
+    const email = uniqueEmail("cs-lift-unsub");
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.UNSUBSCRIBE, source: CONSENT_SOURCES.UNSUBSCRIBE,
+    });
+    const result = await unsuppressEmail({
+      userId: userA, email, source: CONSENT_SOURCES.DASHBOARD,
+    });
+    expect(result.status).toBe("applied");
+    expect(result.active).toBe(false);
+  });
+
+  it("SHARED-DOMAIN risk: another tenant's complaint is a cross-tenant deliverability suppression", async () => {
+    const email = uniqueEmail("cs-shared-domain");
+    // Tenant B's send complained.
+    await suppressEmail({
+      userId: userB, email, reason: SUPPRESSION_REASONS.COMPLAINT, source: CONSENT_SOURCES.SYSTEM,
+    });
+    const cross = await getCrossTenantDeliverabilitySuppression(email);
+    expect(cross).toBe(SUPPRESSION_REASONS.COMPLAINT);
+    // Tenant A has NO own suppression for this address.
+    const own = await getActiveSuppressionByEmail(userA, email);
+    expect(own.active).toBe(false);
+  });
+
+  it("no active cross-tenant suppression when only weaker reasons exist", async () => {
+    const email = uniqueEmail("cs-shared-none");
+    await suppressEmail({
+      userId: userB, email, reason: SUPPRESSION_REASONS.UNSUBSCRIBE, source: CONSENT_SOURCES.UNSUBSCRIBE,
+    });
+    const cross = await getCrossTenantDeliverabilitySuppression(email);
+    expect(cross).toBeNull();
+  });
+
   it("lift suppression: deactivates entry + preserves audit history", async () => {
     const email = uniqueEmail("cs-lift");
     await upsertContact(userA, { email, source: "api" });

@@ -152,6 +152,20 @@ export const DELETE = withApiKey("full", async (ctx: ApiContext, req: NextReques
       );
     }
 
+    // STRICT-RECHECK ITEM 18 — provider-driven suppressions (spam complaint
+    // / hard bounce) can never be lifted via the API: the mailbox provider
+    // told us to stop sending to this address.
+    if (result.status === "blocked_non_liftable") {
+      return errorResponse(
+        ctx.requestId,
+        409,
+        "suppression_not_liftable",
+        `This suppression was created by a provider ${result.blockedReason ?? "provider"} signal (complaint or hard bounce) and cannot be lifted via the API. It requires explicit out-of-band administrator action.`,
+        req,
+        ctx.apiKey.keyId,
+      );
+    }
+
     return okResponse(ctx.requestId, {
       suppression_id: suppressionId,
       email: result.email,

@@ -56,7 +56,8 @@ import {
   appendMarketingSystemFooter,
   appendMarketingSystemTextFooter,
 } from "@/lib/broadcasts/content";
-import { getActiveSuppressionByEmail, SUPPRESSION_REASONS } from "@/lib/consent/service";
+import { getActiveSuppressionByEmail,
+  getCrossTenantDeliverabilitySuppression, SUPPRESSION_REASONS } from "@/lib/consent/service";
 
 // ---- Types ----------------------------------------------------------------
 
@@ -303,6 +304,22 @@ export async function sendTransactionalEmail(
       suppression.reason === SUPPRESSION_REASONS.HARD_BOUNCE ||
       suppression.reason === SUPPRESSION_REASONS.COMPLAINT;
     if (mailClass === "marketing" || deliverabilityReason) {
+      throw new MessagingValidationError(
+        "recipient_suppressed",
+        "This recipient is suppressed and cannot receive this email.",
+      );
+    }
+  }
+  // STRICT-RECHECK ITEM 18 — shared-From / sending-domain risk: the platform
+  // sends from one shared domain, so MARKETING mail is also blocked when ANY
+  // tenant recorded an active hard_bounce/complaint for this address (the
+  // recipient already demonstrated the mail is unwanted or undeliverable —
+  // sending more from the shared domain burns everyone's reputation).
+  // Service-class (transactional) mail keeps its documented exemption here
+  // except for complaints, which are enforced at the OTP path as well.
+  if (mailClass === "marketing") {
+    const crossTenant = await getCrossTenantDeliverabilitySuppression(toEmail);
+    if (crossTenant && !(suppression.active && suppression.reason === crossTenant)) {
       throw new MessagingValidationError(
         "recipient_suppressed",
         "This recipient is suppressed and cannot receive this email.",

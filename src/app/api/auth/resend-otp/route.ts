@@ -74,6 +74,13 @@ export async function POST(req: Request) {
       const locale = await resolveRequestUserLocale({ request: req, userId: user.id });
       await issueOtp({ email, purpose, userId: user.id, isResend: true, ip, locale, environment: null });
     } catch (e: any) {
+      if (e?.message === "recipient_complained") {
+        return apiError(
+          ERROR_CODES.FORBIDDEN,
+          "This address has filed a spam complaint and cannot receive email, including login codes.",
+          403,
+        );
+      }
       if (e?.message === "rate_limited") {
         return apiError(
           ERROR_CODES.RATE_LIMITED,

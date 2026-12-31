@@ -438,6 +438,64 @@ describe.skipIf(!RUN)("Deliverability — DB integration (Phase 11)", () => {
     expect(fresh?.currentStatus).toBe(DELIVERY_STATUSES.DELIVERED);
   });
 
+  // ─── STRICT-RECHECK ITEM 17 — the event's provider must match the delivery ───
+
+  it("a provider-MISMATCHED event for a deliveryId is rejected (unknown_delivery, no state change)", async () => {
+    const dlv = await createDelivery({
+      userId: userA,
+      sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      provider: "smtp",
+      providerMessageId: "msg-prov-match",
+    });
+    await updateDeliveryAfterProviderSend(userA, dlv.id, {
+      accepted: true,
+      messageId: "msg-prov-match",
+      responseClassification: "accepted",
+    });
+
+    // A "resend" provider event referencing the SMTP delivery's public UUID.
+    const r = await ingestProviderEvent({
+      userId: userA,
+      provider: "resend",
+      providerEventId: "evt-mismatch-1",
+      type: PROVIDER_EVENT_TYPES.BOUNCED,
+      bounceType: "hard",
+      deliveryId: dlv.deliveryId,
+      occurredAt: new Date(),
+    });
+    expect(r.status).toBe("unknown_delivery"); // provider mismatch refused
+    const fresh = await getDelivery(userA, dlv.deliveryId);
+    expect(fresh?.currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED); // unchanged
+    // And no suppression was fabricated.
+    const supp = await db.suppressionEntry.findFirst({
+      where: { userId: userA, email: { contains: "prov-match" } },
+    });
+    expect(supp).toBeNull();
+  });
+
+  it("a MATCHING provider event for the same deliveryId still applies", async () => {
+    const dlv = await createDelivery({
+      userId: userA,
+      sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      provider: "smtp",
+      providerMessageId: "msg-prov-ok",
+    });
+    await updateDeliveryAfterProviderSend(userA, dlv.id, {
+      accepted: true,
+      messageId: "msg-prov-ok",
+      responseClassification: "accepted",
+    });
+    const r = await ingestProviderEvent({
+      userId: userA,
+      provider: "smtp",
+      providerEventId: "evt-prov-ok-1",
+      type: PROVIDER_EVENT_TYPES.DELIVERED,
+      deliveryId: dlv.deliveryId,
+      occurredAt: new Date(),
+    });
+    expect(r.stateChanged).toBe(true);
+  });
+
   it("complained beats delivered (compliance-aware)", async () => {
     const dlv = await createDelivery({
       userId: userA,

@@ -359,9 +359,14 @@ async function resolveDelivery(
   if (opts.deliveryId) {
     const row = await tx.emailDelivery.findUnique({
       where: { deliveryId: opts.deliveryId },
-      select: { id: true, userId: true, currentStatus: true, providerMessageId: true, acceptedAt: true },
+      select: { id: true, userId: true, currentStatus: true, providerMessageId: true, acceptedAt: true, provider: true },
     });
     if (!row || row.userId !== userId) return null;
+    // STRICT-RECHECK ITEM 17 — the event's provider MUST match the delivery's
+    // provider. Without this, a provider-mismatched event (e.g. a "mailgun"
+    // event for an "smtp" delivery) would be allowed to mutate the delivery
+    // state and fabricate suppressions.
+    if (row.provider !== provider) return null;
     return { id: row.id, userId: row.userId, currentStatus: row.currentStatus as DeliveryStatus, providerMessageId: row.providerMessageId, acceptedAt: row.acceptedAt };
   }
   return null;
