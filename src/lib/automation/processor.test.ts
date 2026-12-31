@@ -409,8 +409,14 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     await processOtpVerifiedJob(queuedJob);
     // Reset the job (simulating a retry — e.g. transient failure recovery).
     await resetToProcessing(row.id);
-    // Second processing run with the same otpCodeId.
-    await processOtpVerifiedJob(queuedJob);
+    // Second processing run with the same otpCodeId. In production the worker
+    // always processes the job it FRESHLY claimed (claimJobs returns the
+    // current row incl. its new lockedBy) — so re-read the job after the
+    // reset instead of reusing the stale pre-reset object.
+    const freshJob = (await db.jobQueue.findUniqueOrThrow({
+      where: { id: row.id },
+    })) as unknown as QueuedJob;
+    await processOtpVerifiedJob(freshJob);
 
     const contact = await db.contact.findUnique({
       where: { userId_email: { userId: userA, email } },

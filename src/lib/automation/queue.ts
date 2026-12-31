@@ -211,7 +211,7 @@ export async function recoverStaleLocks(): Promise<number> {
  * side effects of both processors are idempotent, but the lock-ownership
  * guarantee is now DB-enforced instead of convention-only.)
  */
-export async function completeJob(jobId: string, workerId: string): Promise<void> {
+export async function completeJob(jobId: string, workerId: string | null): Promise<void> {
   await db.jobQueue.updateMany({
     where: { jobId, status: "processing", lockedBy: workerId },
     data: {
@@ -230,7 +230,7 @@ export async function completeJob(jobId: string, workerId: string): Promise<void
  *
  * OWNER CHECK — see completeJob.
  */
-export async function failJob(jobId: string, error: string, workerId: string): Promise<void> {
+export async function failJob(jobId: string, error: string, workerId: string | null): Promise<void> {
   // error is expected to be a safe classification (callers should use
   // safeErrorForPersistence before calling). Truncate defensively.
   await db.jobQueue.updateMany({
@@ -251,7 +251,7 @@ export async function failJob(jobId: string, error: string, workerId: string): P
  *
  * OWNER CHECK — see completeJob.
  */
-export async function retryJob(jobId: string, error: string, workerId: string): Promise<void> {
+export async function retryJob(jobId: string, error: string, workerId: string | null): Promise<void> {
   const job = await db.jobQueue.findUnique({ where: { jobId } });
   if (!job) return;
 

@@ -929,12 +929,14 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
         environment: "production",
         requestId: "req-first",
         // The service computes these from the request — we replicate the
-        // computation here so the fingerprint matches the second call.
+        // computation here so the fingerprint matches the second call
+        // (including the environment: the fingerprint is environment-scoped).
         idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key),
         requestFingerprint: (await import("@/lib/messaging/idempotency")).computeRequestFingerprint({
           to: "recipient@example.com",
           templateSlug: tmpl.slug,
           variables: { name: "Alice" },
+          environment: "production",
         }),
       },
     });

@@ -629,7 +629,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
     });
     await db.jobQueue.update({
       where: { id: enq.job.id },
-      data: { status: "processing", attempts: 1, lockedAt: new Date() },
+      data: { status: "processing", attempts: 1, lockedAt: new Date(), lockedBy: "worker-fail" },
     });
 
     const longError = "x".repeat(2000);
@@ -757,6 +757,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
         status: "processing",
         attempts: 5, // way over maxAttempts=2
         lockedAt: new Date(),
+        lockedBy: "worker-retry-max",
       },
     });
 

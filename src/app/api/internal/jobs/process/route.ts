@@ -45,7 +45,7 @@ export async function POST(req: Request) {
         await failJob(
           job.jobId,
           `unknown_job_type [${job.type}]`,
-          job.lockedBy ?? "",
+          job.lockedBy,
         );
         results.push({ jobId: job.jobId, status: "failed_unknown_type", error: job.type });
       }
