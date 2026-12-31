@@ -1,14 +1,20 @@
 {
-  "name": "@mailguard/cli",
-  "version": "1.0.0",
-  "description": "Official MailGuard CLI — send/verify OTPs and manage your local API key config from the terminal.",
+  "name": "@nixify/cli",
+  "version": "1.1.0",
+  "description": "Official Nixify CLI — send/verify OTPs, send transactional messages, and manage your local API key config from the terminal.",
   "bin": {
-    "mailguard": "./index.js"
+    "nixify": "./index.js"
   },
   "scripts": {
     "test": "vitest run"
   },
-  "keywords": ["mailguard", "cli", "otp", "email", "verification"],
+  "keywords": [
+    "nixify",
+    "cli",
+    "otp",
+    "email",
+    "verification"
+  ],
   "license": "MIT",
   "engines": {
     "node": ">=18"

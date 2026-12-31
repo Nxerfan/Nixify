@@ -1,0 +1,287 @@
+/**
+ * Nixify CLI tests (no network — global fetch is stubbed; config goes to a
+ * temp HOME).
+ *
+ * Pins the audited CLI contract:
+ *   - Branding says Nixify (bin, version, UA, config dir ~/.nixify).
+ *   - Default base URL is https://nixify.ir.
+ *   - verify-otp supports --purpose.
+ *   - Idempotency-Key is honored END TO END: --idempotency-key flag >
+ *     NIXIFY_IDEMPOTENCY_KEY env var > fresh UUID per call — and it is
+ *     forwarded to the API on every send (send-otp, send-message).
+ *   - send-message parses --var key=value pairs and sends {to, template_slug,
+ *     variables}.
+ *   - --help documents the Idempotency-Key resolution order.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { execFileSync } from "child_process";
+import { createRequire } from "module";
+
+// The CLI is intentionally CommonJS (no build step) — load it via createRequire.
+const require2 = createRequire(import.meta.url);
+const cli = require2("../index.js");
+
+const CLI_PATH = path.join(__dirname, "..", "index.js");
+
+// ---- Temp HOME so config writes never touch the real user config -----------
+
+let tempHome;
+
+beforeEach(() => {
+  tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "nixify-cli-test-"));
+  process.env.HOME = tempHome;
+  delete process.env.NIXIFY_IDEMPOTENCY_KEY;
+});
+
+afterEach(() => {
+  fs.rmSync(tempHome, { recursive: true, force: true });
+});
+
+// ---- fetch stub --------------------------------------------------------------
+
+let lastFetch;
+
+function stubFetch(impl) {
+  lastFetch = null;
+  globalThis.fetch = async (url, init) => {
+    lastFetch = { url, init };
+    if (impl) return impl(url, init);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({ ok: true, request_id: "req_test" }),
+    };
+  };
+}
+
+beforeEach(() => stubFetch());
+
+function headersOf(init) {
+  return init && init.headers ? init.headers : {};
+}
+
+// ---- Branding + defaults ------------------------------------------------------
+
+describe("Nixify CLI branding + defaults", () => {
+  it("version string says nixify", () => {
+    expect(cli.VERSION).toMatch(/^nixify-cli v/);
+    expect(cli.VERSION).not.toMatch(/mailguard/i);
+  });
+
+  it("default base URL is https://nixify.ir (production origin)", () => {
+    expect(cli.DEFAULT_BASE_URL).toBe("https://nixify.ir");
+  });
+
+  it("config dir is ~/.nixify", () => {
+    expect(cli.getConfigDir()).toBe(path.join(tempHome, ".nixify"));
+  });
+
+  it("help output brands nixify and documents Idempotency-Key resolution", () => {
+    const code = cli.cmdHelp();
+    expect(code).toBe(0);
+    // Captured via execFileSync for the real stdout path.
+    const out = execFileSync("node", [CLI_PATH, "help"], { encoding: "utf-8" });
+    expect(out).toContain("Usage: nixify");
+    expect(out).toContain("--idempotency-key");
+    expect(out).toContain("NIXIFY_IDEMPOTENCY_KEY");
+    expect(out).not.toMatch(/mailguard/i);
+  });
+
+  it("package.json names @nixify/cli with bin nixify", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf-8"));
+    expect(pkg.name).toBe("@nixify/cli");
+    expect(pkg.bin).toHaveProperty("nixify");
+    expect(pkg.bin).not.toHaveProperty("mailguard");
+  });
+});
+
+// ---- Config file --------------------------------------------------------------
+
+describe("config file operations", () => {
+  it("login saves the key (redacted on print) and the default base URL", async () => {
+    const code = cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    expect(code).toBe(0);
+    const cfg = cli.loadConfig();
+    expect(cfg.apiKey).toBe("mg_live_testkey_1234567890");
+    expect(cfg.baseUrl).toBe("https://nixify.ir");
+  });
+
+  it("config set baseUrl persists", () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = cli.cmdConfig(["set", "baseUrl", "http://localhost:3000"]);
+    expect(code).toBe(0);
+    expect(cli.loadConfig().baseUrl).toBe("http://localhost:3000");
+  });
+});
+
+// ---- Idempotency-Key resolution ------------------------------------------------
+
+describe("Idempotency-Key resolution (flag > env > UUID)", () => {
+  it("explicit flag wins", () => {
+    expect(cli.resolveIdempotencyKey("my-key")).toBe("my-key");
+  });
+
+  it("env var used when no flag", () => {
+    process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key";
+    expect(cli.resolveIdempotencyKey(undefined)).toBe("env-key");
+  });
+
+  it("flag wins over env", () => {
+    process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key";
+    expect(cli.resolveIdempotencyKey("flag-key")).toBe("flag-key");
+  });
+
+  it("falls back to a fresh UUID per call when neither is set", () => {
+    const a = cli.resolveIdempotencyKey(undefined);
+    const b = cli.resolveIdempotencyKey(undefined);
+    expect(a).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(b).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(a).not.toBe(b);
+  });
+
+  it("parseIdempotencyKeyArg supports both --key <v> and --key=<v> forms", () => {
+    expect(cli.parseIdempotencyKeyArg(["--idempotency-key", "abc"])).toBe("abc");
+    expect(cli.parseIdempotencyKeyArg(["--idempotency-key=abc"])).toBe("abc");
+    expect(cli.parseIdempotencyKeyArg(["--var", "x=1"])).toBeNull();
+  });
+});
+
+// ---- send-otp -----------------------------------------------------------------
+
+describe("send-otp", () => {
+  it("forwards email + purpose and the Idempotency-Key header", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdSendOtp(["alice@example.com", "--purpose", "login", "--idempotency-key", "k-1"]);
+    expect(code).toBe(0);
+    expect(lastFetch.url).toBe("https://nixify.ir/api/v1/otp/send");
+    expect(JSON.parse(lastFetch.init.body)).toEqual({ email: "alice@example.com", purpose: "login" });
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("k-1");
+    expect(headersOf(lastFetch.init)["Authorization"]).toBe("Bearer mg_live_testkey_1234567890");
+  });
+
+  it("uses NIXIFY_IDEMPOTENCY_KEY from the environment when no flag", async () => {
+    process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key-2";
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdSendOtp(["alice@example.com"]);
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("env-key-2");
+  });
+
+  it("generates a fresh UUID key when neither flag nor env is set", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdSendOtp(["alice@example.com"]);
+    const key1 = headersOf(lastFetch.init)["Idempotency-Key"];
+    await cli.cmdSendOtp(["alice@example.com"]);
+    const key2 = headersOf(lastFetch.init)["Idempotency-Key"];
+    expect(key1).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(key1).not.toBe(key2);
+  });
+
+  it("rejects an invalid purpose", async () => {
+    const code = await cli.cmdSendOtp(["alice@example.com", "--purpose", "nope"]);
+    expect(code).toBe(1);
+    expect(lastFetch).toBeNull();
+  });
+});
+
+// ---- verify-otp -----------------------------------------------------------------
+
+describe("verify-otp", () => {
+  it("forwards email + code WITHOUT purpose when not given (server default)", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdVerifyOtp(["alice@example.com", "123456"]);
+    expect(code).toBe(0);
+    expect(JSON.parse(lastFetch.init.body)).toEqual({ email: "alice@example.com", code: "123456" });
+  });
+
+  it("forwards --purpose when given (required for login|reset OTPs)", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdVerifyOtp(["alice@example.com", "123456", "--purpose", "login"]);
+    expect(code).toBe(0);
+    expect(JSON.parse(lastFetch.init.body)).toEqual({
+      email: "alice@example.com",
+      code: "123456",
+      purpose: "login",
+    });
+  });
+
+  it("supports the --purpose= form and rejects invalid values", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdVerifyOtp(["alice@example.com", "123456", "--purpose=reset"]);
+    expect(JSON.parse(lastFetch.init.body).purpose).toBe("reset");
+
+    const code = await cli.cmdVerifyOtp(["alice@example.com", "123456", "--purpose", "nope"]);
+    expect(code).toBe(1);
+  });
+
+  it("sends NO Idempotency-Key on verify (not a send flow)", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdVerifyOtp(["alice@example.com", "123456"]);
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBeUndefined();
+  });
+});
+
+// ---- send-message ----------------------------------------------------------------
+
+describe("send-message", () => {
+  it("forwards to + template_slug + variables + Idempotency-Key", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdSendMessage([
+      "alice@example.com",
+      "welcome",
+      "--var", "name=Alice",
+      "--var", "plan=pro",
+      "--idempotency-key", "order-123",
+    ]);
+    expect(code).toBe(0);
+    expect(lastFetch.url).toBe("https://nixify.ir/api/v1/messages/send");
+    expect(JSON.parse(lastFetch.init.body)).toEqual({
+      to: "alice@example.com",
+      template_slug: "welcome",
+      variables: { name: "Alice", plan: "pro" },
+    });
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("order-123");
+  });
+
+  it("requires to + template slug", async () => {
+    const code = await cli.cmdSendMessage(["only-email"]);
+    expect(code).toBe(1);
+    expect(lastFetch).toBeNull();
+  });
+
+  it("rejects malformed --var values", async () => {
+    const code = await cli.cmdSendMessage(["a@example.com", "welcome", "--var", "novalue"]);
+    expect(code).toBe(1);
+    expect(lastFetch).toBeNull();
+  });
+
+  it("falls back to env key then UUID for the required header", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key-3";
+    await cli.cmdSendMessage(["alice@example.com", "welcome"]);
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("env-key-3");
+
+    delete process.env.NIXIFY_IDEMPOTENCY_KEY;
+    await cli.cmdSendMessage(["alice@example.com", "welcome"]);
+    expect(headersOf(lastFetch.init)["Idempotency-Key"]).toMatch(/^[0-9a-f-]{36}$/i);
+  });
+});
+
+// ---- Error surface ----------------------------------------------------------------
+
+describe("API error surface", () => {
+  it("surfaces the server error message + code and exits 1", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    stubFetch(async () => ({
+      ok: false,
+      status: 402,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({ error: { code: "quota_exhausted", message: "Monthly quota exceeded." } }),
+    }));
+    const code = await cli.cmdSendOtp(["alice@example.com"]);
+    expect(code).toBe(1);
+  });
+});
