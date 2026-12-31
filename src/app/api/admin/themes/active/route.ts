@@ -31,11 +31,15 @@ export async function POST(req: Request) {
   }
 
   // Entitlement: dynamic theme rules are PRO+ only (access-gated).
-  const { canAccess } = await import("@/lib/entitlements/engine");
-  const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
-  const access = await canAccess(auth.userId, FK.DYNAMIC_THEME_RULES);
-  if (!access.allowed) {
-    return apiError(ERROR_CODES.FORBIDDEN, "Dynamic theme rules are not available on your plan.", 403);
+  // Admin (userId=null) bypasses user-plan gates — admin activations are
+  // global system-theme activations by design.
+  if (auth.userId !== null) {
+    const { canAccess } = await import("@/lib/entitlements/engine");
+    const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
+    const access = await canAccess(auth.userId, FK.DYNAMIC_THEME_RULES);
+    if (!access.allowed) {
+      return apiError(ERROR_CODES.FORBIDDEN, "Dynamic theme rules are not available on your plan.", 403);
+    }
   }
 
   // Deactivate any other active theme for this purpose owned by the same user

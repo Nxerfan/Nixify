@@ -93,8 +93,15 @@ export function withApiKey(
     }
     const apiKey = await verifyApiKey(token, ip);
     if (!apiKey.ok) {
-      const code = apiKey.reason === "revoked" ? "key_revoked" : apiKey.reason === "expired" ? "key_expired" : "unauthorized";
-      const msg = apiKey.reason === "revoked" ? "API key has been revoked." : apiKey.reason === "expired" ? "API key has expired." : "Invalid API key.";
+      const code = apiKey.reason === "revoked" ? "key_revoked"
+        : apiKey.reason === "expired" ? "key_expired"
+        : apiKey.reason === "env_mismatch" ? "live_key_required"
+        : "unauthorized";
+      const msg = apiKey.reason === "revoked" ? "API key has been revoked."
+        : apiKey.reason === "expired" ? "API key has expired."
+        : apiKey.reason === "env_mismatch"
+          ? "Development API keys cannot be used against this environment. Use a production (mg_live_) key."
+          : "Invalid API key.";
       return errorResponse(requestId, 401, code, msg, req, apiKey.keyId);
     }
 

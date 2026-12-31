@@ -45,8 +45,13 @@ export async function POST(req: Request) {
 
     // For login/reset we also require an account (handled above). For signup we
     // only resend if the account is not yet verified.
+    //
+    // ENUMERATION RESISTANCE: a verified account returns the SAME soft 200 as
+    // a nonexistent one. Telling the caller "already verified — log in" would
+    // leak that the address has a VERIFIED account (a strictly stronger oracle
+    // than existence). Verified users have the login-otp path.
     if (purpose === "signup" && user.emailVerified) {
-      return apiOk({ message: "Your email is already verified. You can log in." });
+      return apiOk({ message: "If an account exists, a new code was sent." });
     }
 
     // ─── Login eligibility (enumeration resistance) ───────────────────────

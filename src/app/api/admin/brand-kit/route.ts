@@ -27,10 +27,23 @@ const brandKitSchema = z.object({
   defaultFont: z.string().optional(),
 });
 
-/** GET /api/admin/brand-kit — get the brand kit for the current user. */
+/** GET /api/admin/brand-kit — get the brand kit for the current user.
+ *
+ * BrandKit is a per-USER resource (1:1 with User). Admin mode (mg_admin cookie)
+ * has NO User row — AdminUser.id is NOT a User.id, and using it here would read
+ * or overwrite an unrelated user's brand kit on an id collision. Admin gets a
+ * clear 403; brand kit customization requires a user session. */
 export async function GET() {
   const auth = await resolveThemesViewer();
   if (!auth.ok) return apiError(auth.code, auth.message, auth.status);
+
+  if (auth.userId === null) {
+    return apiError(
+      ERROR_CODES.FORBIDDEN,
+      "Brand Kit is a per-account resource — sign in with a user account to manage it.",
+      403,
+    );
+  }
 
   let kit = await db.brandKit.findUnique({
     where: { userId: auth.userId },
@@ -61,13 +74,21 @@ export async function POST(req: Request) {
   const auth = await resolveThemesViewer();
   if (!auth.ok) return apiError(auth.code, auth.message, auth.status);
 
+  if (auth.userId === null) {
+    return apiError(
+      ERROR_CODES.FORBIDDEN,
+      "Brand Kit is a per-account resource — sign in with a user account to manage it.",
+      403,
+    );
+  }
+
   // Entitlement: Brand Kit is PRO+ only (access-gated). The BRAND_KIT
   // feature key has identical access semantics to CUSTOM_BRANDING and
   // BRANDING_VISUAL (FREE=false, PRO=true, MAX=true) but is the canonical
   // gate for this resource — see src/lib/entitlements/config.ts.
   const { canAccess } = await import("@/lib/entitlements/engine");
   const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
-  const access = await canAccess(auth.userId, FK.BRAND_KIT);
+  const access = await canAccess(auth.userId!, FK.BRAND_KIT);
   if (!access.allowed) {
     return apiError(
       ERROR_CODES.FORBIDDEN,

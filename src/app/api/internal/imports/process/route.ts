@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { processImports } from "@/lib/imports";
+import { verifyCronSecret } from "@/lib/security/cron-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,8 +12,10 @@ export const dynamic = "force-dynamic";
  * invocation, processes a bounded batch of staged rows (100 by default),
  * and finalizes the import when all rows reach a terminal state.
  *
- * Protected by CRON_SECRET. Intended to be called by an external cron
- * service (e.g. cron-job.org, Vercel Cron) every 1-2 minutes. NOT
+ * Protected by the CANONICAL CRON_SECRET helper (`verifyCronSecret` — the
+ * same constant-time, placeholder-rejecting, fail-closed check used by the
+ * webhook + broadcast queue processors). Intended to be called by an external
+ * cron service (e.g. cron-job.org, Vercel Cron) every 1-2 minutes. NOT
  * publicly accessible.
  *
  * Bounded:
@@ -26,29 +29,10 @@ export const dynamic = "force-dynamic";
  * Response shape mirrors /api/internal/jobs/process for consistency.
  */
 export async function POST(req: Request) {
-  // ---- CRON_SECRET verification ----
-  const expected = process.env.CRON_SECRET;
-  if (!expected) {
-    if (process.env.NODE_ENV === "production") {
-      return NextResponse.json(
-        { success: false, error: "CRON_SECRET not configured on server" },
-        { status: 500 },
-      );
-    }
-    console.warn("[import-processor] CRON_SECRET not set — allowing in dev mode.");
-  } else {
-    const authHeader = req.headers.get("authorization");
-    const xCronHeader = req.headers.get("x-cron-secret");
-    const provided = authHeader?.startsWith("Bearer ")
-      ? authHeader.slice(7)
-      : xCronHeader;
-    if (provided !== expected) {
-      return NextResponse.json(
-        { success: false, error: "Unauthorized" },
-        { status: 401 },
-      );
-    }
-  }
+  // ---- CRON_SECRET verification (canonical helper: constant-time compare,
+  // rejects known placeholders, fails closed in production). ----
+  const auth = verifyCronSecret(req);
+  if (!auth.ok) return auth.response;
 
   try {
     const result = await processImports();

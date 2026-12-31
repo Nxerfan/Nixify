@@ -29,12 +29,17 @@ export async function GET(req: Request) {
   const eventType = url.searchParams.get("eventType")?.trim() || undefined;
   const search = url.searchParams.get("search")?.trim() || undefined;
 
-  // Entitlement: enforce audit log retention at read-time.
-  const { peekUsage } = await import("@/lib/entitlements/engine");
-  const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
-  const actingUserId = auth.userId ?? 0;
-  const retention = await peekUsage(actingUserId, FK.AUDIT_LOG_RETENTION);
-  const retentionDays = retention.quota === "unlimited" ? 365 : retention.quota || 90;
+  // Entitlement: enforce audit log retention at read-time for USER mode.
+  // Admin mode (userId=null) sees the full platform retention window — admin
+  // is the operator, not a tenant, and AdminUser.id must never be used for
+  // plan resolution (owner.ts CRITICAL RULE).
+  let retentionDays = 365;
+  if (auth.userId !== null) {
+    const { peekUsage } = await import("@/lib/entitlements/engine");
+    const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
+    const retention = await peekUsage(auth.userId, FK.AUDIT_LOG_RETENTION);
+    retentionDays = retention.quota === "unlimited" ? 365 : retention.quota || 90;
+  }
   const retentionCutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
 
   // Use the later of (retention cutoff, date range from) so both filters apply.
