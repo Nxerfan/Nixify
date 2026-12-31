@@ -153,8 +153,8 @@ function t(
     footer: {
       companyName: "Nixify",
       copyright: "© 2026 Nixify",
-      supportEmail: "support@nixify.dev",
-      website: "https://nixify.dev",
+      supportEmail: "support@nixify.ir",
+      website: "https://nixify.ir",
       socialLinks: {},
       textColor: "#64748b",
       darkTextColor: "#94a3b8",

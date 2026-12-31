@@ -12,17 +12,22 @@ import { useState, useEffect, useCallback } from "react";
 /**
  * Real dashboard data hook — fetches actual data from the existing backend:
  *   - Profile: GET /api/profile/me (real user info)
- *   - Stats: GET /api/admin/stats (real user counts, OTP counts, security events)
- *   - Activity: GET /api/admin/analytics/activity (real OTP events from OtpEvent table)
- *
- * Falls back gracefully if the user isn't an admin (stats/activity will be empty).
+ *   - Stats: GET /api/dashboard/stats (real PER-USER metrics — no platform-wide numbers)
+ *   - Activity: GET /api/dashboard/activity (real OTP events)
  */
 
+export interface DailyOtpPoint {
+  /** Local calendar day, YYYY-MM-DD */
+  date: string;
+  count: number;
+}
+
 export interface DashboardStats {
-  totalUsers: number;
-  activeSessions: number;
   otpSentToday: number;
-  signupsThisWeek: number;
+  otpsVerifiedAllTime: number;
+  otpsFailedAllTime: number;
+  daysSinceJoined: number;
+  dailyOtpSeries: DailyOtpPoint[];
 }
 
 export interface ActivityItem {
@@ -39,6 +44,21 @@ export interface UserProfile {
   /** Subscription plan from /api/profile/me. Mirrors the entitlement Plan type. */
   plan: "FREE" | "PRO" | "MAX";
   initials: string;
+}
+
+/** Parse the /api/dashboard/stats payload defensively (defaults on absence). */
+function parseStats(data: Record<string, unknown>): DashboardStats {
+  return {
+    otpSentToday: typeof data.otpSentToday === "number" ? data.otpSentToday : 0,
+    otpsVerifiedAllTime: typeof data.otpsVerifiedAllTime === "number" ? data.otpsVerifiedAllTime : 0,
+    otpsFailedAllTime: typeof data.otpsFailedAllTime === "number" ? data.otpsFailedAllTime : 0,
+    daysSinceJoined: typeof data.daysSinceJoined === "number" ? data.daysSinceJoined : 0,
+    dailyOtpSeries: Array.isArray(data.dailyOtpSeries)
+      ? (data.dailyOtpSeries as DailyOtpPoint[]).filter(
+          (p) => p && typeof p.date === "string" && typeof p.count === "number",
+        )
+      : [],
+  };
 }
 
 export function useDashboardData() {
@@ -84,12 +104,7 @@ export function useDashboardData() {
       const statsRes = await fetch("/api/dashboard/stats", { cache: "no-store" });
       if (statsRes.ok) {
         const statsData = await statsRes.json();
-        setStats({
-          totalUsers: statsData.totalUsers || 0,
-          activeSessions: statsData.activeSessions || 0,
-          otpSentToday: statsData.otpSentToday || 0,
-          signupsThisWeek: statsData.signupsThisWeek || 0,
-        });
+        setStats(parseStats(statsData));
       }
 
       // 3. Fetch real activity (user-scoped)
@@ -116,12 +131,7 @@ export function useDashboardData() {
         const res = await fetch("/api/dashboard/stats", { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
-          setStats((prev) => ({
-            totalUsers: data.totalUsers || prev?.totalUsers || 0,
-            activeSessions: data.activeSessions || 0,
-            otpSentToday: data.otpSentToday || prev?.otpSentToday || 0,
-            signupsThisWeek: data.signupsThisWeek || prev?.signupsThisWeek || 0,
-          }));
+          setStats((prev) => parseStats(data));
         }
       } catch {
         // Silently ignore — best-effort refresh

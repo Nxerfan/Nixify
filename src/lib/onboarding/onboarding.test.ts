@@ -75,9 +75,6 @@ describe("isUsableSandboxKey (Blocker 3)", () => {
 const RUN_ONBOARDING_TESTS =
   process.env.RUN_ONBOARDING_INTEGRATION === "1" && !!process.env.TEST_DATABASE_URL;
 
-describe.skipIf(!RUN_ONBOARDING_TESTS)("Onboarding DB Integration", () => {
-  // Real PostgreSQL tests live in onboarding-integration.test.ts.
-  it("placeholder (replaced by real DB integration tests)", () => {
-    expect(true).toBe(true);
-  });
-});
+// Real PostgreSQL tests live in onboarding-integration.test.ts — the former
+// `expect(true).toBe(true)` placeholder here ran vacuously (and padded the
+// pass count) in the onboarding-integration CI job, so it was removed.

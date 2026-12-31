@@ -216,13 +216,40 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
       status: "error",
       purpose,
       ip: opts.ip ?? null,
-      detail: sendErr instanceof Error ? sendErr.message : "unknown send error",
+      // Safe classification only — NEVER the raw transport error text (it can
+      // contain SMTP host/greeting/response fragments and credentials-adjacent
+      // data). Mirrors the SmtpEmailProvider classification contract.
+      detail: classifyOtpSendError(sendErr),
       userId: userId ?? null,
     });
     throw sendErr;
   }
 
   return { requestId: created.requestId, code, expiresAt };
+}
+
+/**
+ * Classify an OTP send error into a SAFE, bounded detail string for the
+ * OtpEvent audit trail (and admin error reports). Never returns raw error
+ * text — the message may include SMTP host/greeting/response fragments.
+ * Mirrors the classification buckets used by SmtpEmailProvider.
+ */
+function classifyOtpSendError(err: unknown): string {
+  const code = (err as { code?: string } | null)?.code ?? "";
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (
+    code.startsWith("EAUTH") ||
+    code === "ECONNTIMEOUT" ||
+    code === "ENOTFOUND" ||
+    code === "ECONNREFUSED" ||
+    /auth|credential|login/i.test(raw)
+  ) {
+    return "smtp_configuration_error";
+  }
+  if (code.startsWith("EENVELOPE") || code.startsWith("EMESSAGE") || code.startsWith("EDNS")) {
+    return "smtp_envelope_error";
+  }
+  return "smtp_delivery_error";
 }
 
 export interface ConsumeOtpOptions {
