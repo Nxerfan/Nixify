@@ -322,6 +322,68 @@ describe("SSRF validation (Phase 7, section 18)", () => {
     if (!r.ok) expect(r.code).toBe("dns_error");
   });
 
+  // ---- IPv4-in-IPv6 tunneling (audit fix) ---------------------------------
+
+  it("rejects ::ffff:127.0.0.1 (IPv4-mapped loopback)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:127.0.0.1]/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects ::ffff:169.254.169.254 (IPv4-mapped cloud metadata)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:169.254.169.254]/latest/meta-data/");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects ::ffff:a9fe:a9fe (hex-compressed form of the metadata IP)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:a9fe:a9fe]/latest/meta-data/");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects ::ffff:10.0.0.5 (IPv4-mapped RFC1918)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:10.0.0.5]/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects ::ffff:192.168.1.1 (IPv4-mapped RFC1918, dotted form)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:192.168.1.1]/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects 64:ff9b::7f00:1 (NAT64 of 127.0.0.1)", async () => {
+    const r = await validateWebhookDestination("https://[64:ff9b::7f00:1]/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects ::127.0.0.1 (deprecated IPv4-compatible form)", async () => {
+    const r = await validateWebhookDestination("https://[::127.0.0.1]/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("rejects 198.18.0.5 (RFC 2544 benchmarking range)", async () => {
+    const r = await validateWebhookDestination("https://198.18.0.5/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
+  it("allows a PUBLIC IPv4-mapped IPv6 (::ffff:1.1.1.1)", async () => {
+    const r = await validateWebhookDestination("https://[::ffff:1.1.1.1]/hook");
+    expect(r.ok).toBe(true);
+  });
+
+  it("rejects hostname resolving to an IPv4-mapped private IPv6 (::ffff:10.0.0.5)", async () => {
+    setAddresses(["::ffff:10.0.0.5"]);
+    const r = await validateWebhookDestination("https://hook.example.com/hook");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.code).toBe("ssrf_blocked");
+  });
+
   // ---- Invalid URL format -----------------------------------------------
 
   it("rejects an empty string", async () => {

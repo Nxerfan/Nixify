@@ -2,7 +2,8 @@
  * Next.js instrumentation hook — runs once on server startup. Used to seed the
  * admin user + disposable blocklist so the security dashboard works out of the
  * box with ADMIN_EMAIL/ADMIN_PASSWORD env vars. Also seeds a well-known dev
- * API key so the SDK + CLI examples "just work" against the local dev server.
+ * API key so the SDK + CLI examples "just work" against the local dev server
+ * (NEVER in production/preview — see src/lib/dx/seed-dev-key.ts).
  */
 export async function register() {
   // Only run on the server (not the Edge runtime).
@@ -10,11 +11,17 @@ export async function register() {
   try {
     const { seedAdmin } = await import("@/lib/auth/admin");
     const { seedDisposableBlocklist } = await import("@/lib/security");
-    const { seedDevApiKey } = await import("@/lib/dx/seed-dev-key");
+    const { seedDevApiKey, isProductionRuntime } = await import("@/lib/dx/seed-dev-key");
     await seedAdmin();
     await seedDisposableBlocklist();
-    await seedDevApiKey();
-    console.log("[instrumentation] Seeded admin + disposable blocklist + dev API key");
+    if (isProductionRuntime()) {
+      // The dev key is publicly documented (SDK/CLI examples) — it must never
+      // exist in a production or preview database.
+      console.log("[instrumentation] Seeded admin + disposable blocklist (dev API key skipped)");
+    } else {
+      await seedDevApiKey();
+      console.log("[instrumentation] Seeded admin + disposable blocklist + dev API key");
+    }
   } catch (e) {
     // Swallow the error — instrumentation MUST NOT crash the server process.
     // The seed functions are best-effort: if the DB is unreachable (e.g. a

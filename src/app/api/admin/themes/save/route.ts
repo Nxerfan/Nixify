@@ -155,7 +155,9 @@ export async function POST(req: Request) {
   );
 
   // ---- Check content access (if user changed text content) ----
-  if (changes.content) {
+  // Admin (userId=null) bypasses user-plan gates — admin manages SYSTEM themes
+  // and is the platform operator, not a tenant subject to plan limits.
+  if (changes.content && auth.userId !== null) {
     const contentAccess = await canAccess(auth.userId, FK.EMAIL_CONTENT);
     if (!contentAccess.allowed) {
       return apiError(
@@ -167,7 +169,7 @@ export async function POST(req: Request) {
   }
 
   // ---- Check branding access (if user changed visual branding) ----
-  if (changes.branding) {
+  if (changes.branding && auth.userId !== null) {
     const brandingAccess = await canAccess(auth.userId, FK.BRANDING_VISUAL);
     if (!brandingAccess.allowed) {
       return apiError(
@@ -206,7 +208,28 @@ export async function POST(req: Request) {
   // CREATE path — enforce resource cardinality (NOT consumable usage).
   // EMAIL_TEMPLATES is a resource-count limit. Uses a concurrency-safe
   // transaction with a row lock.
+  //
+  // ADMIN MODE: admin creates SYSTEM themes (userId=null) and is not subject
+  // to any user's plan capacity (AdminUser.id is NOT a User.id — resolving a
+  // plan from it would either fail-closed on a missing user or silently charge
+  // an unrelated colliding user's quota).
   let created;
+  if (auth.userId === null) {
+    created = await db.emailTheme.create({
+      data: {
+        userId: null,
+        name: data.name,
+        templateId: data.templateId,
+        isPro: template.isPro,
+        purpose: data.purpose,
+        config: JSON.stringify(data.config),
+      },
+    });
+    return apiOk(
+      { theme: { id: created.id, name: created.name }, message: "Theme created" },
+      201,
+    );
+  }
   try {
     created = await createResourceWithCapacity(
       auth.userId,
@@ -214,7 +237,7 @@ export async function POST(req: Request) {
       async (tx) => {
         return tx.emailTheme.create({
           data: {
-            userId: auth.userId,
+            userId: auth.userId!,
             name: data.name,
             templateId: data.templateId,
             isPro: template.isPro,

@@ -79,7 +79,8 @@ export async function POST(req: Request) {
   // Entitlement: multi-language templates are PRO+ only (access-gated).
   // This check MUST run before any rendering — FREE users cannot preview
   // non-English templates, even if the renderer would succeed.
-  if (data.language && data.language !== "en") {
+  // Admin (userId=null) bypasses user-plan gates (system-theme operator).
+  if (data.language && data.language !== "en" && auth.userId !== null) {
     const { canAccess } = await import("@/lib/entitlements/engine");
     const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
     const access = await canAccess(auth.userId, FK.MULTI_LANGUAGE);

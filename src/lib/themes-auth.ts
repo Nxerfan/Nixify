@@ -5,9 +5,15 @@
  *   - GET (list/templates/active/preview): any authenticated user (admin OR user).
  *   - Write (save/activate/delete): authenticated user; ownership enforced on writes.
  *
- * Admin is "just another user with full permissions" — they own themes with
- * userId=null (system themes) and can edit any theme. Regular users can only
- * edit themes where userId === their id.
+ * CRITICAL RULE (src/lib/auth/owner.ts): AdminUser.id is NOT User.id. Admin is
+ * an authorization context, not a tenant — in admin mode `userId` is `null`
+ * and admin-created themes are SYSTEM themes (userId=null). Admin can modify
+ * any theme; regular users can only edit themes where userId === their id.
+ *
+ * This resolver previously returned `Number(admin.sub)` (an AdminUser id) as
+ * `userId`, which silently bound admin writes to whichever User row happened
+ * to share that numeric id (cross-tenant ownership corruption). It now returns
+ * `userId: null` for admin mode, and every caller must handle that.
  */
 import { getAdmin } from "@/lib/auth/admin";
 import { getAuthenticatedUser } from "@/lib/auth/session";
@@ -16,8 +22,17 @@ import { ERROR_CODES } from "@/lib/api-response";
 export interface ThemesAuthOk {
   ok: true;
   mode: "admin" | "user";
-  userId: number; // the acting user's id (for ownership + entitlement checks)
-  scope: { userId?: number }; // for list queries: admin = no filter, user = own only
+  /** Admin's email when mode === "admin" (for audit `createdBy` fields). */
+  adminEmail?: string;
+  /**
+   * The acting user's real User.id (user mode). `null` in admin mode — admin
+   * does NOT own tenant resources and must not be attributed as a User.
+   * Callers doing per-user plan/entitlement checks MUST guard on null
+   * (admin bypasses user-plan gates — see owner.ts).
+   */
+  userId: number | null;
+  /** For list queries: admin = no filter, user = own + system themes. */
+  scope: { userId?: number };
   /** Returns true if this requester owns the given theme (or is admin). */
   canModify: (themeOwnerUserId: number | null) => boolean;
 }
@@ -37,11 +52,11 @@ export async function resolveThemesViewer(): Promise<ThemesAuthOk | ThemesAuthEr
   // Try admin first.
   const admin = await getAdmin();
   if (admin) {
-    const adminId = Number(admin.sub);
     return {
       ok: true,
       mode: "admin",
-      userId: adminId,
+      userId: null, // AdminUser.id is NOT a User.id — admin owns nothing.
+      adminEmail: admin.email,
       scope: {}, // admin sees all themes
       canModify: () => true, // admin can modify any theme
     };

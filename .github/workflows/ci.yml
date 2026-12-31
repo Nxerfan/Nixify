@@ -941,6 +941,58 @@ jobs:
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
 
+  security-invariants:
+    name: Security Invariants Tests
+    runs-on: ubuntu-latest
+    env:
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
+      TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nixify_test
+          POSTGRES_PASSWORD: nixify_test
+          POSTGRES_DB: nixify_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: |
+          for i in 1 2 3; do
+            if bun install --frozen-lockfile; then exit 0; fi
+            echo "Install attempt $i failed, retrying in 5s..."
+            sleep 5
+          done
+          echo "Install failed after 3 attempts"
+          exit 1
+
+      - name: Apply migrations to test DB
+        run: DATABASE_URL="$TEST_DATABASE_URL" bunx prisma migrate deploy
+
+      # Runs the DB-probe-gated invariant suites that previously NEVER executed
+      # in any CI context (security.test.ts, entitlements.test.ts, otp
+      # regression.test.ts, quota-independence.test.ts) plus the new
+      # rate-limit atomicity concurrency tests. The script itself fails if any
+      # test reports skipped — with the DB up these suites must RUN.
+      - name: Run security invariant tests (fail-closed — no skips allowed)
+        run: bun run test:security-invariants
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+
   sdk-tests:
     name: Node SDK Tests
     runs-on: ubuntu-latest
@@ -968,7 +1020,7 @@ jobs:
   build:
     name: Production Build
     runs-on: ubuntu-latest
-    needs: [quality, contacts-integration, templates-integration, messaging-integration, automation-integration, events-integration, webhooks-integration, groups-import-integration, consent-suppression-integration, broadcasts-integration, deliverability-integration, localization-integration, otp-localization-integration, billing-integration, content-tests, seo-tests, polish-tests, account-deletion-integration, signup-integration, blog-integration, onboarding-integration, sdk-tests]
+    needs: [quality, contacts-integration, templates-integration, messaging-integration, automation-integration, events-integration, webhooks-integration, groups-import-integration, consent-suppression-integration, broadcasts-integration, deliverability-integration, localization-integration, otp-localization-integration, billing-integration, content-tests, seo-tests, polish-tests, account-deletion-integration, signup-integration, blog-integration, onboarding-integration, security-invariants, sdk-tests]
     steps:
       - uses: actions/checkout@v4
 
