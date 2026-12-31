@@ -6,8 +6,6 @@ import type { WidgetConfig } from "@/hooks/useWidgets";
 import { UsageChart } from "./WidgetCards/UsageChart";
 import { QuickActions } from "./WidgetCards/QuickActions";
 import { RecentActivity } from "./WidgetCards/RecentActivity";
-import { ActivityHeatmap } from "./WidgetCards/ActivityHeatmap";
-import { LiveFeed } from "./WidgetCards/LiveFeed";
 import { TipOfTheDay } from "./WidgetCards/TipOfTheDay";
 
 interface WidgetGridProps {
@@ -15,14 +13,14 @@ interface WidgetGridProps {
   onReorder: (widgets: WidgetConfig[]) => void;
   activities: import("@/hooks/useDashboardData").ActivityItem[];
   loading: boolean;
+  /** Real 7-day OTP series for the usage chart (from /api/dashboard/stats). */
+  dailyOtpSeries: import("@/hooks/useDashboardData").DailyOtpPoint[];
 }
 
 const WIDGET_COMPONENTS: Record<string, React.ComponentType<any>> = {
   "usage-chart": UsageChart,
   "quick-actions": QuickActions,
   "recent-activity": RecentActivity,
-  "activity-heatmap": ActivityHeatmap,
-  "live-feed": LiveFeed,
   "tip-of-the-day": TipOfTheDay,
 };
 
@@ -34,9 +32,9 @@ const WIDGET_COMPONENTS: Record<string, React.ComponentType<any>> = {
  * Layout: responsive CSS grid. Widgets span 1 or 2 columns based on their type.
  */
 
-const SPAN_2 = new Set(["recent-activity", "activity-heatmap"]);
+const SPAN_2 = new Set(["recent-activity"]);
 
-export function WidgetGrid({ widgets, onReorder, activities, loading }: WidgetGridProps) {
+export function WidgetGrid({ widgets, onReorder, activities, loading, dailyOtpSeries }: WidgetGridProps) {
   return (
     <Reorder.Group
       axis="y"
@@ -69,6 +67,8 @@ export function WidgetGrid({ widgets, onReorder, activities, loading }: WidgetGr
             {/* Render the widget component with appropriate props */}
             {widget.id === "recent-activity" ? (
               <Component activities={activities} loading={loading} />
+            ) : widget.id === "usage-chart" ? (
+              <Component series={dailyOtpSeries} loading={loading} />
             ) : (
               <Component />
             )}

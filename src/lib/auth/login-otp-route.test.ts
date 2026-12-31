@@ -53,6 +53,9 @@ vi.mock("@/lib/db", () => ({
   db: {
     user: {
       findUnique: vi.fn(async () => dbState.user),
+      // update exists so tests can SPY on it — the login-otp route must
+      // NEVER call it (login is not signup verification).
+      update: vi.fn(async () => ({})),
     },
   },
 }));
@@ -417,12 +420,14 @@ describe("POST /api/auth/login-otp — account-enumeration resistance (BLOCKER)"
 
   it("route does NOT set emailVerified: true (login is not signup verification)", async () => {
     // The login-otp route must NOT mutate emailVerified. It authenticates an
-    // EXISTING verified account. Confirmed by the mock: db.user is only
-    // read (findUnique), never updated.
+    // EXISTING verified account. Asserted for real: the mocked db.user object
+    // exposes update, and this test fails if the route ever calls it with an
+    // emailVerified mutation (or at all).
+    const dbState = await import("@/lib/db");
+    const updateSpy = vi.spyOn(dbState.db.user, "update");
     const { POST } = await import("@/app/api/auth/login-otp/route");
     await POST(makeRequest({ email: "user@example.com", code: "123456" }));
-    // The route only calls db.user.findUnique (mocked). No update call exists
-    // in the route source — verified by the absence of a db.user.update mock.
+    expect(updateSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -487,13 +487,11 @@ describe("error serialization contract", () => {
 
   it("logging never breaks caller execution", async () => {
     const { logger } = await import("@/lib/logger");
+    // Even if the caller constructs unsafe metadata, the logger must not
+    // throw. The FIRST call is itself part of the assertion: if it throws,
+    // the test fails instead of silently swallowing.
+    expect(() => logger.error("caller_safety", { weird: Symbol("hidden") })).not.toThrow();
     let reached = false;
-    // Even if the caller constructs unsafe metadata, the logger must not throw.
-    try {
-      logger.error("caller_safety", { weird: Symbol("hidden") });
-    } catch {
-      // must not reach here
-    }
     try {
       logger.error("safe_after_unsafe");
       reached = true;

@@ -88,6 +88,8 @@ function pipeline(input: {
 
 // ---- validateVariableValues (re-tested here for messaging-safety context) --
 
+import { subjectHasLineBreak } from "@/lib/messaging/validation";
+
 describe("messaging safety — validateVariableValues", () => {
   it("accepts a string value", () => {
     const r = validateVariableValues({ url: "https://example.com" });
@@ -365,23 +367,24 @@ describe("messaging safety — FINAL sanitizeTemplateHtml after substitution (se
 // ---- Subject CRLF rejection (section 16) ----------------------------------
 
 describe("messaging safety — subject CRLF rejection (section 16)", () => {
-  it("the service's CRLF-detection regex /\\r|\\n/ matches CR-only subjects", () => {
+  it("the service's CRLF predicate (subjectHasLineBreak) matches CR-only subjects", () => {
     // Phase 3 renderer STRIPS CRLF for preview. Phase 4 REAL send REJECTS.
-    // Test the exact regex the service uses.
-    expect(/[\r\n]/.test("subject with \r carriage return")).toBe(true);
+    // Asserted against the PRODUCTION predicate (imported), not a re-declared
+    // regex copy — a change to the real check cannot silently diverge.
+    expect(subjectHasLineBreak("subject with \r carriage return")).toBe(true);
   });
 
-  it("the service's CRLF-detection regex matches LF-only subjects", () => {
-    expect(/[\r\n]/.test("subject with \n line feed")).toBe(true);
+  it("the service's CRLF predicate matches LF-only subjects", () => {
+    expect(subjectHasLineBreak("subject with \n line feed")).toBe(true);
   });
 
-  it("the service's CRLF-detection regex matches CRLF subjects", () => {
-    expect(/[\r\n]/.test("subject\r\nwith both")).toBe(true);
+  it("the service's CRLF predicate matches CRLF subjects", () => {
+    expect(subjectHasLineBreak("subject\r\nwith both")).toBe(true);
   });
 
-  it("the service's CRLF-detection regex does NOT match clean single-line subjects", () => {
-    expect(/[\r\n]/.test("plain clean subject")).toBe(false);
-    expect(/[\r\n]/.test("subject with spaces only")).toBe(false);
+  it("the service's CRLF predicate does NOT match clean single-line subjects", () => {
+    expect(subjectHasLineBreak("plain clean subject")).toBe(false);
+    expect(subjectHasLineBreak("subject with spaces only")).toBe(false);
   });
 
   it("a subject built from a CR-containing variable value triggers MessagingValidationError(invalid_subject) in the safety pipeline", () => {

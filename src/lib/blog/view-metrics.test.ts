@@ -53,9 +53,6 @@ describe("view-metrics — slug validation (Blocker 2)", () => {
 const RUN_VIEW_TESTS =
   process.env.RUN_BLOG_INTEGRATION === "1" && !!process.env.TEST_DATABASE_URL;
 
-describe.skipIf(!RUN_VIEW_TESTS)("view-metrics DB integration", () => {
-  // Real PostgreSQL tests live in view-metrics-integration.test.ts.
-  it("placeholder (replaced by real DB integration tests)", () => {
-    expect(true).toBe(true);
-  });
-});
+// Real PostgreSQL tests live in view-metrics-integration.test.ts — the former
+// `expect(true).toBe(true)` placeholder here ran vacuously (and padded the
+// pass count) in the blog-integration CI job, so it was removed.

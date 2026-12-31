@@ -40,6 +40,15 @@ export const POST = withApiKey("full", async (ctx: ApiContext, req: NextRequest)
     /* empty body is fine */
   }
 
+  // scheduledAt must be a valid ISO datetime — `new Date("garbage")` yields an
+  // Invalid Date that previously surfaced as an opaque 500 from Prisma.
+  if (body.scheduledAt != null) {
+    const d = new Date(body.scheduledAt);
+    if (typeof body.scheduledAt !== "string" || Number.isNaN(d.getTime())) {
+      return errorResponse(ctx.requestId, 400, "validation_failed", "scheduledAt must be a valid ISO 8601 datetime string.", req, ctx.apiKey.keyId);
+    }
+  }
+
   try {
     const result = await launchBroadcast(ctx.apiKey.userId, broadcastId, {
       scheduledAt: body.scheduledAt ? new Date(body.scheduledAt) : null,

@@ -8,7 +8,15 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const brandKitSchema = z.object({
-  appName: z.string().min(1).max(100).optional(),
+  // appName is interpolated into email subjects — control characters (CR/LF
+  // and friends) are rejected at the boundary instead of relying on the
+  // transport's wire-level scrubbing.
+  appName: z
+    .string()
+    .min(1)
+    .max(100)
+    .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), "App name must not contain control characters.")
+    .optional(),
   logoUrl: z.string().url().nullable().optional(),
   primaryColor: z
     .string()

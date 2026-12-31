@@ -7,11 +7,16 @@ export const dynamic = "force-dynamic";
 
 /**
  * GET /api/dashboard/stats — real stats for the logged-in user.
- * Uses the user's session (not admin) to return:
- *   - Total OTPs sent by this user (today + all time)
- *   - Successful verifications
- *   - Failed verifications
+ * Uses the user's session (not admin) to return per-user metrics only:
+ *   - OTPs sent by this user (today)
+ *   - Successful verifications (all time)
+ *   - Failed verifications (all time)
  *   - Days since joined
+ *   - dailyOtpSeries: OTP volume for the last 7 days (powers the usage chart)
+ *
+ * Scope note: this route deliberately returns NO platform-wide numbers
+ * (total users, signups this week, active sessions) — a user dashboard must
+ * not disclose platform size, and per-user numbers are what the UI needs.
  */
 export async function GET() {
   const user = await getAuthenticatedUser();
@@ -21,45 +26,61 @@ export async function GET() {
 
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const weekStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const weekStart = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000); // 7 days incl. today
 
-  // Count OTP events for this user's email
-  const [otpsSentToday, otpsVerifiedAllTime, otpsFailedAllTime, signupsThisWeek] = await Promise.all([
-    db.otpEvent.count({
-      where: {
-        email: user.email,
-        eventType: { in: ["requested", "resent"] },
-        createdAt: { gte: todayStart },
-      },
-    }),
-    db.otpEvent.count({
-      where: {
-        email: user.email,
-        eventType: "verified",
-        status: "success",
-      },
-    }),
-    db.otpEvent.count({
-      where: {
-        email: user.email,
-        eventType: "failed",
-      },
-    }),
-    db.user.count({
-      where: {
-        emailVerified: true,
-        createdAt: { gte: weekStart },
-      },
-    }),
-  ]);
+  const [otpsSentToday, otpsVerifiedAllTime, otpsFailedAllTime, weeklyEvents] =
+    await Promise.all([
+      db.otpEvent.count({
+        where: {
+          email: user.email,
+          eventType: { in: ["requested", "resent"] },
+          createdAt: { gte: todayStart },
+        },
+      }),
+      db.otpEvent.count({
+        where: {
+          email: user.email,
+          eventType: "verified",
+          status: "success",
+        },
+      }),
+      db.otpEvent.count({
+        where: {
+          email: user.email,
+          eventType: "failed",
+        },
+      }),
+      db.otpEvent.findMany({
+        where: {
+          email: user.email,
+          eventType: { in: ["requested", "resent"] },
+          createdAt: { gte: weekStart },
+        },
+        select: { createdAt: true },
+      }),
+    ]);
+
+  // Build the 7-day series (oldest → newest), keyed by local calendar day.
+  const dayKeys: string[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(todayStart.getTime() - i * 24 * 60 * 60 * 1000);
+    dayKeys.push(
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
+    );
+  }
+  const counts = new Map<string, number>(dayKeys.map((k) => [k, 0]));
+  for (const ev of weeklyEvents) {
+    const d = new Date(ev.createdAt);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const current = counts.get(key);
+    if (current !== undefined) counts.set(key, current + 1);
+  }
 
   return apiOk({
-    totalUsers: await db.user.count(),
-    activeSessions: 1, // The current user is active
     otpSentToday: otpsSentToday,
     otpsVerifiedAllTime,
     otpsFailedAllTime,
-    signupsThisWeek,
     daysSinceJoined: Math.floor((now.getTime() - user.createdAt.getTime()) / (24 * 60 * 60 * 1000)),
+    dailyOtpSeries: dayKeys.map((date) => ({ date, count: counts.get(date) ?? 0 })),
   });
 }

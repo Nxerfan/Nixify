@@ -75,6 +75,7 @@ export default function DashboardV2Page() {
           onReorder={reorderWidgets}
           activities={activity}
           loading={loading}
+          dailyOtpSeries={stats?.dailyOtpSeries ?? []}
         />
       ) : (
         <div className="rounded-xl border border-border/60 bg-muted/40 p-12 text-center backdrop-blur-xl">

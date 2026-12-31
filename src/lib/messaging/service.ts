@@ -38,7 +38,7 @@ import {
   hashIdempotencyKey,
   computeRequestFingerprint,
 } from "./idempotency";
-import { normalizeRecipient } from "./validation";
+import { normalizeRecipient, subjectHasLineBreak } from "./validation";
 import type { EmailProvider } from "./providers/provider";
 import { ProviderError } from "./providers/provider";
 import {
@@ -206,8 +206,10 @@ export async function sendTransactionalEmail(
   const finalHtml = sanitizeTemplateHtml(rendered.html);
 
   // ---- 7. Subject CRLF rejection (section 16 — REAL send fails closed) ----
-  // Phase 3 preview strips CR/LF; Phase 4 REAL send REJECTS them.
-  if (/[\r\n]/.test(rendered.subject)) {
+  // Phase 3 preview strips CR/LF; Phase 4 REAL send REJECTS them. The check
+  // lives in the shared subjectHasLineBreak predicate (validation.ts) so the
+  // tests assert the production regex, not a copy of it.
+  if (subjectHasLineBreak(rendered.subject)) {
     throw new MessagingValidationError(
       "invalid_subject",
       "Subject contains invalid characters (CR/LF).",

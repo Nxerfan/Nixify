@@ -49,6 +49,15 @@ export function normalizeRecipient(email: string): string {
 export const IDEMPOTENCY_KEY_MIN = 8;
 export const IDEMPOTENCY_KEY_MAX = 128;
 
+/**
+ * Subject line-break predicate — the ONE CRLF check the REAL-send pipeline
+ * uses (section 16: preview strips CR/LF; real send REJECTS). Exported so
+ * tests assert the production regex, not a re-declared copy of it.
+ */
+export function subjectHasLineBreak(subject: string): boolean {
+  return /[\r\n]/.test(subject);
+}
+
 export function isValidIdempotencyKey(key: string): boolean {
   if (typeof key !== "string") return false;
   const len = key.length;

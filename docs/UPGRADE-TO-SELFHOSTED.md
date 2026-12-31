@@ -1,6 +1,6 @@
 # Upgrading to a Self-Hosted Postfix Relay (Architecture C)
 
-This document explains how to move MailGuard from **Architecture A** (Gmail SMTP)
+This document explains how to move Nixify from **Architecture A** (Gmail SMTP)
 to **Architecture C** (self-hosted Postfix relay, doc Phase 7) — with **zero
 application code changes**.
 
@@ -56,7 +56,7 @@ SMTP_HOST=mail.yourdomain.com
 SMTP_PORT=587                 # or 465 for implicit TLS
 SMTP_USER=mailguard@yourdomain.com
 SMTP_PASS=<strong password you set in Postfix SASL>
-SMTP_FROM="MailGuard <noreply@yourdomain.com>"
+SMTP_FROM="Nixify <noreply@yourdomain.com>"
 MAIL_TRANSPORT=gmail          # leave as the real-transport default (the name is historical;
                               # it means "use SMTP_* over a real SMTP server")
 ```

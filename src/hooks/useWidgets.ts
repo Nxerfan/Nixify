@@ -4,8 +4,14 @@ import { useState, useEffect, useCallback } from "react";
 
 /**
  * Widget management hook. Tracks which widgets are enabled + their order.
- * Persists to localStorage (and would POST to /api/dashboard/widgets/configure
- * in production). Provides toggle + reorder operations.
+ * Persists to localStorage (server-side widget-config persistence is not a
+ * product feature — layout is a client preference). Provides toggle + reorder
+ * operations.
+ *
+ * Only REAL widgets are listed: the random-data Activity Heatmap, the fake
+ * "live" event stream (SAMPLE_EVENTS with a pulsing badge), and the
+ * announcements widget (no component ever existed — enabling it silently
+ * rendered null) were removed with the mock-data cleanup.
  */
 
 export interface WidgetConfig {
@@ -18,13 +24,10 @@ export interface WidgetConfig {
 }
 
 const DEFAULT_WIDGETS: WidgetConfig[] = [
-  { id: "usage-chart", name: "Usage Chart", description: "OTP volume over the last 7 days", icon: "BarChart3", enabled: true, order: 0 },
+  { id: "usage-chart", name: "Usage Chart", description: "Your OTP volume over the last 7 days", icon: "BarChart3", enabled: true, order: 0 },
   { id: "quick-actions", name: "Quick Actions", description: "Common tasks and shortcuts", icon: "Zap", enabled: true, order: 1 },
   { id: "recent-activity", name: "Recent Activity", description: "Latest sign-ins and signups", icon: "Activity", enabled: true, order: 2 },
-  { id: "activity-heatmap", name: "Activity Heatmap", description: "7-day OTP usage heatmap", icon: "Grid3x3", enabled: true, order: 3 },
-  { id: "live-feed", name: "Live Feed", description: "Real-time event stream", icon: "Radio", enabled: false, order: 4 },
-  { id: "tip-of-the-day", name: "Tip of the Day", description: "Helpful usage suggestions", icon: "Lightbulb", enabled: true, order: 5 },
-  { id: "announcements", name: "Announcements", description: "Platform updates and news", icon: "Megaphone", enabled: false, order: 6 },
+  { id: "tip-of-the-day", name: "Tip of the Day", description: "Helpful usage suggestions", icon: "Lightbulb", enabled: true, order: 3 },
 ];
 
 const STORAGE_KEY = "mg_dashboard_widgets";

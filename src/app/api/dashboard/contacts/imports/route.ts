@@ -295,6 +295,15 @@ function decodeUtf8(bytes: Uint8Array): string {
  * `formula_cell` error. We do NOT evaluate formulas.
  */
 async function parseXlsxBytes(bytes: Uint8Array): Promise<ParseResult> {
+  // Zip-bomb preflight BEFORE SheetJS decompresses anything: entries, total
+  // and per-entry uncompressed sizes, and compression ratio are bounded so a
+  // small XLSX with huge decompressed content cannot exhaust server memory.
+  // (preflightZip was previously imported but never invoked — a decompression
+  // bomb passed straight into XLSX.read.)
+  const zipError = preflightZip(Buffer.from(bytes));
+  if (zipError) {
+    throw new Error(`XLSX file rejected (${zipError}).`);
+  }
   let workbook: XLSX.WorkBook;
   try {
     workbook = XLSX.read(bytes, { type: "array", cellFormula: true, cellNF: false, cellText: false });

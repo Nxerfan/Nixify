@@ -260,15 +260,18 @@ describe("Redis health — Authorization handling without leaking token", () => 
     expect(serialized).not.toContain(TEST_TOKEN);
   });
 
-  it("token does not appear in logger metadata", async () => {
+  it("a failed health probe surfaces only a bounded safe error rep (no token, no URL)", async () => {
     process.env.UPSTASH_REDIS_REST_URL = TEST_URL;
     process.env.UPSTASH_REDIS_REST_TOKEN = TEST_TOKEN;
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockResponse(401, { error: "Unauthorized" }) as any);
-    await checkRedisHealth();
-    // The /api/health route logs Redis degradation — verify via the health route.
-    // Here we test checkRedisHealth directly (it doesn't log). The token
-    // absence from the RESULT is the key proof.
-    // (The full route test below also verifies logger metadata.)
+    const result = await checkRedisHealth();
+    // Real assertions on the failure result: a 401 from the auth probe is
+    // "degraded" (bounded diagnostic), the representation is safe, and no
+    // credential material leaks into it.
+    expect(result.status).toBe("degraded");
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(TEST_TOKEN);
+    expect(serialized).not.toContain("Bearer");
   });
 
   it("upstream body containing credential-looking text never reaches result", async () => {

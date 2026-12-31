@@ -383,10 +383,20 @@ export async function getQuickStatus(): Promise<QuickStatus> {
   // API status: always operational if this route responds.
   const api: QuickStatus["api"] = "operational";
 
-  // SMTP status: check config + recent send failures.
-  const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASS;
-  if (!smtpUser || !smtpPass || smtpPass === "your_16_char_app_password") {
+  // SMTP status: check config + recent send failures. Configuration is
+  // resolved through the SAME service-aware contract as the real transport
+  // (per-service OTP_* / TRANSACTIONAL_* / BROADCAST_* blocks with legacy
+  // fallback) — a deployment using OTP_SMTP_* only was previously (and
+  // wrongly) reported as "not_configured".
+  let smtpConfigured = false;
+  try {
+    const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
+    loadSmtpConfig("otp");
+    smtpConfigured = true;
+  } catch {
+    smtpConfigured = false;
+  }
+  if (!smtpConfigured) {
     return { api, smtp: "not_configured", queue: "direct_send" };
   }
   // Check last 10 send events — if >50% errored, degraded.

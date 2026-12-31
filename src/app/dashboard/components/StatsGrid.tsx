@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, type CSSProperties } from "react";
 import { motion, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { Users, Activity, Mail, UserPlus } from "lucide-react";
+import { Activity, Mail, UserPlus, CheckCircle2 } from "lucide-react";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -12,21 +12,23 @@ const EASE = [0.22, 1, 0.36, 1] as const;
  * that starts when the card enters view.
  */
 
+import type { DashboardStats } from "@/hooks/useDashboardData";
+
 interface StatsGridProps {
-  stats: {
-    totalUsers: number;
-    activeSessions: number;
-    otpSentToday: number;
-    signupsThisWeek: number;
-  } | null;
+  stats: DashboardStats | null;
   loading: boolean;
 }
 
+/**
+ * Real per-user metrics only. The previous card set showed PLATFORM-WIDE
+ * numbers (total users, signups this week, a fake "active sessions: 1") on a
+ * user dashboard — misleading at best, a platform-size disclosure at worst.
+ */
 const CARD_CONFIG = [
-  { key: "totalUsers", label: "Total Users", icon: Users, color: "#34d399" },
-  { key: "activeSessions", label: "Active Sessions", icon: Activity, color: "#2dd4bf" },
-  { key: "otpSentToday", label: "OTPs Sent Today", icon: Mail, color: "#6ee7b7" },
-  { key: "signupsThisWeek", label: "Signups This Week", icon: UserPlus, color: "#14b8a6" },
+  { key: "otpSentToday", label: "OTPs Sent Today", icon: Mail, color: "#34d399" },
+  { key: "otpsVerifiedAllTime", label: "Verified (All Time)", icon: CheckCircle2, color: "#2dd4bf" },
+  { key: "otpsFailedAllTime", label: "Failed (All Time)", icon: Activity, color: "#6ee7b7" },
+  { key: "daysSinceJoined", label: "Days Since Joined", icon: UserPlus, color: "#14b8a6" },
 ] as const;
 
 export function StatsGrid({ stats, loading }: StatsGridProps) {
