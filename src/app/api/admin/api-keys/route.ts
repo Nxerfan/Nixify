@@ -20,15 +20,21 @@ export const dynamic = "force-dynamic";
  * sees all keys (including system keys with userId=null).
  */
 
-/** Resolve the requester for API key routes. Admin OR any authenticated user. */
+/** Resolve the requester for API key routes. Admin OR any authenticated user.
+ *
+ * CRITICAL RULE (owner.ts): AdminUser.id is NOT User.id. In admin mode
+ * `userId` is null — admin-created keys are SYSTEM keys (userId=null,
+ * createdBy=admin email). The old resolver passed Number(admin.sub) as a
+ * User id, which bound admin-created keys to whichever User row happened
+ * to share that numeric id (cross-tenant credential injection). */
 async function resolveRequester(): Promise<
-  | { ok: true; mode: "admin"; adminEmail: string; userId: number }
+  | { ok: true; mode: "admin"; adminEmail: string; userId: null }
   | { ok: true; mode: "user"; userId: number }
   | { ok: false; status: number; code: typeof ERROR_CODES.UNAUTHORIZED; message: string }
 > {
   const admin = await getAdmin();
   if (admin) {
-    return { ok: true, mode: "admin", adminEmail: admin.email, userId: Number(admin.sub) };
+    return { ok: true, mode: "admin", adminEmail: admin.email, userId: null };
   }
   const user = await getAuthenticatedUser();
   if (!user) {
@@ -90,6 +96,39 @@ export async function POST(req: NextRequest) {
   // API_KEYS is a resource-count limit, not a monthly quota. Revoked keys
   // do NOT consume a slot. This uses a concurrency-safe transaction with
   // a row lock to prevent over-allocation.
+  //
+  // ADMIN MODE: admin creates SYSTEM keys (userId=null, unlimited by design
+  // — they are platform keys, not billed to any tenant). No user-plan capacity
+  // applies because AdminUser.id is NOT a User.id.
+  if (auth.mode === "admin") {
+    try {
+      const created = await createApiKey({
+        name: data.name,
+        environment: data.environment,
+        scopes: data.scopes,
+        expiresAt: data.expiresAt,
+        createdBy: `admin:${auth.adminEmail}`,
+        userId: null,
+      });
+      // The full `key` is shown ONCE here. Front-end must persist it locally.
+      return apiOk(
+        {
+          id: created.id,
+          key: created.key,
+          prefix: created.prefix,
+          name: created.name,
+          environment: created.environment,
+          scopes: created.scopes,
+          expiresAt: created.expiresAt,
+          createdAt: created.createdAt,
+        },
+        201,
+      );
+    } catch {
+      return apiError(ERROR_CODES.INTERNAL, "Failed to create API key", 500);
+    }
+  }
+
   const { createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
   const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
 

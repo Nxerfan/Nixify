@@ -39,12 +39,17 @@ export async function POST(req: Request) {
     // P0: resolve the User BEFORE consumeOtp so we can scope to exact
     // userId + environment=null (web-auth). A mg_test_ or mg_live_ OTP
     // owned by another tenant must NEVER authorize password reset.
+    //
+    // ENUMERATION RESISTANCE: a missing account returns the SAME response as
+    // a wrong code (byte-identical 400 code_mismatch) — /forgot-password is
+    // deliberately uniform (soft 200), so a 404 here would hand the pair a
+    // complete account-existence oracle.
     const user = await db.user.findUnique({
       where: { email },
       select: { id: true },
     });
     if (!user) {
-      return apiError(ERROR_CODES.NOT_FOUND, "Account not found.", 404);
+      return apiError(ERROR_CODES.CODE_MISMATCH, "That code didn't match. Please try again.", 400);
     }
 
     const result = await consumeOtp({

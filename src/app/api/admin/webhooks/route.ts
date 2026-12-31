@@ -4,6 +4,7 @@ import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
 import { resolveThemesViewer } from "@/lib/themes-auth";
 import { generateWebhookSecret } from "@/lib/dx/webhooks";
+import { validateWebhookDestination } from "@/lib/dx/ssrf";
 import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
@@ -12,7 +13,12 @@ export const dynamic = "force-dynamic";
 /**
  * Webhook endpoint management — accessible to any authenticated user (admin OR
  * user). Endpoints are scoped by `userId` so a user only sees/manages their own
- * endpoints (+ system endpoints with `userId=null`).
+ * endpoints. System endpoints (userId=null) are ADMIN-ONLY — their URLs and
+ * delivery history describe internal platform infrastructure and must not be
+ * exposed to regular users.
+ *
+ * CRITICAL RULE (owner.ts): AdminUser.id is NOT User.id. Admin-created
+ * endpoints are SYSTEM endpoints (userId=null).
  *
  * The signing secret is generated at creation and returned ONCE; we store it
  * (the recipient needs it to verify signatures, but we treat it as a secret so
@@ -25,10 +31,10 @@ export async function GET() {
   const auth = await resolveThemesViewer();
   if (!auth.ok) return apiError(auth.code, auth.message, auth.status);
 
-  // Admin sees all endpoints; user sees only their own + system endpoints.
-  const where = auth.mode === "admin"
-    ? undefined
-    : { OR: [{ userId: auth.userId }, { userId: null }] };
+  // Admin sees ALL endpoints; a regular user sees ONLY their own (system
+  // endpoints with userId=null are admin-managed platform infrastructure —
+  // not visible to users, matching the dashboard route's contract).
+  const where = auth.mode === "admin" ? undefined : { userId: auth.userId };
   const endpoints = await db.webhookEndpoint.findMany({
     where,
     orderBy: { createdAt: "desc" },
@@ -69,24 +75,63 @@ const createSchema = z.object({
   url: z
     .string()
     .trim()
-    .url("Must be a valid URL")
-    .refine(
-      (u) => u.startsWith("http://") || u.startsWith("https://"),
-      "URL must be http(s)://",
-    ),
+    .min(1, "URL is required")
+    .max(2048, "URL is too long"),
   events: z
     .array(z.string().min(1))
     .min(1, "At least one event is required")
     .max(50),
 });
 
-/** POST /api/admin/webhooks — register a new endpoint. Returns the secret ONCE. */
+/** POST /api/admin/webhooks — register a new endpoint. Returns the secret ONCE.
+ *
+ * The destination URL is validated through the SAME SSRF boundary as the
+ * dashboard route (`validateWebhookDestination` — HTTPS-only in production,
+ * private/loopback/metadata/mapped-IPv6 destinations rejected, DNS checked).
+ * Admin-created endpoints are SYSTEM endpoints (userId=null). */
 export async function POST(req: NextRequest) {
   const auth = await resolveThemesViewer();
   if (!auth.ok) return apiError(auth.code, auth.message, auth.status);
 
   const [data, err] = await parseBody(req, createSchema);
   if (err) return err;
+
+  // SSRF validation at create time — reject before persisting (same boundary
+  // as the dashboard route; the queue re-validates before every delivery).
+  const ssrf = await validateWebhookDestination(data.url);
+  if (!ssrf.ok) {
+    return apiError(ERROR_CODES.VALIDATION_FAILED, ssrf.message, 400);
+  }
+
+  const secret = generateWebhookSecret();
+  const eventsStr = Array.from(new Set(data.events)).join(",");
+
+  // ADMIN MODE: system endpoint (userId=null) — platform-owned, no user-plan
+  // capacity applies (AdminUser.id is NOT a User.id).
+  if (auth.mode === "admin") {
+    const created = await db.webhookEndpoint.create({
+      data: {
+        userId: null,
+        url: data.url,
+        events: eventsStr,
+        secret,
+        isActive: true,
+        createdBy: `admin:${auth.adminEmail ?? "unknown"}`,
+      },
+    });
+    return apiOk(
+      {
+        id: created.id,
+        userId: created.userId,
+        url: created.url,
+        events: created.events,
+        isActive: created.isActive,
+        secret, // shown ONCE
+        createdAt: created.createdAt,
+      },
+      201,
+    );
+  }
 
   // Entitlement: resource cardinality check (NOT consumable usage).
   // WEBHOOK_ENDPOINTS is a resource-count limit, not a monthly quota.
@@ -95,21 +140,20 @@ export async function POST(req: NextRequest) {
   const { createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
   const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
 
-  const secret = generateWebhookSecret();
   let created;
   try {
     created = await createResourceWithCapacity(
-      auth.userId,
+      auth.userId!,
       FK.WEBHOOK_ENDPOINTS,
       async (tx) => {
         return tx.webhookEndpoint.create({
           data: {
-            userId: auth.userId,
+            userId: auth.userId!,
             url: data.url,
-            events: Array.from(new Set(data.events)).join(","),
+            events: eventsStr,
             secret,
             isActive: true,
-            createdBy: auth.mode === "admin" ? `admin:${auth.userId}` : `user:${auth.userId}`,
+            createdBy: `user:${auth.userId}`,
           },
         });
       },

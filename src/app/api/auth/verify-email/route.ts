@@ -36,12 +36,18 @@ export async function POST(req: Request) {
     // P0: resolve the User BEFORE consumeOtp so we can scope to exact
     // userId + environment=null (web-auth). A v1 development/production OTP
     // must NEVER satisfy /api/auth/verify-email.
+    //
+    // ENUMERATION RESISTANCE: a missing account returns the SAME response as
+    // a wrong code (byte-identical 400 code_mismatch). A 404 would give an
+    // unauthenticated caller a free account-existence oracle (paired with
+    // /forgot-password's uniform 200, the pair would fully enumerate emails).
+    // This mirrors the /api/auth/login-otp MISMATCH_RESPONSE contract.
     const user = await db.user.findUnique({
       where: { email },
       select: { id: true, email: true },
     });
     if (!user) {
-      return apiError(ERROR_CODES.NOT_FOUND, "Account not found. Please sign up again.", 404);
+      return apiError(ERROR_CODES.CODE_MISMATCH, "That code didn't match. Please try again.", 400);
     }
 
     const result = await consumeOtp({

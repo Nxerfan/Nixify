@@ -22,7 +22,12 @@ export type AnalyticsScope = { userId?: number }; // undefined userId = no filte
 export interface AnalyticsAuthOk {
   ok: true;
   mode: "admin" | "user";
-  userId?: number; // the acting user's id (for usage tracking / audit)
+  /**
+   * The acting user's real User.id (user mode). `null` in admin mode —
+   * AdminUser.id is NOT a User.id and must never be used for plan/usage
+   * resolution (owner.ts CRITICAL RULE). Callers must guard on null.
+   */
+  userId: number | null;
   scope: AnalyticsScope; // {} for admin (no filter), { userId: N } for user
 }
 
@@ -41,8 +46,8 @@ export async function resolveAnalyticsRequester(): Promise<AnalyticsAuthOk | Ana
   // Try admin first.
   const admin = await getAdmin();
   if (admin) {
-    // Admin sees everything.
-    return { ok: true, mode: "admin", userId: Number(admin.sub), scope: {} };
+    // Admin sees everything. userId is null — admin is not a tenant.
+    return { ok: true, mode: "admin", userId: null, scope: {} };
   }
 
   // Fall back to user session.

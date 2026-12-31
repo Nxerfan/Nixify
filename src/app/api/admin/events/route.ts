@@ -16,11 +16,11 @@ export async function GET(req: Request) {
   const type = url.searchParams.get("type");
 
   // Entitlement: enforce audit log retention at read-time.
-  // Rows older than the plan's retention window are excluded from results.
-  const { peekUsage } = await import("@/lib/entitlements/engine");
-  const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
-  const retention = await peekUsage(Number(admin.sub), FK.AUDIT_LOG_RETENTION);
-  const retentionDays = retention.quota === "unlimited" ? 365 : retention.quota || 90;
+  // Admin views ALL users' security events — retention is the operator's
+  // full window (365d), not any single tenant's plan. peekUsage(Number(admin.sub))
+  // was wrong: AdminUser.id is NOT a User.id and resolves an unrelated
+  // (or nonexistent) user's plan (owner.ts CRITICAL RULE).
+  const retentionDays = 365;
   const retentionCutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
 
   const where: any = { createdAt: { gte: retentionCutoff } };

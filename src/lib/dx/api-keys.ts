@@ -87,10 +87,19 @@ export interface VerifiedKey {
   userId?: number | null;
   environment?: string;
   scopes?: string;
-  reason?: "not_found" | "revoked" | "expired" | "invalid_format";
+  reason?: "not_found" | "revoked" | "expired" | "invalid_format" | "env_mismatch";
 }
 
-/** Verify an API key (from the Authorization header). Updates lastUsedAt. */
+/**
+ * Verify an API key (from the Authorization header). Updates lastUsedAt.
+ *
+ * ENVIRONMENT GATE (audit fix): a key created for the "development" environment
+ * (including the well-known seeded dev key) is REJECTED whenever the server
+ * itself runs in production. Development keys exist for the sandbox API surface
+ * (e.g. plaintext OTP codes in responses) — that surface must never be
+ * reachable on a production deployment, regardless of how such a row ended up
+ * in the database (stale seed, import, admin mistake).
+ */
 export async function verifyApiKey(rawKey: string, ip?: string): Promise<VerifiedKey> {
   if (!rawKey || (!rawKey.startsWith("mg_live_") && !rawKey.startsWith("mg_test_"))) {
     return { ok: false, reason: "invalid_format" };
@@ -101,6 +110,12 @@ export async function verifyApiKey(rawKey: string, ip?: string): Promise<Verifie
   if (record.revokedAt) return { ok: false, reason: "revoked" };
   if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) {
     return { ok: false, reason: "expired" };
+  }
+  // Fail closed: dev/test keys are unusable against a production runtime.
+  // (Vercel sets NODE_ENV=production for both production AND preview builds —
+  // preview deployments are equally public URLs and get the same gate.)
+  if (record.environment === "development" && process.env.NODE_ENV === "production") {
+    return { ok: false, reason: "env_mismatch", keyId: record.id };
   }
   // Update last-used (best-effort, non-blocking).
   db.apiKey.update({
