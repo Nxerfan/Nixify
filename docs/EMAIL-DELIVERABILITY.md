@@ -43,7 +43,7 @@ verifies it against a **public key** you publish in DNS.
 DNS record (TXT) at `<selector>._domainkey.<domain>`:
 
 ```
-mailguard._domainkey.example.com.  TXT  "v=DKIM1; k=rsa; p=MIIBIjANBgkq..."
+nixify._domainkey.example.com.  TXT  "v=DKIM1; k=rsa; p=MIIBIjANBgkq..."
 ```
 
 `p=` is the base64 public key. Generate the keypair:
@@ -177,17 +177,17 @@ DKIM-sign via OpenDKIM, but signing in the app is simpler and tested).
 ```
 SMTP_HOST=mail.yourdomain.com
 SMTP_PORT=587
-SMTP_USER=mailguard
+SMTP_USER=nixify
 SMTP_PASS=<strong password>
 SMTP_FROM="MailGuard <noreply@yourdomain.com>"
 DKIM_DOMAIN=yourdomain.com
-DKIM_SELECTOR=mailguard
+DKIM_SELECTOR=nixify
 DKIM_PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----
 ```
 
 And publish:
 - SPF: `yourdomain.com TXT "v=spf1 ip4:<vps-ip> ~all"`
-- DKIM: `mailguard._domainkey.yourdomain.com TXT "v=DKIM1; k=rsa; p=<base64>"`
+- DKIM: `nixify._domainkey.yourdomain.com TXT "v=DKIM1; k=rsa; p=<base64>"`
 - DMARC: `_dmarc.yourdomain.com TXT "v=DMARC1; p=quarantine; rua=mailto:you@yourdomain.com"`
 - PTR (reverse DNS) on the VPS IP → `mail.yourdomain.com` (set with your VPS
   provider). Without PTR, many providers reject/bulk your mail.
@@ -221,7 +221,7 @@ Spam filters also score the message body. MailGuard's renderer follows these:
 After deploying DNS changes, verify:
 
 - **SPF:** `dig +short TXT yourdomain.com` → shows the SPF record.
-- **DKIM:** `dig +short TXT mailguard._domainkey.yourdomain.com` → shows the
+- **DKIM:** `dig +short TXT nixify._domainkey.yourdomain.com` → shows the
   public key.
 - **DMARC:** `dig +short TXT _dmarc.yourdomain.com` → shows the policy.
 - **End-to-end:** send a real OTP to an address at

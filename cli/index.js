@@ -1,20 +1,29 @@
 #!/usr/bin/env node
 /**
- * @mailguard/cli — Official MailGuard CLI tool.
+ * @nixify/cli — Official Nixify CLI tool.
  *
  * No external dependencies. Uses only Node built-ins (fs, path, os, readline,
  * fetch). Designed for Node 18+ and Bun.
  *
  * Commands:
- *   mailguard version                                  Print the version.
- *   mailguard login <api-key>                          Save the API key locally.
- *   mailguard logout                                   Delete the local config.
- *   mailguard config                                   Print current config (redacted).
- *   mailguard config set baseUrl <url>                 Set the base URL.
- *   mailguard send-otp <email> [--purpose signup|...]  Send an OTP.
- *   mailguard verify-otp <email> <code>                Verify an OTP.
- *   mailguard init                                     Interactive setup.
- *   mailguard help                                     Show usage.
+ *   nixify version                                                Print the version.
+ *   nixify login <api-key>                                        Save the API key locally.
+ *   nixify logout                                                 Delete the local config.
+ *   nixify config                                                 Print current config (redacted).
+ *   nixify config set baseUrl <url>                               Set the base URL.
+ *   nixify send-otp <email> [--purpose signup|login|reset]        Send an OTP.
+ *   nixify verify-otp <email> <code> [--purpose signup|login|reset]  Verify an OTP.
+ *   nixify send-message <to> <template-slug> [--var k=v]...       Send a transactional email.
+ *   nixify init                                                   Interactive setup.
+ *   nixify help                                                   Show usage.
+ *
+ * Idempotency-Key (send flows):
+ *   Resolution order: --idempotency-key <key> flag > NIXIFY_IDEMPOTENCY_KEY
+ *   env var > a fresh UUID per call. The resolved key is forwarded to the API
+ *   on every send. /api/v1/messages/send REQUIRES it (retries with the same
+ *   key + same body replay the same message instead of double-sending); the
+ *   OTP endpoints currently ignore it (documented product behavior) — the
+ *   CLI still forwards it so server-side adoption needs no CLI change.
  *
  * Output format:
  *   - API responses → pretty-printed JSON to stdout.
@@ -30,14 +39,14 @@ const os = require("os");
 const readline = require("readline");
 const { randomUUID } = require("crypto");
 
-const VERSION = "mailguard-cli v1.0.0";
-const DEFAULT_BASE_URL = "http://localhost:3000";
+const VERSION = "nixify-cli v1.1.0";
+const DEFAULT_BASE_URL = "https://nixify.ir";
 
 // NOTE: config paths are computed lazily via `getConfigDir()` / `getConfigFile()`
 // so tests can point HOME at a temp dir between tests. They honor
 // `process.env.HOME` at call-time, not at module-load time.
 function getConfigDir() {
-  return path.join(os.homedir(), ".mailguard");
+  return path.join(os.homedir(), ".nixify");
 }
 function getConfigFile() {
   return path.join(getConfigDir(), "config.json");
@@ -76,15 +85,33 @@ function redactKey(key) {
   return `${key.slice(0, 12)}… (${key.length - 12} chars hidden)`;
 }
 
+// ---- Idempotency-Key resolution ----------------------------------------------
+
+/**
+ * Resolve the Idempotency-Key for a send request.
+ * Order: explicit --idempotency-key flag > NIXIFY_IDEMPOTENCY_KEY env var >
+ * fresh UUID per call. Never returns null.
+ */
+function resolveIdempotencyKey(explicitKey) {
+  if (explicitKey && typeof explicitKey === "string" && explicitKey.trim()) {
+    return explicitKey.trim();
+  }
+  const envKey = process.env.NIXIFY_IDEMPOTENCY_KEY;
+  if (envKey && envKey.trim()) {
+    return envKey.trim();
+  }
+  return randomUUID();
+}
+
 // ---- API helpers ------------------------------------------------------------
 
 /**
  * Make a v1 API request. Throws an Error with a useful message on any failure.
  * Returns the parsed JSON body on success.
  */
-async function apiRequest(cfg, method, urlPath, body) {
+async function apiRequest(cfg, method, urlPath, body, opts = {}) {
   if (!cfg || !cfg.apiKey) {
-    throw new Error("Not logged in. Run `mailguard login <api-key>` or `mailguard init` first.");
+    throw new Error("Not logged in. Run `nixify login <api-key>` or `nixify init` first.");
   }
   const baseUrl = (cfg.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
   const url = baseUrl + urlPath;
@@ -94,10 +121,10 @@ async function apiRequest(cfg, method, urlPath, body) {
     const headers = {
       Authorization: `Bearer ${cfg.apiKey}`,
       "Content-Type": "application/json",
-      "User-Agent": "@mailguard/cli/1.0.0",
+      "User-Agent": "@nixify/cli/1.1.0",
     };
-    if (method === "POST" && (urlPath === "/api/v1/otp/send" || urlPath === "/api/v1/otp/resend")) {
-      headers["Idempotency-Key"] = randomUUID();
+    if (opts.idempotencyKey) {
+      headers["Idempotency-Key"] = opts.idempotencyKey;
     }
     const res = await fetch(url, {
       method,
@@ -124,6 +151,57 @@ async function apiRequest(cfg, method, urlPath, body) {
   }
 }
 
+// ---- Argument parsing helpers ------------------------------------------------
+
+/** Parse `--purpose <value>` / `--purpose=<value>` from an args list. */
+function parsePurposeArg(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--purpose" && args[i + 1]) {
+      return args[i + 1];
+    }
+    if (args[i].startsWith("--purpose=")) {
+      return args[i].slice("--purpose=".length);
+    }
+  }
+  return null;
+}
+
+/** Parse `--idempotency-key <key>` / `--idempotency-key=<key>` from an args list. */
+function parseIdempotencyKeyArg(args) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--idempotency-key" && args[i + 1]) {
+      return args[i + 1];
+    }
+    if (args[i].startsWith("--idempotency-key=")) {
+      return args[i].slice("--idempotency-key=".length);
+    }
+  }
+  return null;
+}
+
+/** Parse repeated `--var key=value` / `--var=key=value` into an object. */
+function parseVarArgs(args) {
+  const variables = {};
+  for (let i = 0; i < args.length; i++) {
+    let raw = null;
+    if (args[i] === "--var" && args[i + 1]) {
+      raw = args[i + 1];
+      i++;
+    } else if (args[i].startsWith("--var=")) {
+      raw = args[i].slice("--var=".length);
+    }
+    if (raw === null) continue;
+    const eq = raw.indexOf("=");
+    if (eq <= 0) {
+      throw new Error(`Invalid --var value: "${raw}" (expected key=value)`);
+    }
+    variables[raw.slice(0, eq)] = raw.slice(eq + 1);
+  }
+  return variables;
+}
+
+const VALID_PURPOSES = ["signup", "login", "reset"];
+
 // ---- Command handlers -------------------------------------------------------
 
 function cmdVersion() {
@@ -134,13 +212,13 @@ function cmdVersion() {
 function cmdLogin(args) {
   const apiKey = args[0];
   if (!apiKey) {
-    process.stderr.write("Usage: mailguard login <api-key>\n");
+    process.stderr.write("Usage: nixify login <api-key>\n");
     return 1;
   }
   const existing = loadConfig() || {};
   saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
   process.stdout.write(`Logged in. API key saved to ${getConfigFile()}\n`);
-  process.stdout.write(`Try: mailguard send-otp user@example.com\n`);
+  process.stdout.write(`Try: nixify send-otp user@example.com\n`);
   return 0;
 }
 
@@ -155,11 +233,11 @@ function cmdLogout() {
 }
 
 function cmdConfig(args) {
-  // mailguard config set baseUrl <url>
+  // nixify config set baseUrl <url>
   if (args[0] === "set" && args[1] === "baseUrl") {
     const url = args[2];
     if (!url) {
-      process.stderr.write("Usage: mailguard config set baseUrl <url>\n");
+      process.stderr.write("Usage: nixify config set baseUrl <url>\n");
       return 1;
     }
     const cfg = loadConfig() || { apiKey: null };
@@ -174,7 +252,7 @@ function cmdConfig(args) {
     return 1;
   }
 
-  // mailguard config — print the current config.
+  // nixify config — print the current config.
   const cfg = loadConfig();
   if (!cfg || !cfg.apiKey) {
     process.stdout.write("Not logged in\n");
@@ -191,27 +269,19 @@ function cmdConfig(args) {
 async function cmdSendOtp(args) {
   const email = args[0];
   if (!email) {
-    process.stderr.write("Usage: mailguard send-otp <email> [--purpose signup|login|reset]\n");
+    process.stderr.write("Usage: nixify send-otp <email> [--purpose signup|login|reset] [--idempotency-key <key>]\n");
     return 1;
   }
-  // Parse --purpose
-  let purpose = "signup";
-  for (let i = 1; i < args.length; i++) {
-    if (args[i] === "--purpose" && args[i + 1]) {
-      purpose = args[i + 1];
-      i++;
-    } else if (args[i].startsWith("--purpose=")) {
-      purpose = args[i].slice("--purpose=".length);
-    }
-  }
-  if (!["signup", "login", "reset"].includes(purpose)) {
+  const purpose = parsePurposeArg(args) || "signup";
+  if (!VALID_PURPOSES.includes(purpose)) {
     process.stderr.write(`Invalid purpose: ${purpose}. Must be one of: signup, login, reset.\n`);
     return 1;
   }
+  const idempotencyKey = resolveIdempotencyKey(parseIdempotencyKeyArg(args));
 
   const cfg = loadConfig();
   try {
-    const result = await apiRequest(cfg, "POST", "/api/v1/otp/send", { email, purpose });
+    const result = await apiRequest(cfg, "POST", "/api/v1/otp/send", { email, purpose }, { idempotencyKey });
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     return 0;
   } catch (e) {
@@ -224,12 +294,58 @@ async function cmdVerifyOtp(args) {
   const email = args[0];
   const code = args[1];
   if (!email || !code) {
-    process.stderr.write("Usage: mailguard verify-otp <email> <code>\n");
+    process.stderr.write("Usage: nixify verify-otp <email> <code> [--purpose signup|login|reset]\n");
     return 1;
   }
+  // --purpose is optional and defaults to signup server-side; it MUST be sent
+  // when the OTP was issued for login|reset, because verification matches
+  // (targetEmail, purpose).
+  const purpose = parsePurposeArg(args);
+  if (purpose && !VALID_PURPOSES.includes(purpose)) {
+    process.stderr.write(`Invalid purpose: ${purpose}. Must be one of: signup, login, reset.\n`);
+    return 1;
+  }
+  const body = { email, code };
+  if (purpose) body.purpose = purpose;
+
   const cfg = loadConfig();
   try {
-    const result = await apiRequest(cfg, "POST", "/api/v1/otp/verify", { email, code });
+    const result = await apiRequest(cfg, "POST", "/api/v1/otp/verify", body);
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return 0;
+  } catch (e) {
+    process.stderr.write(`Error: ${e.message}\n`);
+    return 1;
+  }
+}
+
+async function cmdSendMessage(args) {
+  const to = args[0];
+  const templateSlug = args[1];
+  if (!to || !templateSlug) {
+    process.stderr.write("Usage: nixify send-message <to> <template-slug> [--var key=value]... [--idempotency-key <key>]\n");
+    return 1;
+  }
+  let variables;
+  try {
+    variables = parseVarArgs(args.slice(2));
+  } catch (e) {
+    process.stderr.write(`Error: ${e.message}\n`);
+    return 1;
+  }
+  // /api/v1/messages/send REQUIRES the Idempotency-Key header — resolve it from
+  // the flag / NIXIFY_IDEMPOTENCY_KEY env / a fresh UUID per call.
+  const idempotencyKey = resolveIdempotencyKey(parseIdempotencyKeyArg(args));
+
+  const cfg = loadConfig();
+  try {
+    const result = await apiRequest(
+      cfg,
+      "POST",
+      "/api/v1/messages/send",
+      { to, template_slug: templateSlug, variables },
+      { idempotencyKey },
+    );
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     return 0;
   } catch (e) {
@@ -241,7 +357,7 @@ async function cmdVerifyOtp(args) {
 async function cmdInit() {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question("Enter your MailGuard API key (mg_live_* or mg_test_*): ", (apiKey) => {
+    rl.question("Enter your Nixify API key (mg_live_* or mg_test_*): ", (apiKey) => {
       const key = (apiKey || "").trim();
       if (!key) {
         rl.close();
@@ -254,7 +370,7 @@ async function cmdInit() {
         rl.close();
         saveConfig({ apiKey: key, baseUrl });
         process.stdout.write("\nConfigured!\n");
-        process.stdout.write(`Try: mailguard send-otp user@example.com\n`);
+        process.stdout.write(`Try: nixify send-otp user@example.com\n`);
         resolve(0);
       });
     });
@@ -262,25 +378,43 @@ async function cmdInit() {
 }
 
 function cmdHelp() {
-  const usage = `Usage: mailguard <command> [args]
+  const usage = `Usage: nixify <command> [args]
 
 Commands:
-  version                                  Print the CLI version.
-  login <api-key>                          Save your API key locally.
-  logout                                   Delete the local config.
-  config                                   Print the current config (key redacted).
-  config set baseUrl <url>                 Set the base URL.
-  send-otp <email> [--purpose signup|...]  Send an OTP to <email>.
-  verify-otp <email> <code>                Verify a 6-digit OTP code.
-  init                                     Interactive setup (prompts for API key).
-  help                                     Show this usage message.
+  version                                    Print the CLI version.
+  login <api-key>                            Save your API key locally.
+  logout                                     Delete the local config.
+  config                                     Print the current config (key redacted).
+  config set baseUrl <url>                   Set the base URL (default: ${DEFAULT_BASE_URL}).
+  send-otp <email> [--purpose signup|login|reset]
+                                             Send an OTP to <email>.
+  verify-otp <email> <code> [--purpose signup|login|reset]
+                                             Verify a 6-digit OTP code. Pass --purpose when
+                                             the OTP was sent for login|reset (verification
+                                             matches email + purpose).
+  send-message <to> <template-slug> [--var key=value]...
+                                             Send a transactional email from one of your
+                                             templates. Repeat --var for each variable.
+  init                                       Interactive setup (prompts for API key).
+  help                                       Show this usage message.
+
+Idempotency-Key (send flows):
+  Resolution order: --idempotency-key <key>  >  NIXIFY_IDEMPOTENCY_KEY env var  >  fresh UUID per call.
+  The resolved key is forwarded to the API on every send:
+    - /api/v1/messages/send REQUIRES it — retrying the same key + same body
+      returns the same message (no duplicate send, no double quota).
+    - The OTP endpoints currently ignore it (documented product behavior);
+      the CLI still forwards it.
 
 Configuration is stored at: ${getConfigFile()}
+Base URL defaults to ${DEFAULT_BASE_URL} (the Nixify production origin).
 
 Examples:
-  mailguard init
-  mailguard send-otp alice@example.com --purpose signup
-  mailguard verify-otp alice@example.com 123456
+  nixify init
+  nixify send-otp alice@example.com --purpose signup
+  nixify verify-otp alice@example.com 123456 --purpose signup
+  nixify send-message alice@example.com welcome --var name=Alice
+  nixify send-message alice@example.com receipt --var name=Alice --idempotency-key order-123-send
 `;
   process.stdout.write(usage);
   return 0;
@@ -314,11 +448,13 @@ async function main(argv) {
       return await cmdSendOtp(rest);
     case "verify-otp":
       return await cmdVerifyOtp(rest);
+    case "send-message":
+      return await cmdSendMessage(rest);
     case "init":
       return await cmdInit();
     default:
       process.stderr.write(`Unknown command: ${command}\n`);
-      process.stderr.write(`Run 'mailguard help' for usage.\n`);
+      process.stderr.write(`Run 'nixify help' for usage.\n`);
       return 1;
   }
 }
@@ -337,6 +473,7 @@ module.exports = {
   cmdConfig,
   cmdSendOtp,
   cmdVerifyOtp,
+  cmdSendMessage,
   cmdInit,
   cmdHelp,
   loadConfig,
@@ -345,6 +482,10 @@ module.exports = {
   redactKey,
   getConfigDir,
   getConfigFile,
+  resolveIdempotencyKey,
+  parsePurposeArg,
+  parseIdempotencyKeyArg,
+  parseVarArgs,
   DEFAULT_BASE_URL,
   VERSION,
 };

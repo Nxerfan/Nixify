@@ -44,7 +44,7 @@ to it). High level:
   TLS) with SMTP AUTH.
 - Set up PTR (reverse DNS), SPF, DKIM (sign outgoing mail), and DMARC so
   recipient providers don't junk your mail.
-- Create an SMTP AUTH credential for your app (e.g. `mailguard` / a strong
+- Create an SMTP AUTH credential for your app (e.g. `nixify` / a strong
   password).
 
 ### 2. Point Vercel env vars at your relay
@@ -54,7 +54,7 @@ In Vercel → Project Settings → Environment Variables, change:
 ```
 SMTP_HOST=mail.yourdomain.com
 SMTP_PORT=587                 # or 465 for implicit TLS
-SMTP_USER=mailguard@yourdomain.com
+SMTP_USER=nixify@yourdomain.com
 SMTP_PASS=<strong password you set in Postfix SASL>
 SMTP_FROM="Nixify <noreply@yourdomain.com>"
 MAIL_TRANSPORT=gmail          # leave as the real-transport default (the name is historical;
