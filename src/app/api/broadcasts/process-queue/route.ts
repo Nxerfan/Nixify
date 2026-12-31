@@ -24,7 +24,7 @@ export const dynamic = "force-dynamic";
  * invocation. No sleeps.
  */
 export async function POST(req: NextRequest) {
-  const auth = verifyCronSecret(req);
+  const auth = await verifyCronSecret(req);
   if (!auth.ok) return auth.response;
 
   try {

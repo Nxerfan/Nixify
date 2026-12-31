@@ -270,11 +270,20 @@ suppressions):**
    suppressed (`hard_bounce`) through the same atomic state machine as async
    events. 4xx transient rejects become `deferred` events (no suppression).
 2. **Authenticated ingestion endpoint** —
-   `POST /api/internal/deliverability/provider-events` (auth: `CRON_SECRET`
-   via `Authorization: Bearer` or `x-cron-secret`). An operator-run relay (ESP
-   webhook bridge, cron poller) forwards normalized events; the tenant is
-   resolved from the delivery row by `(provider, providerMessageId)` or the
-   public delivery UUID. Batch up to 50 events; each event:
+   `POST /api/internal/deliverability/provider-events` (auth: a DEDICATED
+   `PROVIDER_EVENTS_SECRET` — never the shared `CRON_SECRET`, because the relay
+   is a separate trust domain from the first-party queue processors). The relay
+   signs each request:
+   - `X-Provider-Timestamp: <unix seconds>` — must be within a ±5-minute
+     replay window of server time;
+   - `X-Provider-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`.
+
+   An operator-run relay (ESP webhook bridge, cron poller) forwards normalized
+   events; the tenant is resolved from the delivery row by
+   `(provider, providerMessageId)` or the public delivery UUID. The request
+   body is hard-capped at 256 KiB and failed auth attempts are rate-limited per
+   IP. Batch up to 50 events; each event:
    `{provider, providerEventId, type: delivered|deferred|bounced|complained|rejected, bounceType?: hard|soft, providerMessageId?|deliveryId?, occurredAt?, safeMetadata?}`.
    Hard bounces and complaints create/refresh `SuppressionEntry` rows
    atomically with the event history (deduped by `(provider, providerEventId)`).
+   A `GET` to this route is rejected (405) — signatures require the POST body.

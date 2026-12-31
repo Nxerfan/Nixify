@@ -31,7 +31,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   // ---- CRON_SECRET verification (canonical helper: constant-time compare,
   // rejects known placeholders, fails closed in production). ----
-  const auth = verifyCronSecret(req);
+  const auth = await verifyCronSecret(req);
   if (!auth.ok) return auth.response;
 
   try {

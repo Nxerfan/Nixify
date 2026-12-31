@@ -204,10 +204,14 @@ describe("fix/auth-signup-state-machine — static contracts", () => {
 
   // ─── 6. Security invariant: verified user password NOT overwritten ───
 
-  it("signup route returns EMAIL_EXISTS for an already-verified user", () => {
+  it("signup route responds UNIFORMLY for an already-verified user (no EMAIL_EXISTS oracle)", () => {
     const src = readSrc("src/app/api/auth/signup/route.ts");
-    expect(src).toContain("EMAIL_EXISTS");
+    // Enumeration resistance (strict recheck item 3): a verified email must
+    // get the SAME 201 "Verification code sent" response as a fresh signup.
+    expect(src).not.toContain("EMAIL_EXISTS");
     expect(src).toMatch(/existing\.emailVerified/);
+    // The uniform response must be byte-identical to the happy path message.
+    expect(src.match(/Verification code sent\. Check your inbox\./g)?.length).toBe(2);
   });
 
   it("signup route does NOT update a verified user's password", () => {
@@ -429,7 +433,7 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
 
   // ─── Test 5: Signup against an already VERIFIED account ───
 
-  it("signup against an already-verified account returns 409 EMAIL_EXISTS, does NOT change password hash, does NOT issue another OTP", async () => {
+  it("signup against an already-verified account returns the SAME 201 as a fresh signup (no enumeration), does NOT change password hash, does NOT issue another OTP", async () => {
     // Create a VERIFIED user with the original password
     const { hashPassword } = await import("@/lib/auth/password");
     const originalHash = await hashPassword(testPassword);
@@ -447,9 +451,11 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
       fullName: "Should Not Be Set",
     });
 
-    // Must return 409 EMAIL_EXISTS
-    expect(res.status).toBe(409);
-    expect(json.error).toBe("email_exists");
+    // Must return the SAME 201 + message as a fresh signup (enumeration
+    // resistance — the endpoint must not confirm account existence).
+    expect(res.status).toBe(201);
+    expect(json.error).toBeUndefined();
+    expect(json.message).toBe("Verification code sent. Check your inbox.");
 
     // Password hash must NOT have changed
     const after = await db.user.findUnique({

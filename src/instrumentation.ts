@@ -11,13 +11,16 @@ export async function register() {
   try {
     const { seedAdmin } = await import("@/lib/auth/admin");
     const { seedDisposableBlocklist } = await import("@/lib/security");
-    const { seedDevApiKey, isProductionRuntime } = await import("@/lib/dx/seed-dev-key");
+    const { seedDevApiKey, cleanupDevApiKey, isProductionRuntime } = await import("@/lib/dx/seed-dev-key");
     await seedAdmin();
     await seedDisposableBlocklist();
     if (isProductionRuntime()) {
       // The dev key is publicly documented (SDK/CLI examples) — it must never
-      // exist in a production or preview database.
-      console.log("[instrumentation] Seeded admin + disposable blocklist (dev API key skipped)");
+      // exist in a production or preview database. NEW (strict recheck item 5):
+      // also REVOKE any pre-existing dev-key row that predates these gates
+      // (stale seed, DB import, older deployment).
+      await cleanupDevApiKey();
+      console.log("[instrumentation] Seeded admin + disposable blocklist; dev key cleanup ran (no dev key seeded)");
     } else {
       await seedDevApiKey();
       console.log("[instrumentation] Seeded admin + disposable blocklist + dev API key");

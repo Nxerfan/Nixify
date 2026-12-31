@@ -30,7 +30,8 @@ export const dynamic = "force-dynamic";
  * persisted immediately (hashed).
  *
  * Security invariants:
- *   - If the email belongs to an ALREADY VERIFIED user, return EMAIL_EXISTS.
+ *   - If the email belongs to an ALREADY VERIFIED user, respond UNIFORMLY
+ *     with the same 201 the fresh-signup path returns (no enumeration).
  *     Never overwrite a verified account's password via /signup.
  *   - If the email belongs to an UNVERIFIED user, the password is rotated to
  *     the newly submitted real password (acceptable — the account is still
@@ -62,12 +63,17 @@ export async function POST(req: Request) {
     });
     // SECURITY INVARIANT: a verified user's password is NEVER overwritten via
     // /signup. This prevents account-takeover via the signup endpoint.
+    //
+    // ENUMERATION RESISTANCE (strict recheck item 3): a verified email gets
+    // the EXACT SAME 201 response as a fresh signup — the endpoint must not
+    // confirm whether an address has an account. No user row is touched and
+    // no OTP email is sent on this path; the response body, status, and
+    // shape are byte-identical to the happy path.
     if (existing && existing.emailVerified) {
-      return apiError(
-        ERROR_CODES.EMAIL_EXISTS,
-        "An account with this email already exists. Try logging in.",
-        409,
-      );
+      // Equalize CPU work with the real path (one bcrypt hash) so timing
+      // does not trivially distinguish the branches.
+      await hashPassword(password);
+      return apiOk({ message: "Verification code sent. Check your inbox." }, 201);
     }
 
     const passwordHash = await hashPassword(password);

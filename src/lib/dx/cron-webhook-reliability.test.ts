@@ -7,6 +7,24 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "fs";
 import { resolve } from "path";
+import { createHmac } from "crypto";
+
+// STRICT-RECHECK ITEM 6: cron-auth now rate-limits failed attempts against a
+// DB-backed bucket. Mock the db + rateLimit primitives so the unit tests are
+// hermetic (no Prisma connection).
+const bucketFindUnique = vi.fn(async (_where?: unknown) => null as { count: number; windowStart: Date } | null);
+const rateLimitMock = vi.fn(async (_key: string, _limit: number, _windowMs: number) => ({
+  allowed: true,
+  count: 1,
+  limit: 10,
+  retryAfterSeconds: 0,
+}));
+vi.mock("@/lib/db", () => ({
+  db: { rateLimitBucket: { findUnique: (...a: unknown[]) => bucketFindUnique(...(a as [unknown])) } },
+}));
+vi.mock("@/lib/ratelimit", () => ({
+  rateLimit: (...a: unknown[]) => rateLimitMock(...(a as [string, number, number])),
+}));
 
 const ROOT = resolve(__dirname, "../../..");
 function read(rel: string): string {
@@ -39,21 +57,21 @@ describe("cron-auth — canonical helper", () => {
   it("valid Bearer token → authorized", async () => {
     process.env.CRON_SECRET = TEST_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: `Bearer ${TEST_SECRET}` }));
+    const result = await verifyCronSecret(makeReq({ Authorization: `Bearer ${TEST_SECRET}` }));
     expect(result.ok).toBe(true);
   });
 
   it("valid x-cron-secret → authorized", async () => {
     process.env.CRON_SECRET = TEST_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ "x-cron-secret": TEST_SECRET }));
+    const result = await verifyCronSecret(makeReq({ "x-cron-secret": TEST_SECRET }));
     expect(result.ok).toBe(true);
   });
 
   it("wrong secret → 401", async () => {
     process.env.CRON_SECRET = TEST_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: "Bearer wrong-secret" }));
+    const result = await verifyCronSecret(makeReq({ Authorization: "Bearer wrong-secret" }));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.response.status).toBe(401);
   });
@@ -61,7 +79,7 @@ describe("cron-auth — canonical helper", () => {
   it("no secret provided → 401", async () => {
     process.env.CRON_SECRET = TEST_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq());
+    const result = await verifyCronSecret(makeReq());
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.response.status).toBe(401);
   });
@@ -70,7 +88,7 @@ describe("cron-auth — canonical helper", () => {
     (process.env as Record<string, string | undefined>).NODE_ENV = "production";
     delete process.env.CRON_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: "Bearer anything" }));
+    const result = await verifyCronSecret(makeReq({ Authorization: "Bearer anything" }));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.response.status).toBe(500);
   });
@@ -79,7 +97,7 @@ describe("cron-auth — canonical helper", () => {
     (process.env as Record<string, string | undefined>).NODE_ENV = "production";
     process.env.CRON_SECRET = "   ";
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: "Bearer anything" }));
+    const result = await verifyCronSecret(makeReq({ Authorization: "Bearer anything" }));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.response.status).toBe(500);
   });
@@ -88,7 +106,7 @@ describe("cron-auth — canonical helper", () => {
     (process.env as Record<string, string | undefined>).NODE_ENV = "production";
     process.env.CRON_SECRET = "replace-with-32-char-hex-string";
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: "Bearer replace-with-32-char-hex-string" }));
+    const result = await verifyCronSecret(makeReq({ Authorization: "Bearer replace-with-32-char-hex-string" }));
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.response.status).toBe(500);
   });
@@ -97,17 +115,17 @@ describe("cron-auth — canonical helper", () => {
     (process.env as Record<string, string | undefined>).NODE_ENV = "development";
     delete process.env.CRON_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq());
+    const result = await verifyCronSecret(makeReq());
     expect(result.ok).toBe(true);
   });
 
   it("supplied secret is never in the response body", async () => {
     process.env.CRON_SECRET = TEST_SECRET;
     const { verifyCronSecret } = await importCronAuth();
-    const result = verifyCronSecret(makeReq({ Authorization: `Bearer ${TEST_SECRET}` }));
+    const result = await verifyCronSecret(makeReq({ Authorization: `Bearer ${TEST_SECRET}` }));
     expect(result.ok).toBe(true);
     // Also test with a wrong secret — the 401 response must not contain the secret.
-    const wrongResult = verifyCronSecret(makeReq({ Authorization: "Bearer wrong-secret" }));
+    const wrongResult = await verifyCronSecret(makeReq({ Authorization: "Bearer wrong-secret" }));
     if (!wrongResult.ok) {
       // The response is a NextResponse — check it doesn't contain TEST_SECRET.
       // (We can't easily read the body here, but the helper uses a generic
@@ -357,5 +375,251 @@ describe("signature persistence truth comments", () => {
     expect(src).toMatch(/signature used for actual network delivery/i);
     expect(src).toMatch(/generates a FRESH signature/i);
     expect(src).toMatch(/not used for wire delivery/i);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// STRICT-RECHECK ITEM 6 — hardened cron auth + dedicated provider-event auth
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("cron-auth — hardened secret strength (strict recheck item 6)", () => {
+  const STRONG = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  beforeEach(() => {
+    (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+    bucketFindUnique.mockClear();
+    rateLimitMock.mockClear();
+  });
+  afterEach(() => {
+    (process.env as Record<string, string | undefined>).NODE_ENV = "test";
+    delete process.env.CRON_SECRET;
+  });
+
+  it("production + secret shorter than 32 chars → 500 (fail closed)", async () => {
+    process.env.CRON_SECRET = "short-but-not-placeholder-key!";
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(
+      new Request("http://localhost/x", { headers: { Authorization: "Bearer x" } }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.response.status).toBe(500);
+  });
+
+  it("production + low-entropy secret (one repeated char) → 500", async () => {
+    process.env.CRON_SECRET = "a".repeat(40);
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(new Request("http://localhost/x"));
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.response.status).toBe(500);
+  });
+
+  it("production + strong secret + valid bearer → authorized (no budget consumed)", async () => {
+    process.env.CRON_SECRET = STRONG;
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(
+      new Request("http://localhost/x", { headers: { Authorization: `Bearer ${STRONG}` } }),
+    );
+    expect(result.ok).toBe(true);
+    // Successful auth never increments the failure bucket.
+    expect(rateLimitMock).not.toHaveBeenCalled();
+  });
+
+  it("failed auth consumes the per-IP failure bucket (atomic increment)", async () => {
+    process.env.CRON_SECRET = STRONG;
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(
+      new Request("http://localhost/x", { headers: { Authorization: "Bearer wrong" } }),
+    );
+    expect(result.ok).toBe(false);
+    expect(rateLimitMock).toHaveBeenCalledTimes(1);
+    expect(rateLimitMock.mock.calls[0][0]).toContain("cron_auth_fail:");
+  });
+
+  it("an IP at the failure budget gets 429 BEFORE the secret comparison", async () => {
+    process.env.CRON_SECRET = STRONG;
+    bucketFindUnique.mockResolvedValueOnce({
+      count: 10,
+      windowStart: new Date(Date.now() - 60_000),
+    });
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(
+      new Request("http://localhost/x", { headers: { Authorization: `Bearer ${STRONG}` } }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.response.status).toBe(429);
+      expect(result.response.headers.get("Retry-After")).toBeTruthy();
+    }
+  });
+
+  it("an expired failure window is not throttled", async () => {
+    process.env.CRON_SECRET = STRONG;
+    bucketFindUnique.mockResolvedValueOnce({
+      count: 10,
+      windowStart: new Date(Date.now() - 11 * 60 * 1000), // 11 min ago > 10 min window
+    });
+    const { verifyCronSecret } = await import("@/lib/security/cron-auth");
+    const result = await verifyCronSecret(
+      new Request("http://localhost/x", { headers: { Authorization: `Bearer ${STRONG}` } }),
+    );
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("provider-events auth — dedicated secret + HMAC + replay window (strict recheck item 6)", () => {
+  const SECRET = "provider-relay-secret-0123456789abcdef0123456789abcdef";
+  function sign(ts: number, body: string): string {
+    // Mirrors the relay's documented signing scheme.
+    return "v1=" + createHmac("sha256", SECRET).update(`${ts}.${body}`).digest("hex");
+  }
+  function makeReq(headers: Record<string, string>): Request {
+    return new Request("http://localhost/api/internal/deliverability/provider-events", { headers });
+  }
+
+  beforeEach(() => {
+    (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+    process.env.PROVIDER_EVENTS_SECRET = SECRET;
+    delete process.env.CRON_SECRET;
+    bucketFindUnique.mockClear();
+    rateLimitMock.mockClear();
+  });
+  afterEach(() => {
+    (process.env as Record<string, string | undefined>).NODE_ENV = "test";
+    delete process.env.PROVIDER_EVENTS_SECRET;
+  });
+
+  it("valid timestamp + HMAC over the exact body → authorized", async () => {
+    const body = JSON.stringify({ events: [] });
+    const ts = Math.floor(Date.now() / 1000);
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(
+      makeReq({
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": sign(ts, body),
+      }),
+      body,
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it("signature does NOT verify over different body bytes → 401", async () => {
+    const ts = Math.floor(Date.now() / 1000);
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(
+      makeReq({
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": sign(ts, '{"events":[]}'),
+      }),
+      '{"events":[{"type":"bounced"}]}', // tampered
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.response.status).toBe(401);
+  });
+
+  it("stale timestamp (outside ±5 min) → 401 even with a matching signature", async () => {
+    const body = "{}";
+    const ts = Math.floor(Date.now() / 1000) - 6 * 60; // 6 minutes old
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(
+      makeReq({
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": sign(ts, body),
+      }),
+      body,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.response.status).toBe(401);
+  });
+
+  it("future timestamp (outside ±5 min) → 401 (no replay from the other side)", async () => {
+    const body = "{}";
+    const ts = Math.floor(Date.now() / 1000) + 6 * 60;
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(
+      makeReq({
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": sign(ts, body),
+      }),
+      body,
+    );
+    expect(r.ok).toBe(false);
+  });
+
+  it("missing timestamp or malformed signature → 401", async () => {
+    const body = "{}";
+    const ts = Math.floor(Date.now() / 1000);
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const noTs = await verifyProviderEventAuth(
+      makeReq({ "X-Provider-Signature": sign(ts, body) }), body);
+    expect(noTs.ok).toBe(false);
+    const badSig = await verifyProviderEventAuth(
+      makeReq({ "X-Provider-Timestamp": String(ts), "X-Provider-Signature": "v1=not-hex" }), body);
+    expect(badSig.ok).toBe(false);
+  });
+
+  it("production + missing PROVIDER_EVENTS_SECRET → 500 (NEVER a CRON_SECRET fallback)", async () => {
+    delete process.env.PROVIDER_EVENTS_SECRET;
+    process.env.CRON_SECRET = "cron-secret-that-must-not-authorize-this-route-0123456789";
+    const ts = Math.floor(Date.now() / 1000);
+    const body = "{}";
+    // A signature made with the CRON_SECRET must NOT authenticate:
+    const cronSig =
+      "v1=" + createHmac("sha256", process.env.CRON_SECRET).update(`${ts}.${body}`).digest("hex");
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(
+      makeReq({
+        "X-Provider-Timestamp": String(ts),
+        "X-Provider-Signature": cronSig,
+      }),
+      body,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.response.status).toBe(500);
+  });
+
+  it("production + short PROVIDER_EVENTS_SECRET → 500 (minimum strength fail-closed)", async () => {
+    process.env.PROVIDER_EVENTS_SECRET = "too-short-relay-secret";
+    const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+    const r = await verifyProviderEventAuth(makeReq({}), "{}");
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.response.status).toBe(500);
+  });
+});
+
+describe("provider-events route — dedicated auth wiring (strict recheck item 6)", () => {
+  it("the route uses the DEDICATED provider-events auth, not verifyCronSecret", () => {
+    const src = read("src/app/api/internal/deliverability/provider-events/route.ts");
+    expect(src).toContain("verifyProviderEventAuth");
+    expect(src).not.toContain("verifyCronSecret");
+  });
+
+  it("the route caps the request body (no unbounded req.json)", () => {
+    const src = read("src/app/api/internal/deliverability/provider-events/route.ts");
+    expect(src).toContain("MAX_INTERNAL_BODY_BYTES");
+    expect(src).not.toMatch(/await\s+req\.json\(\)/);
+  });
+
+  it("GET no longer aliases POST — unsigned GET is rejected 405", async () => {
+    const { GET } = await import("@/app/api/internal/deliverability/provider-events/route");
+    const res = await GET(new Request("http://localhost/api/internal/deliverability/provider-events") as never);
+    expect(res.status).toBe(405);
+  });
+});
+
+describe("cron secret hardening — docs + all queue routes stay wired", () => {
+  it("every queue processor awaits the (async) canonical verifyCronSecret", () => {
+    for (const f of [
+      "src/app/api/webhooks/process-queue/route.ts",
+      "src/app/api/broadcasts/process-queue/route.ts",
+      "src/app/api/internal/jobs/process/route.ts",
+      "src/app/api/internal/imports/process/route.ts",
+    ]) {
+      const src = read(f);
+      expect(src, f).toContain("await verifyCronSecret(req)");
+    }
+  });
+
+  it(".env.example documents the dedicated PROVIDER_EVENTS_SECRET", () => {
+    const env = read(".env.example");
+    expect(env).toContain("PROVIDER_EVENTS_SECRET");
   });
 });

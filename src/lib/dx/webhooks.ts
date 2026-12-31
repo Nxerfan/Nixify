@@ -12,7 +12,7 @@
  */
 import { createHmac, randomBytes, randomUUID } from "crypto";
 import { db } from "@/lib/db";
-import { validateWebhookDestination, safeFetchOptions, type SsrfCheckResult } from "@/lib/dx/ssrf";
+import { validateWebhookDestination, pinnedWebhookFetch, type SsrfCheckResult } from "@/lib/dx/ssrf";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
 
@@ -96,12 +96,20 @@ export function classifyFetchError(err: unknown, httpStatus: number | null): Web
   if (httpStatus !== null) {
     if (httpStatus >= 400 && httpStatus < 500) return "http_4xx";
     if (httpStatus >= 500) return "http_5xx";
+    if (httpStatus >= 300 && httpStatus < 400) return "network_error"; // redirects are never followed
   }
   if (err instanceof Error) {
     const msg = err.message.toLowerCase();
     if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("abort")) return "timeout";
     if (msg.includes("redirect")) return "network_error";
     if (msg.includes("ssrf") || msg.includes("private") || msg.includes("blocked")) return "ssrf_blocked";
+  }
+  // SSRF validation results (SsrfCheckResult objects from pinnedWebhookFetch).
+  if (err && typeof err === "object" && "code" in (err as Record<string, unknown>)) {
+    const code = String((err as Record<string, unknown>).code);
+    if (code === "ssrf_blocked" || code === "port_not_allowed" || code === "http_not_allowed") {
+      return "ssrf_blocked";
+    }
   }
   return "network_error";
 }
@@ -676,7 +684,14 @@ async function markJobFailedCAS(
 }
 
 /** Make a single HTTP delivery attempt. Does NOT touch the DB.
- *  Sends Nixify-Delivery-Id (public UUID, stable across retries). */
+ *  Sends Nixify-Delivery-Id (public UUID, stable across retries).
+ *
+ *  STRICT-RECHECK ITEM 4: delivery goes through pinnedWebhookFetch — the URL
+ *  is validated (structure + port allowlist), the hostname is resolved and
+ *  EVERY address validated, and the connection is made with a custom lookup
+ *  PINNED to the validated address (DNS rebinding between validation and
+ *  connection cannot move the target). TLS SNI + certificate hostname
+ *  verification keep the original hostname. Each attempt re-validates. */
 async function singleAttempt(
   url: string,
   payload: string,
@@ -685,7 +700,7 @@ async function singleAttempt(
   deliveryUuid: string,
 ): Promise<{ ok: boolean; status: number | null; error: unknown | null }> {
   try {
-    const res = await fetch(url, {
+    return await pinnedWebhookFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -694,10 +709,8 @@ async function singleAttempt(
         "Nixify-Delivery-Id": deliveryUuid,
       },
       body: payload,
-      ...safeFetchOptions(), // fresh per-call 10s timeout (never a stale shared signal)
+      timeoutMs: 10_000, // 10s max, fresh per attempt
     });
-    if (res.ok) return { ok: true, status: res.status, error: null };
-    return { ok: false, status: res.status, error: null };
   } catch (err) {
     return { ok: false, status: null, error: err };
   }

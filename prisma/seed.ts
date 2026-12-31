@@ -1,29 +1,57 @@
 /**
- * Prisma seed script — populates the database with:
- *   - Admin user (from ADMIN_EMAIL/ADMIN_PASSWORD env vars)
- *   - Pricing plans (Free, Pro, Enterprise)
- *   - Sample dashboard widgets
+ * Prisma seed script.
  *
- * Run with: bunx prisma db seed
+ * ⚠️ FAIL-CLOSED (strict recheck item 2) — this script REFUSES to seed unless:
+ *   1. ADMIN_EMAIL + ADMIN_PASSWORD are both explicitly set (never defaults),
+ *      the email is not a known placeholder, and the password is strong
+ *      (>= 12 chars, mixed letters + digits, not common, not derived from
+ *      the email).
+ *   2. The runtime is NOT production/preview — unless the operator sets
+ *      ALLOW_PRODUCTION_SEED=true explicitly.
+ *
+ * The guard lives in src/lib/db/seed-guard.ts (canonical, unit-tested) and is
+ * imported here with a RELATIVE path, so every invocation path
+ * (`npm run seed`, `prisma db seed`, the package.json `prisma.seed` config)
+ * runs through the same checks — there is no runner that bypasses the guard.
+ *
+ * Run with: bunx prisma db seed  (or: npm run seed)
  * Safe to run multiple times (idempotent — uses upsert).
  */
 
 import { PrismaClient } from "@prisma/client";
 import { hash } from "bcryptjs";
+import {
+  validateSeedPreconditions,
+  type SeedGuardResult,
+} from "../src/lib/db/seed-guard";
 
 const prisma = new PrismaClient();
 
 async function main() {
+  // ---- FAIL-CLOSED GUARD (canonical, unit-tested in seed-guard.test.ts) ----
+  const guard: SeedGuardResult = validateSeedPreconditions({
+    NODE_ENV: process.env.NODE_ENV,
+    VERCEL_ENV: process.env.VERCEL_ENV,
+    ALLOW_PRODUCTION_SEED: process.env.ALLOW_PRODUCTION_SEED,
+    ADMIN_EMAIL: process.env.ADMIN_EMAIL,
+    ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
+  });
+  if (!guard.ok) {
+    console.error(`❌ ${guard.message} (code: ${guard.code})`);
+    // Non-zero exit: CI / db-safety-guard wrappers must see the refusal.
+    process.exit(1);
+  }
+
+  const adminEmail = (process.env.ADMIN_EMAIL as string).trim();
+  const adminPassword = process.env.ADMIN_PASSWORD as string;
+
   console.log("🌱 Seeding database...");
 
-  // 1. Admin user
-  const adminEmail = process.env.ADMIN_EMAIL ?? "admin@mailguard.local";
-  const adminPassword = process.env.ADMIN_PASSWORD ?? "admin1234";
+  // 1. Admin user (explicit, validated credentials only — never a default).
   const adminHash = await hash(adminPassword, 12);
-
   await prisma.adminUser.upsert({
     where: { email: adminEmail },
-    update: {},
+    update: {}, // never rotate an existing admin's password from a seed run
     create: { email: adminEmail, passwordHash: adminHash },
   });
   console.log(`  ✓ Admin user: ${adminEmail}`);
@@ -42,12 +70,6 @@ async function main() {
     }
     console.log(`  ✓ Seeded ${domains.length} disposable domains`);
   }
-
-  // 3. Brand Kit — NOT seeded here. BrandKit.userId is required (unique) and
-  // points to a User (not AdminUser). The brand-kit route creates a kit on
-  // demand the first time a user visits the branding editor, so there is no
-  // global default kit to seed. Seeding one would require creating a User
-  // record, which is outside the seed's responsibility.
 
   console.log("✅ Seed complete.");
 }

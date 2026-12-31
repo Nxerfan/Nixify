@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { verifyCronSecret } from "@/lib/security/cron-auth";
+import { verifyProviderEventAuth } from "@/lib/security/provider-events-auth";
+import { MAX_INTERNAL_BODY_BYTES } from "@/lib/security/cron-auth";
 import { logger } from "@/lib/logger";
 import {
   ingestProviderEventByMessageId,
@@ -19,18 +20,21 @@ export const dynamic = "force-dynamic";
  * entry point that turns real provider feedback into EmailDelivery state
  * machine events and SuppressionEntry rows.
  *
- * Auth: the canonical CRON_SECRET helper (Authorization: Bearer <CRON_SECRET>
- * or x-cron-secret) — the same constant-time, placeholder-rejecting, fail-closed
- * check used by the webhook + broadcast queue processors. Intended to be
- * called by an operator-run relay (ESP webhook bridge, cron job) — NOT public.
+ * AUTH (strict recheck item 6 — dedicated, NOT the shared CRON_SECRET):
+ *   X-Provider-Timestamp: <unix seconds>         (±5-minute replay window)
+ *   X-Provider-Signature: v1=<hex hmac-sha256(PROVIDER_EVENTS_SECRET,
+ *                            `${timestamp}.${rawBody}`)>
+ * The dedicated PROVIDER_EVENTS_SECRET must be configured (>= 32 chars,
+ * non-placeholder — fail closed; there is NO CRON_SECRET fallback because the
+ * relay is a separate trust domain from the first-party queue processors).
+ * Failed attempts are rate-limited per IP; the body is hard-capped.
  *
- * This route exists because the platform's own SMTP provider has no upstream
- * feedback loop; an operator (or a future webhook-capable ESP integration)
- * forwards normalized events here. The tenant is resolved from the delivery
- * row by (provider, providerMessageId) or public delivery UUID — the relay
- * never needs to know tenant ids.
+ * Intended to be called by an operator-run relay (ESP webhook bridge, cron
+ * job) — NOT public. The tenant is resolved from the delivery row by
+ * (provider, providerMessageId) or public delivery UUID — the relay never
+ * needs to know tenant ids.
  *
- * Body (strict validation, fail-closed):
+ * Body (strict validation, fail-closed, hard-capped at 256 KiB):
  * {
  *   "events": [
  *     {
@@ -163,14 +167,20 @@ function validateEvent(raw: unknown, index: number): ValidationOutcome {
 }
 
 export async function POST(req: Request) {
-  // ---- CRON_SECRET verification (canonical helper). ----
-  const auth = verifyCronSecret(req);
+  // ---- Body read with a HARD SIZE CAP (strict recheck item 6). ----
+  // The signature covers the EXACT raw body, so we read it once (capped) and
+  // authenticate that exact byte sequence.
+  const raw = await readCappedRawBody(req);
+  if (typeof raw !== "string") return raw; // 413/400 response
+
+  // ---- Dedicated provider-event authentication (timestamp + HMAC). ----
+  const auth = await verifyProviderEventAuth(req, raw);
   if (!auth.ok) return auth.response;
 
-  // ---- Body parse ----
+  // ---- Body parse (the capped raw string, not an unbounded req.json()). ----
   let body: unknown;
   try {
-    body = await req.json();
+    body = JSON.parse(raw);
   } catch {
     return NextResponse.json(
       { success: false, error: "Invalid JSON body." },
@@ -257,7 +267,42 @@ export async function POST(req: Request) {
 }
 
 export async function GET(req: Request) {
-  // Same alias pattern as the other queue processors (relay convenience —
-  // GET with the same secret behaves identically to POST).
-  return POST(req);
+  // Provider events REQUIRE a signed POST body — a GET cannot carry a valid
+  // signature (strict recheck item 6). The old GET alias is gone BY DESIGN.
+  return NextResponse.json(
+    { success: false, error: "Method not allowed. POST a signed body (X-Provider-Timestamp + X-Provider-Signature)." },
+    { status: 405 },
+  );
+}
+
+/** Read the raw body with the canonical size cap; returns a Response on failure. */
+async function readCappedRawBody(
+  req: Request,
+): Promise<string | NextResponse> {
+  const declaredLength = req.headers.get("content-length");
+  if (declaredLength !== null) {
+    const n = Number(declaredLength);
+    if (Number.isFinite(n) && n > MAX_INTERNAL_BODY_BYTES) {
+      return NextResponse.json(
+        { success: false, error: "Request body too large." },
+        { status: 413 },
+      );
+    }
+  }
+  let raw: string;
+  try {
+    raw = await req.text();
+  } catch {
+    return NextResponse.json(
+      { success: false, error: "Invalid request body." },
+      { status: 400 },
+    );
+  }
+  if (Buffer.byteLength(raw, "utf8") > MAX_INTERNAL_BODY_BYTES) {
+    return NextResponse.json(
+      { success: false, error: "Request body too large." },
+      { status: 413 },
+    );
+  }
+  return raw;
 }
