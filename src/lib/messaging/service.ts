@@ -145,6 +145,55 @@ export class MessagingQuotaError extends Error {
 
 // ---- The main send function -----------------------------------------------
 
+/**
+ * Pending-takeover window for idempotent sends (audited fix).
+ *
+ * A request that crashed after creating the EmailMessage(pending) claim row
+ * used to return HTTP 202 {status:"pending"} to every replay FOREVER — no
+ * reconciliation ever resumed it. Now: a replay arriving while the pending
+ * row is older than this window ADOPTS the row (atomic CAS on
+ * status=pending) and performs the send itself. The window far exceeds any
+ * real SMTP timeout (bounded socket timeouts in the transport), so a double
+ * send requires the original worker to survive silently past it.
+ */
+export const PENDING_TAKEOVER_MS = 10 * 60 * 1000; // 10 minutes
+
+/** Is a pending EmailMessage row older than the takeover window? */
+function isStalePending(row: { status: string; updatedAt: Date }): boolean {
+  return (
+    row.status === "pending" &&
+    Date.now() - row.updatedAt.getTime() > PENDING_TAKEOVER_MS
+  );
+}
+
+/**
+ * Atomically adopt a stale pending claim row (single-flight).
+ *
+ * The UPDATE is guarded by status=pending AND updatedAt < takeover cutoff —
+ * the first adopter refreshes `updatedAt`, so a concurrent replay's guard
+ * fails and it falls back to the 202-pending replay path instead of
+ * double-adopting. Raw SQL because `updatedAt` is Prisma-managed (@updatedAt)
+ * and cannot be written through the typed client.
+ *
+ * Returns false when another replay adopted it first (or it already left
+ * pending / is fresh again).
+ */
+async function tryAdoptPendingRow(rowId: number): Promise<boolean> {
+  const cutoff = new Date(Date.now() - PENDING_TAKEOVER_MS);
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'pending' AND "updatedAt" < ${cutoff}`;
+  return updated === 1;
+}
+
+/** Minimal shape of an EmailMessage row used by the send pipeline. */
+type EmailMessageRow = {
+  id: number;
+  messageId: string;
+  status: string;
+  updatedAt: Date;
+};
+
+// ---- The main send function -----------------------------------------------
+
 export async function sendTransactionalEmail(
   req: SendRequest,
   provider: EmailProvider,
@@ -154,6 +203,10 @@ export async function sendTransactionalEmail(
   // claim. We compute the request fingerprint to detect same-key-different-body.
   let idempotencyKeyHash: string | null = null;
   let requestFingerprint: string | null = null;
+  // Bounded takeover (see PENDING_TAKEOVER_MS): set when this request adopts
+  // a stale pending claim row — the send continues on THAT row (same message
+  // identity) instead of returning 202-pending forever.
+  let adoptedRow: EmailMessageRow | null = null;
   if (req.idempotencyKey) {
     idempotencyKeyHash = hashIdempotencyKey(req.idempotencyKey);
     requestFingerprint = computeRequestFingerprint({
@@ -161,6 +214,9 @@ export async function sendTransactionalEmail(
       templateSlug: req.templateSlug,
       templateVersion: req.templateVersion,
       variables: req.variables,
+      // Environment scoping: same key across dev/live keys is a CONFLICT,
+      // never a silent cross-environment replay.
+      environment: req.environment ?? null,
     });
 
     const existing = await db.emailMessage.findUnique({
@@ -171,13 +227,34 @@ export async function sendTransactionalEmail(
       if (existing.requestFingerprint !== requestFingerprint) {
         throw new IdempotencyConflictError();
       }
-      // Same key + same fingerprint → replay. Return existing status, no new send.
-      return {
-        messageId: existing.messageId,
-        status: existing.status as SendResult["status"],
-        replay: true,
-        created: false,
-      };
+      // Stale pending claim → bounded takeover: ADOPT the row and fall
+      // through to the normal send pipeline (template resolution, validation,
+      // suppression, provider call) on the SAME message identity.
+      if (existing.status === "pending" && isStalePending(existing)) {
+        if (await tryAdoptPendingRow(existing.id)) {
+          adoptedRow = existing;
+        } else {
+          // Another replay adopted it first / it left pending — replay the
+          // canonical state instead of double-sending.
+          const fresh = await db.emailMessage.findUnique({
+            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+          });
+          return {
+            messageId: (fresh ?? existing).messageId,
+            status: ((fresh ?? existing).status) as SendResult["status"],
+            replay: true,
+            created: false,
+          };
+        }
+      } else {
+        // Same key + same fingerprint → replay. Return existing status, no new send.
+        return {
+          messageId: existing.messageId,
+          status: existing.status as SendResult["status"],
+          replay: true,
+          created: false,
+        };
+      }
     }
   }
 
@@ -287,47 +364,64 @@ export async function sendTransactionalEmail(
     );
   }
 
-  // ---- 8. Create EmailMessage(pending) — atomic idempotency claim --------
+  // ---- 8. Create-or-adopt EmailMessage(pending) — atomic idempotency claim --
   // Insert with the unique (userId, idempotencyKeyHash) constraint. A concurrent
-  // duplicate will hit the unique violation here — we treat that as a replay.
-  let messageRow;
-  try {
-    messageRow = await db.emailMessage.create({
-      data: {
-        userId: req.userId,
-        templateId: detail.id,
-        templateVersion: versionRow.version,
-        toEmail,
-        subject: rendered.subject,
-        status: "pending",
-        source: req.source,
-        environment: req.environment ?? null,
-        requestId: req.requestId ?? null,
-        idempotencyKeyHash,
-        requestFingerprint,
-      },
-    });
-  } catch (e: any) {
-    // P2002 = unique constraint violation on (userId, idempotencyKeyHash).
-    // A concurrent duplicate request won the claim. Treat as replay: fetch
-    // the existing row and return its status.
-    if (e?.code === "P2002" && idempotencyKeyHash) {
-      const existing = await db.emailMessage.findUnique({
-        where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+  // duplicate will hit the unique violation here — we treat that as a replay,
+  // or (stale pending) a bounded takeover on the existing row.
+  let messageRow: EmailMessageRow;
+  if (adoptedRow) {
+    // Bounded takeover (step 1 adopted a stale pending claim): continue the
+    // send on the ORIGINAL row — same message identity for the client, no
+    // second claim row. The terminal sent-transition below is CAS-guarded on
+    // status=pending so a zombie original worker cannot be double-counted.
+    messageRow = adoptedRow;
+  } else {
+    try {
+      messageRow = await db.emailMessage.create({
+        data: {
+          userId: req.userId,
+          templateId: detail.id,
+          templateVersion: versionRow.version,
+          toEmail,
+          subject: rendered.subject,
+          status: "pending",
+          source: req.source,
+          environment: req.environment ?? null,
+          requestId: req.requestId ?? null,
+          idempotencyKeyHash,
+          requestFingerprint,
+        },
       });
-      if (existing) {
-        if (existing.requestFingerprint !== requestFingerprint) {
-          throw new IdempotencyConflictError();
+    } catch (e: any) {
+      // P2002 = unique constraint violation on (userId, idempotencyKeyHash).
+      // A concurrent duplicate request won the claim. Fetch the existing row:
+      // fingerprint mismatch → conflict; stale pending → bounded takeover;
+      // otherwise replay.
+      if (e?.code === "P2002" && idempotencyKeyHash) {
+        const existing = await db.emailMessage.findUnique({
+          where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+        });
+        if (existing) {
+          if (existing.requestFingerprint !== requestFingerprint) {
+            throw new IdempotencyConflictError();
+          }
+          if (existing.status === "pending" && isStalePending(existing) && await tryAdoptPendingRow(existing.id)) {
+            messageRow = existing;
+          } else {
+            return {
+              messageId: existing.messageId,
+              status: existing.status as SendResult["status"],
+              replay: true,
+              created: false,
+            };
+          }
+        } else {
+          throw e;
         }
-        return {
-          messageId: existing.messageId,
-          status: existing.status as SendResult["status"],
-          replay: true,
-          created: false,
-        };
+      } else {
+        throw e;
       }
     }
-    throw e;
   }
 
   // ---- 9. MESSAGING_EMAILS consumption (delivery attempt is about to happen) -
@@ -559,8 +653,13 @@ export async function sendTransactionalEmail(
     throw new Error("test fault: post-provider-emailmessage-persist-fail");
   }
 
-  await db.emailMessage.update({
-    where: { id: messageRow.id },
+  // Terminal transition CAS-guarded on status=pending. On the normal path the
+  // row was just created pending → the CAS always matches. On the bounded
+  // takeover path this protects against a zombie original worker finishing
+  // first: our CAS matches zero rows and we return the canonical state
+  // instead of double-counting a send.
+  const terminal = await db.emailMessage.updateMany({
+    where: { id: messageRow.id, status: "pending" },
     data: {
       status: "sent",
       provider: providerResult.provider,
@@ -568,6 +667,19 @@ export async function sendTransactionalEmail(
       sentAt: new Date(),
     },
   });
+  if (terminal.count === 0) {
+    // A zombie takeover loser — another worker already completed this row.
+    const fresh = await db.emailMessage.findUnique({
+      where: { id: messageRow.id },
+      select: { status: true },
+    });
+    return {
+      messageId: messageRow.messageId,
+      status: (fresh?.status ?? "sent") as SendResult["status"],
+      replay: true,
+      created: false,
+    };
+  }
 
   // Contact timeline (best-effort telemetry).
   await recordContactEvent(req.userId, toEmail, {

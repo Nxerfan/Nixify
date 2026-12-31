@@ -629,6 +629,11 @@ model EmailMessage {
   errorCode          String?
   errorMessage       String?
   createdAt          DateTime  @default(now())
+  // Auto-managed mutation timestamp. Doubles as the pending-takeover
+  // heartbeat: a pending claim row older than PENDING_TAKEOVER_MS (see the
+  // messaging service) can be adopted by a replaying request, which refreshes
+  // this timestamp — making concurrent takeovers impossible (single-flight).
+  updatedAt          DateTime  @updatedAt @default(now())
   sentAt             DateTime?
   failedAt           DateTime?
 

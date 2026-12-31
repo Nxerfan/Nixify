@@ -12,12 +12,20 @@
  */
 import { createHash } from "crypto";
 
-/** Canonicalize the request for fingerprinting. Deterministic ordering. */
+/**
+ * Canonicalize the request for fingerprinting. Deterministic ordering.
+ *
+ * ENVIRONMENT SCOPING: the API-key environment ("development" | "production")
+ * is part of the fingerprint — the same Idempotency-Key used with a dev key
+ * and then a live key is a CONFLICT (409), never a silent cross-environment
+ * replay of the dev message. Mirrors the events service fingerprint contract.
+ */
 export function canonicalizeRequest(input: {
   to: string;
   templateSlug: string;
   templateVersion?: number;
   variables: Record<string, unknown>;
+  environment?: string | null;
 }): string {
   const normalizedTo = (input.to || "").trim().toLowerCase();
   const slug = input.templateSlug;
@@ -27,7 +35,13 @@ export function canonicalizeRequest(input: {
   for (const k of Object.keys(input.variables).sort()) {
     sortedVars[k] = input.variables[k];
   }
-  return JSON.stringify({ to: normalizedTo, slug, version, vars: sortedVars });
+  return JSON.stringify({
+    to: normalizedTo,
+    slug,
+    version,
+    vars: sortedVars,
+    environment: input.environment ?? null,
+  });
 }
 
 /** SHA-256 of the raw Idempotency-Key header value (NEVER store plaintext). */
@@ -41,6 +55,7 @@ export function computeRequestFingerprint(input: {
   templateSlug: string;
   templateVersion?: number;
   variables: Record<string, unknown>;
+  environment?: string | null;
 }): string {
   return createHash("sha256").update(canonicalizeRequest(input)).digest("hex");
 }

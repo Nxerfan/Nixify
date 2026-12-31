@@ -371,7 +371,7 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
     expect(mockedSend).not.toHaveBeenCalled();
     // Job completes — there's nothing to retry.
     expect(mockedComplete).toHaveBeenCalledTimes(1);
-    expect(mockedComplete).toHaveBeenCalledWith("job_abc");
+    expect(mockedComplete).toHaveBeenCalledWith("job_abc", "worker-1");
     expect(mockedFail).not.toHaveBeenCalled();
     expect(mockedRetry).not.toHaveBeenCalled();
   });
@@ -396,7 +396,7 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
 
     expect(mockedSend).not.toHaveBeenCalled();
     expect(mockedFail).toHaveBeenCalledTimes(1);
-    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/no template/i));
+    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/no template/i), "worker-1");
     expect(mockedComplete).not.toHaveBeenCalled();
     expect(mockedRetry).not.toHaveBeenCalled();
   });
@@ -413,7 +413,7 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
 
     expect(mockedSend).not.toHaveBeenCalled();
     expect(mockedFail).toHaveBeenCalledTimes(1);
-    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/requires variables/i));
+    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/requires variables/i), "worker-1");
     expect(mockedComplete).not.toHaveBeenCalled();
   });
 
@@ -606,7 +606,7 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
     await processOtpVerifiedJob(makeJob());
 
     expect(mockedFail).toHaveBeenCalledTimes(1);
-    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/idempotency conflict/i));
+    expect(mockedFail).toHaveBeenCalledWith("job_abc", expect.stringMatching(/idempotency conflict/i), "worker-1");
     expect(mockedRetry).not.toHaveBeenCalled();
   });
 

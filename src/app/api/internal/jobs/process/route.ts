@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { claimJobs, recoverStaleLocks, type QueuedJob } from "@/lib/automation";
+import { claimJobs, recoverStaleLocks, failJob, type QueuedJob } from "@/lib/automation";
 import { processOtpVerifiedJob } from "@/lib/automation";
 import { verifyCronSecret } from "@/lib/security/cron-auth";
 
@@ -37,8 +37,17 @@ export async function POST(req: Request) {
         await processOtpVerifiedJob(job as QueuedJob);
         results.push({ jobId: job.jobId, status: "processed" });
       } else {
-        // Unknown job type — mark as failed permanently.
-        results.push({ jobId: job.jobId, status: "unknown_type", error: job.type });
+        // Unknown job type — FAIL the job permanently, immediately (owner-CAS
+        // guarded). Previously the job was left in `processing`: nothing
+        // completed or failed it, so stale-lock recovery burned one attempt
+        // per ~5-minute cycle until the generic max-attempts error — the
+        // true cause (unknown type) was never surfaced.
+        await failJob(
+          job.jobId,
+          `unknown_job_type [${job.type}]`,
+          job.lockedBy ?? "",
+        );
+        results.push({ jobId: job.jobId, status: "failed_unknown_type", error: job.type });
       }
     } catch (err) {
       // Catch-all: if the processor throws unexpectedly, retry (transient).

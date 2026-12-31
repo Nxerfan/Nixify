@@ -564,7 +564,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
       },
     });
 
-    await completeJob(enq.job.jobId);
+    await completeJob(enq.job.jobId, "worker-complete");
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("completed");
@@ -583,7 +583,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
       dedupeKey: uniqueKey("complete-noop"),
     });
     // Leave it pending — completeJob only updates 'processing' jobs.
-    await completeJob(enq.job.jobId);
+    await completeJob(enq.job.jobId, "any-worker");
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("pending"); // unchanged
@@ -609,7 +609,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
       },
     });
 
-    await failJob(enq.job.jobId, "template_not_found");
+    await failJob(enq.job.jobId, "template_not_found", "worker-fail");
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("failed");
@@ -633,7 +633,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
     });
 
     const longError = "x".repeat(2000);
-    await failJob(enq.job.jobId, longError);
+    await failJob(enq.job.jobId, longError, "worker-fail");
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("failed");
@@ -662,7 +662,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
     });
 
     const before = Date.now();
-    await retryJob(enq.job.jobId, "transient provider_error");
+    await retryJob(enq.job.jobId, "transient provider_error", "worker-retry");
     const after = Date.now();
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
@@ -700,7 +700,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
     });
 
     const before = Date.now();
-    await retryJob(enq.job.jobId, "transient");
+    await retryJob(enq.job.jobId, "transient", "worker-retry-3");
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
 
     // backoff = BACKOFF_BASE_MS * 2^(3-1) = 5000 * 4 = 20000ms.
@@ -730,7 +730,7 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
       },
     });
 
-    await retryJob(enq.job.jobId, "transient");
+    await retryJob(enq.job.jobId, "transient", "worker-retry-max");
 
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("failed");
@@ -760,14 +760,14 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
       },
     });
 
-    await retryJob(enq.job.jobId, "still failing");
+    await retryJob(enq.job.jobId, "still failing", "worker-retry-max");
     const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
     expect(fresh!.status).toBe("failed");
   });
 
   it("retryJob is a no-op for non-existent jobId (no throw)", async () => {
     // No job with this jobId exists — should return without throwing.
-    await expect(retryJob("nonexistent-uuid-" + randomUUID(), "x")).resolves.toBeUndefined();
+    await expect(retryJob("nonexistent-uuid-" + randomUUID(), "x", "any-worker")).resolves.toBeUndefined();
   });
 
   // ---- recoverStaleLocks ------------------------------------------------
@@ -1029,6 +1029,98 @@ describe.skipIf(!RUN)("Automation Job Queue — DB integration", () => {
 
     it("BACKOFF_BASE_MS is 5 seconds", () => {
       expect(BACKOFF_BASE_MS).toBe(5_000);
+    });
+  });
+
+  // ---- Owner-checked job lifecycle (audited fix) --------------------------
+
+  describe("owner-checked lifecycle (lockedBy CAS)", () => {
+    it("completeJob by a NON-owner stale worker is a no-op; the owner still completes", async () => {
+      const enq = await enqueueJob({
+        userId: userA,
+        type: "otp_verified",
+        payload: samplePayload(3301),
+        dedupeKey: uniqueKey("owner-complete"),
+      });
+      // Worker A claims (owner).
+      await db.jobQueue.update({
+        where: { id: enq.job.id },
+        data: { status: "processing", attempts: 1, lockedAt: new Date(), lockedBy: "worker-A" },
+      });
+
+      // A stale worker B (pre-recovery) tries to complete the job it no longer owns.
+      await completeJob(enq.job.jobId, "worker-B");
+      let fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("processing"); // untouched by the non-owner
+
+      // The rightful owner completes.
+      await completeJob(enq.job.jobId, "worker-A");
+      fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("completed");
+    });
+
+    it("failJob by a NON-owner stale worker is a no-op; the owner still fails", async () => {
+      const enq = await enqueueJob({
+        userId: userA,
+        type: "otp_verified",
+        payload: samplePayload(3302),
+        dedupeKey: uniqueKey("owner-fail"),
+      });
+      await db.jobQueue.update({
+        where: { id: enq.job.id },
+        data: { status: "processing", attempts: 1, lockedAt: new Date(), lockedBy: "worker-A" },
+      });
+
+      await failJob(enq.job.jobId, "template_not_found", "worker-B");
+      let fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("processing");
+      expect(fresh!.failedAt).toBeNull();
+
+      await failJob(enq.job.jobId, "template_not_found", "worker-A");
+      fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("failed");
+    });
+
+    it("retryJob by a NON-owner stale worker is a no-op; the owner still retries", async () => {
+      const enq = await enqueueJob({
+        userId: userA,
+        type: "otp_verified",
+        payload: samplePayload(3303),
+        dedupeKey: uniqueKey("owner-retry"),
+      });
+      await db.jobQueue.update({
+        where: { id: enq.job.id },
+        data: { status: "processing", attempts: 1, lockedAt: new Date(), lockedBy: "worker-A" },
+      });
+
+      await retryJob(enq.job.jobId, "transient", "worker-B");
+      let fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("processing"); // non-owner could not requeue
+
+      await retryJob(enq.job.jobId, "transient", "worker-A");
+      fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("pending");
+      expect(fresh!.lockedBy).toBeNull();
+    });
+
+    it("unknown job type: failJob with unknown_job_type classification (route behavior)", async () => {
+      const enq = await enqueueJob({
+        userId: userA,
+        type: "otp_verified" as any, // enqueue only supports otp_verified today
+        payload: samplePayload(3304),
+        dedupeKey: uniqueKey("unknown-type"),
+      });
+      await db.jobQueue.update({
+        where: { id: enq.job.id },
+        data: { status: "processing", attempts: 1, lockedAt: new Date(), lockedBy: "route-worker" },
+      });
+      // The /api/internal/jobs/process route fails unknown types permanently
+      // with the owner check — simulate exactly what the route now does.
+      await failJob(enq.job.jobId, "unknown_job_type [legacy_type]", "route-worker");
+      const fresh = await db.jobQueue.findUnique({ where: { id: enq.job.id } });
+      expect(fresh!.status).toBe("failed");
+      expect(fresh!.lastError).toContain("unknown_job_type");
+      expect(fresh!.failedAt).toBeInstanceOf(Date);
     });
   });
 });
