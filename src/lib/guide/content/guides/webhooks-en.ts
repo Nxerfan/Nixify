@@ -559,7 +559,7 @@ export const webhooksEn: WebhooksGuideContent = {
           badge: "05",
           title: "SSRF re-validate + POST",
           body: "Before every network call, validateWebhookDestination re-resolves the URL and rejects private / loopback / datacenter ranges (someone could have changed DNS on you since create time). The POST is sent with Content-Type: application/json, Nixify-Signature, and Nixify-Event headers. redirect: \"error\" — no redirect following. 10s timeout.",
-          token: "fetch(url, { method: 'POST', ...SAFE_FETCH_OPTIONS })",
+          token: "fetch(url, { method: 'POST', ...safeFetchOptions() })",
           tone: "downstream",
         },
         {

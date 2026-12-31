@@ -152,11 +152,20 @@ function ssrfBlocked(): SsrfCheckResult {
 }
 
 /**
- * Fetch options for safe webhook delivery.
+ * Fetch options for safe webhook delivery — PER-CALL factory.
  * Disables redirect following — a 3xx response must NOT allow the server
  * to redirect into a private network.
+ *
+ * The timeout signal is created FRESH on every call (10s max, section 19):
+ * `AbortSignal.timeout()` starts its countdown at CREATION, so a
+ * module-level shared const would already be ABORTED on any warm serverless
+ * instance older than 10 seconds — every webhook delivery from a warm
+ * function would fail instantly as a spurious timeout, exhaust its
+ * retries, and be permanently marked failed despite a healthy endpoint.
  */
-export const SAFE_FETCH_OPTIONS = {
-  redirect: "error" as const,
-  signal: AbortSignal.timeout(10_000), // 10s max (section 19)
-};
+export function safeFetchOptions(): { redirect: "error"; signal: AbortSignal } {
+  return {
+    redirect: "error" as const,
+    signal: AbortSignal.timeout(10_000), // 10s max, fresh per call
+  };
+}
