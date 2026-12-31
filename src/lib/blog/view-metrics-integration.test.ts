@@ -79,7 +79,8 @@ describe.skipIf(!RUN_BLOG_TESTS)("Article View Metrics DB Integration", () => {
     // finds the bucket with count=1, increments to 2, and since limit=1,
     // returns allowed=false → counted:false.
     const dedupIp = "203.0.113.42";
-    const dedupKey = `blog_view:${hashIp(dedupIp)}:${REAL_SLUG}`;
+    // The dedup key is per (ipHash, slug, LOCALE) — default locale "en".
+    const dedupKey = `blog_view:${hashIp(dedupIp)}:${REAL_SLUG}:en`;
 
     // First view counts.
     const r1 = await recordArticleView({ slug: REAL_SLUG, userId: null, ip: dedupIp });
