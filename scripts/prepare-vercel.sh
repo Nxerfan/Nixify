@@ -21,8 +21,8 @@
 #      is migration-based, not db-push based).
 #   3. Runs `prisma generate` (safe — only generates the client, no DB contact).
 #   4. Validates that required production env vars are documented in .env.example.
-#   5. Prints the exact operator procedure for applying production migrations
-#      (`prisma migrate deploy`) and configuring Vercel env vars.
+#   5. Prints the exact operator procedure for the Vercel production
+#      deployment (build-time migrations + deploy verification).
 #
 # Usage:
 #   chmod +x scripts/prepare-vercel.sh
@@ -100,15 +100,13 @@ echo ""
 # ─── 5. Print the operator procedure ────────────────────────────────────────
 echo "[5/5] Operator deployment procedure"
 echo "      ─────────────────────────────────────────────────────────"
-echo "      A. Apply production migrations BEFORE the first deploy, and on every"
-echo "         release that includes a new committed migration:"
-echo ""
-echo "           DATABASE_URL='<Neon pooled connection string>' \\"
-echo "           bunx prisma migrate deploy"
-echo ""
-echo "         (Run this locally with the production DATABASE_URL, OR via the"
-echo "         GitHub Actions 'migrate' job in .github/workflows/cd.yml if the"
-echo "         PRODUCTION_DATABASE_URL secret is configured — see DEPLOY.md.)"
+echo "      A. Migrations are AUTOMATIC — no manual step, no GitHub secrets:"
+echo "         the Vercel PRODUCTION build runs scripts/migrate-production.mjs"
+echo "         ('prisma migrate deploy') before 'next build'. It no-ops for"
+echo "         local/CI/preview builds, fails closed when DATABASE_URL is missing,"
+echo "         derives the direct (non-pooled) connection string from the pooled"
+echo "         DATABASE_URL, and never prints credentials. (Manual migration is"
+echo "         an explicit emergency operator procedure — see DEPLOY.md.)"
 echo ""
 echo "      B. Set these env vars in Vercel (Project → Settings → Environment"
 echo "         Variables → Production):"
@@ -120,8 +118,10 @@ echo "           SMTP_HOST/PORT/USER/PASS/FROM — your SMTP provider"
 echo "           MAIL_TRANSPORT   — smtp"
 echo ""
 echo "      C. Deploy:"
-echo "           vercel --prod"
-echo "         (Or push to main — .github/workflows/cd.yml deploys via the Vercel CLI.)"
+echo "           push to main   (the Vercel Git integration builds + deploys;"
+echo "                           .github/workflows/cd.yml only VERIFIES the"
+echo "                           production deployment reaches Ready)"
+echo "           vercel --prod   (direct deploy, bypasses the Git integration)"
 echo ""
 echo "      D. Verify the deployment (non-destructive checks only):"
 echo "           curl -s https://nixify.ir/api/healthz"
@@ -130,7 +130,7 @@ echo "           curl -s https://nixify.ir/robots.txt"
 echo "           curl -s https://nixify.ir/sitemap.xml"
 echo ""
 echo "      E. Configure an EXTERNAL cron service (Vercel Cron is NOT used —"
-echo "         vercel.json is intentionally empty) to hit:"
+echo "         vercel.json contains only the buildCommand pin, no cron) to hit:"
 echo "           POST https://nixify.ir/api/webhooks/process-queue"
 echo "           Headers: { 'x-cron-secret': '<CRON_SECRET>' }"
 echo "           Schedule: every 1 minute"

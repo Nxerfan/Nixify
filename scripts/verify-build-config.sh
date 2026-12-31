@@ -80,6 +80,36 @@ else
   echo "⚠ WARN: $ADMIN_TS not found — skipping admin placeholder guard"
 fi
 
+# ─── 7. Build-time production migration wiring ─────────────────────────────
+# Production migrations run INSIDE the Vercel production build: package.json
+# "build" must invoke scripts/migrate-production.mjs BEFORE `next build`, the
+# runner must exist and gate on VERCEL_ENV=production, vercel.json must pin
+# the build to the npm script, and committed migrations must exist.
+# See DEPLOY.md § "Production migrations".
+MIGRATE_SCRIPT="scripts/migrate-production.mjs"
+BUILD_SCRIPT=$(node -p 'require("./package.json").scripts.build || ""' 2>/dev/null || echo "")
+POS_MIGRATE=$(printf '%s' "$BUILD_SCRIPT" | grep -bo "node ${MIGRATE_SCRIPT}" | head -1 | cut -d: -f1 || true)
+POS_NEXT=$(printf '%s' "$BUILD_SCRIPT" | grep -bo "next build" | head -1 | cut -d: -f1 || true)
+WIRING_OK=1
+if [ ! -f "$MIGRATE_SCRIPT" ]; then
+  WIRING_OK=0
+elif [ -z "$POS_MIGRATE" ] || [ -z "$POS_NEXT" ] || [ "$POS_MIGRATE" -ge "$POS_NEXT" ]; then
+  WIRING_OK=0
+elif ! grep -q 'VERCEL_ENV === "production"' "$MIGRATE_SCRIPT"; then
+  WIRING_OK=0
+elif [ "$(node -p 'JSON.stringify(require("./vercel.json"))' 2>/dev/null)" != '{"buildCommand":"npm run build"}' ]; then
+  WIRING_OK=0
+elif [ -z "$(ls -A prisma/migrations 2>/dev/null)" ]; then
+  WIRING_OK=0
+fi
+if [ "$WIRING_OK" -eq 1 ]; then
+  echo "✓ production build wires build-time migrations (migrate-production.mjs before next build)"
+else
+  echo "❌ FAIL: build-time production migration wiring is broken"
+  echo "  Required: package.json 'build' runs 'node scripts/migrate-production.mjs' BEFORE 'next build'; the runner exists and gates on VERCEL_ENV === \"production\"; vercel.json is exactly {\"buildCommand\":\"npm run build\"}; prisma/migrations is non-empty. See DEPLOY.md."
+  ERRORS=$((ERRORS + 1))
+fi
+
 # ─── Summary ──────────────────────────────────────────────────────────────
 if [ "$ERRORS" -gt 0 ]; then
   echo ""

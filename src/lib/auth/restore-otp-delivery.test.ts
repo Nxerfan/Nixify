@@ -160,9 +160,16 @@ describe("HOTFIX(restore-otp-delivery) — PR #33 migration is additive and pend
   });
 });
 
-// ─── Vercel deploy pipeline gap (documentation of the root cause) ─────────
+// ─── Deploy pipeline now runs migrations INSIDE the Vercel build ───────────
+//
+// The documented gap above (deploys never ran `prisma migrate deploy`) is now
+// CLOSED: the Vercel production build runs scripts/migrate-production.mjs
+// BEFORE `next build`. The runner is gated (VERCEL_ENV=production only —
+// local/CI/preview never migrate), fails closed without a production
+// DATABASE_URL, and derives the direct (non-pooled) connection string for
+// migration DDL. Behavioral coverage: scripts/migrate-production.test.mjs.
 
-describe("HOTFIX(restore-otp-delivery) — deploy pipeline does NOT run migrate deploy", () => {
+describe("HOTFIX(restore-otp-delivery) — deploy pipeline runs migrations SAFELY (gap closed)", () => {
   it("package.json postinstall runs only prisma generate (not migrate deploy)", () => {
     const pkg = readSrc("package.json");
     const postinstallMatch = pkg.match(/"postinstall":\s*"([^"]*)"/);
@@ -171,20 +178,29 @@ describe("HOTFIX(restore-otp-delivery) — deploy pipeline does NOT run migrate 
     expect(postinstallMatch![1]).not.toContain("migrate deploy");
   });
 
-  it("package.json build runs only next build (not migrate deploy)", () => {
+  it("package.json build runs the GATED migration runner BEFORE next build (not a raw migrate command)", () => {
     const pkg = readSrc("package.json");
     const buildMatch = pkg.match(/"build":\s*"([^"]*)"/);
     expect(buildMatch).not.toBeNull();
-    expect(buildMatch![1]).toContain("next build");
-    expect(buildMatch![1]).not.toContain("migrate deploy");
+    const build = buildMatch![1];
+    const runnerAt = build.indexOf("node scripts/migrate-production.mjs");
+    expect(runnerAt, "build must run scripts/migrate-production.mjs").toBeGreaterThanOrEqual(0);
+    expect(
+      build.indexOf("next build"),
+      "next build must run AFTER the migration runner",
+    ).toBeGreaterThan(runnerAt);
+    // The raw migration command must NOT be inlined into the build command —
+    // the runner invokes it ONLY for Vercel production builds.
+    expect(build).not.toContain("migrate deploy");
   });
 
-  it("vercel.json does not override build command to run migrations", () => {
-    // An empty vercel.json means Vercel uses the package.json scripts as-is.
-    // If a future change adds a build command here that runs migrations, this
-    // test would need updating — but for now it documents the gap.
+  it("vercel.json pins buildCommand to the npm build script (authoritative, still no inline migrations)", () => {
+    // buildCommand takes precedence over any dashboard override, pinning the
+    // package.json `build` script (and therefore the migration runner) for
+    // every Vercel deployment. The migration command itself stays out of
+    // vercel.json — it runs via the gated runner.
     const vercelJson = readSrc("vercel.json");
-    // vercel.json is `{}` — no buildCommand, no migrations.
-    expect(vercelJson.trim()).toBe("{}");
+    expect(JSON.parse(vercelJson)).toEqual({ buildCommand: "npm run build" });
+    expect(vercelJson).not.toContain("migrate deploy");
   });
 });
