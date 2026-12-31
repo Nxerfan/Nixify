@@ -87,7 +87,6 @@ describe("UX-A — Persian navigation labels (human-friendly)", () => {
     expect(FA_TS).toContain("محیط تست API");
     expect(FA_TS).toContain("گزارش درخواست‌ها");
     expect(FA_TS).toContain("راهنمای API");
-    expect(FA_TS).toContain("اعلان‌ها");
     expect(FA_TS).toContain("تنظیمات");
   });
 
@@ -169,7 +168,7 @@ describe("UX-A — dashboard page i18n coverage", () => {
 
   it("dashboard i18n has section keys for all pages in both en and fa", () => {
     const sections = [
-      "activity", "deliveries", "branding", "apiKeys", "playground", "logs", "docs", "notifications",
+      "activity", "deliveries", "branding", "apiKeys", "playground", "logs", "docs", 
     ];
     for (const section of sections) {
       expect(EN_TS).toContain(`${section}: {`);

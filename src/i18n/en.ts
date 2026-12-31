@@ -1792,7 +1792,6 @@ export const en = {
       errors: { eyebrow: "Errors", headline: "Understand error codes", description: "Browse the full error catalog with causes, fixes, and debugging guidance.", cta: "View visual guide", backToProduct: "Back to Errors" },
       groups: { eyebrow: "Groups", headline: "Organize contacts", description: "Create groups, add members, and use groups as broadcast audiences.", cta: "View visual guide", backToProduct: "Back to Groups" },
       groupsGroupDetail: { eyebrow: "Group Detail", headline: "Manage group members", description: "View, add, and remove group members, edit group settings, and understand membership.", cta: "View visual guide", backToProduct: "Back to Group" },
-      notifications: { eyebrow: "Notifications", headline: "Stay informed", description: "Understand account and system notifications.", cta: "View visual guide", backToProduct: "Back to Notifications" },
       settings: { eyebrow: "Settings", headline: "Manage your account", description: "Update your profile, security settings, and account preferences.", cta: "View visual guide", backToProduct: "Back to Settings" },
       docs: { eyebrow: "Docs", headline: "API documentation", description: "Full reference for the Nixify v1 API: endpoints, authentication, webhooks, rate limits, and error codes.", cta: "View visual guide", backToProduct: "Back to Docs" },
     },
