@@ -125,9 +125,9 @@ interface ErrorData {
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const RANGES = [
-  { value: "today", label: "Today" },
-  { value: "7d", label: "Last 7 Days" },
-  { value: "30d", label: "Last 30 Days" },
+  { value: "today", labelKey: "dashboard.analyticsDashboard.rangeToday" },
+  { value: "7d", labelKey: "dashboard.analyticsDashboard.range7d" },
+  { value: "30d", labelKey: "dashboard.analyticsDashboard.range30d" },
 ];
 
 export interface AnalyticsDashboardProps {
@@ -201,7 +201,7 @@ export function AnalyticsDashboard({
       }
       setOverview(await r.json());
     } catch {
-      toast({ title: "Failed to load overview", variant: "destructive" });
+      toast({ title: t("dashboard.analyticsDashboard.failedToLoadOverview"), variant: "destructive" });
     } finally {
       setOverviewLoading(false);
     }
@@ -227,7 +227,7 @@ export function AnalyticsDashboard({
       }
       setActivity(await r.json());
     } catch {
-      toast({ title: "Failed to load activity", variant: "destructive" });
+      toast({ title: t("dashboard.analyticsDashboard.failedToLoadActivity"), variant: "destructive" });
     } finally {
       setActLoading(false);
     }
@@ -259,7 +259,7 @@ export function AnalyticsDashboard({
       setDaily(d);
       setErrors(e);
     } catch {
-      toast({ title: "Failed to load reports", variant: "destructive" });
+      toast({ title: t("dashboard.analyticsDashboard.failedToLoadReports"), variant: "destructive" });
     } finally {
       setReportLoading(false);
     }
@@ -302,15 +302,15 @@ export function AnalyticsDashboard({
               size="sm"
               onClick={() => router.push(backHref)}
             >
-              <ArrowLeft className="mr-1 h-4 w-4" /> Back
+              <ArrowLeft className="mr-1 h-4 w-4" /> {t("dashboard.analyticsDashboard.back")}
             </Button>
             <div>
               <h1 className="flex items-center gap-2 text-2xl font-bold">
-                <BarChart3 className="h-6 w-6 text-emerald-600" /> Analytics
-                Dashboard
+                <BarChart3 className="h-6 w-6 text-emerald-600" />{" "}
+                {t("dashboard.analyticsDashboard.title")}
               </h1>
               <p className="text-sm text-muted-foreground">
-                OTP performance, activity monitoring & operational reports
+                {t("dashboard.analyticsDashboard.subtitle")}
               </p>
             </div>
           </div>
@@ -321,13 +321,13 @@ export function AnalyticsDashboard({
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="mb-6">
           <TabsTrigger value="overview">
-            <TrendingUp className="mr-1 h-4 w-4" /> Overview
+            <TrendingUp className="mr-1 h-4 w-4" /> {t("dashboard.analyticsDashboard.tabOverview")}
           </TabsTrigger>
           <TabsTrigger value="activity">
-            <Activity className="mr-1 h-4 w-4" /> Activity
+            <Activity className="mr-1 h-4 w-4" /> {t("dashboard.analyticsDashboard.tabActivity")}
           </TabsTrigger>
           <TabsTrigger value="reports">
-            <BarChart3 className="mr-1 h-4 w-4" /> Reports
+            <BarChart3 className="mr-1 h-4 w-4" /> {t("dashboard.analyticsDashboard.tabReports")}
           </TabsTrigger>
         </TabsList>
 
@@ -346,7 +346,7 @@ export function AnalyticsDashboard({
               <SelectContent>
                 {RANGES.map((r) => (
                   <SelectItem key={r.value} value={r.value}>
-                    {r.label}
+                    {t(r.labelKey)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -370,14 +370,14 @@ export function AnalyticsDashboard({
               loading={overviewLoading}
             />
             <KpiCard
-              label="Successful Verifications"
+              label={t("dashboard.analyticsDashboard.kpiSuccessful")}
               value={overview?.kpis.successfulVerifications}
               icon={<CheckCircle2 className="h-4 w-4" />}
               loading={overviewLoading}
               tone="emerald"
             />
             <KpiCard
-              label="Failed Verifications"
+              label={t("dashboard.analyticsDashboard.kpiFailed")}
               value={overview?.kpis.failedVerifications}
               icon={<XCircle className="h-4 w-4" />}
               loading={overviewLoading}
@@ -399,7 +399,7 @@ export function AnalyticsDashboard({
               }
             />
             <KpiCard
-              label="Avg Verification Time"
+              label={t("dashboard.analyticsDashboard.kpiAvgTime")}
               value={
                 overview && overview.kpis.avgVerificationMs != null
                   ? `${(overview.kpis.avgVerificationMs / 1000).toFixed(1)}s`
@@ -466,7 +466,7 @@ export function AnalyticsDashboard({
                         stroke="#059669"
                         strokeWidth={2}
                         fill="url(#actGrad)"
-                        name="Requests"
+                        name={t("dashboard.analyticsDashboard.legendRequests")}
                       />
                     </AreaChart>
                   </ResponsiveContainer>
@@ -551,12 +551,12 @@ export function AnalyticsDashboard({
                 ) : (
                   <>
                     <StatusRow
-                      label="API"
+                      label={t("dashboard.analyticsDashboard.statusApi")}
                       status={overview?.quickStatus.api ?? "operational"}
                       icon={<Server className="h-4 w-4" />}
                     />
                     <StatusRow
-                      label="SMTP"
+                      label={t("dashboard.analyticsDashboard.statusSmtp")}
                       status={overview?.quickStatus.smtp ?? "operational"}
                       icon={<Mail className="h-4 w-4" />}
                     />
@@ -603,7 +603,7 @@ export function AnalyticsDashboard({
                     <SelectContent>
                       {RANGES.map((r) => (
                         <SelectItem key={r.value} value={r.value}>
-                          {r.label}
+                          {t(r.labelKey)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -817,7 +817,7 @@ export function AnalyticsDashboard({
               <SelectContent>
                 {RANGES.map((r) => (
                   <SelectItem key={r.value} value={r.value}>
-                    {r.label}
+                    {t(r.labelKey)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -839,7 +839,7 @@ export function AnalyticsDashboard({
                 <Download className="h-5 w-5" /> CSV Export
               </CardTitle>
               <CardDescription>
-                Download raw data for external analysis
+                {t("dashboard.analyticsDashboard.downloadRawData")}
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-wrap gap-3">
@@ -850,7 +850,7 @@ export function AnalyticsDashboard({
                 toast={toast}
               />
               <CsvButton
-                label="Verification Results"
+                label={t("dashboard.analyticsDashboard.verificationResults")}
                 type="verifications"
                 range={reportRange}
                 toast={toast}
@@ -875,7 +875,7 @@ export function AnalyticsDashboard({
             <CardHeader>
               <CardTitle>{t("dashboard.common.dailyStatistics")}</CardTitle>
               <CardDescription>
-                Daily OTP request + verification breakdown
+                {t("dashboard.analyticsDashboard.dailyOtpRequests")}
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -888,16 +888,16 @@ export function AnalyticsDashboard({
                       <tr className="border-b text-left">
                         <th className="px-3 py-2 font-medium">{t("dashboard.common.date")}</th>
                         <th className="px-3 py-2 text-right font-medium">
-                          Requests
+                          {t("dashboard.analyticsDashboard.legendRequests")}
                         </th>
                         <th className="px-3 py-2 text-right font-medium">
-                          Verified
+                          {t("dashboard.analyticsDashboard.legendVerified")}
                         </th>
                         <th className="px-3 py-2 text-right font-medium">
-                          Failed
+                          {t("dashboard.analyticsDashboard.legendFailed")}
                         </th>
                         <th className="px-3 py-2 text-right font-medium">
-                          Expired
+                          {t("dashboard.analyticsDashboard.legendExpired")}
                         </th>
                       </tr>
                     </thead>
@@ -1188,6 +1188,7 @@ function CsvButton({
   range: string;
   toast: any;
 }) {
+  const t = useTranslations();
   const [loading, setLoading] = useState(false);
   async function download() {
     setLoading(true);
@@ -1196,7 +1197,7 @@ function CsvButton({
         `/api/admin/analytics/export?type=${type}&range=${range}`,
       );
       if (!r.ok) {
-        toast({ title: "Export failed", variant: "destructive" });
+        toast({ title: t("dashboard.analyticsDashboard.exportFailed"), variant: "destructive" });
         return;
       }
       const blob = await r.blob();
@@ -1208,16 +1209,16 @@ function CsvButton({
         `${type}.csv`;
       a.click();
       URL.revokeObjectURL(url);
-      toast({ title: "Export ready", description: label });
+      toast({ title: t("dashboard.analyticsDashboard.exportReady"), description: label });
     } catch {
-      toast({ title: "Export failed", variant: "destructive" });
+      toast({ title: t("dashboard.analyticsDashboard.exportFailed"), variant: "destructive" });
     } finally {
       setLoading(false);
     }
   }
   return (
     <Button variant="outline" size="sm" onClick={download} disabled={loading}>
-      <Download className="mr-2 h-4 w-4" /> {loading ? "Preparing…" : label}
+      <Download className="mr-2 h-4 w-4" /> {loading ? t("dashboard.analyticsDashboard.preparing") : label}
     </Button>
   );
 }

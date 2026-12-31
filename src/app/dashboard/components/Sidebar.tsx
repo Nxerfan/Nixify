@@ -189,7 +189,7 @@ export function Sidebar({ onNavigate }: SidebarProps) {
       </div>
 
       {/* Nav — grouped with labels */}
-      <nav className="mt-2 flex-1 overflow-y-auto px-3" aria-label="Sidebar navigation">
+      <nav className="mt-2 flex-1 overflow-y-auto px-3" aria-label={t("dashboard.nav.ariaLabel")}>
         {groups.map((group) => {
           const items = NAV_ITEMS.filter((i) => i.group === group);
           const labelKey = GROUP_LABEL_KEYS[group];

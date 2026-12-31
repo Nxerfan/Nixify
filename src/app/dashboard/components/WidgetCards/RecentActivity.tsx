@@ -3,6 +3,7 @@
 import { motion } from "framer-motion";
 import type { CSSProperties } from "react";
 import { Activity, UserPlus, LogIn, Mail, CheckCircle2, KeyRound } from "lucide-react";
+import { useTranslations } from "@/lib/i18n/LocaleProvider";
 import type { ActivityItem } from "@/hooks/useDashboardData";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
@@ -15,15 +16,13 @@ const TYPE_CONFIG: Record<ActivityItem["type"], { icon: React.ComponentType<{ cl
   password_reset: { icon: KeyRound, color: "#5eead4" },
 };
 
-function timeAgo(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
-}
+const TYPE_LABEL_KEYS: Record<ActivityItem["type"], string> = {
+  signup: "dashboard.widgets.recentActivity.typeSignup",
+  signin: "dashboard.widgets.recentActivity.typeSignin",
+  otp_sent: "dashboard.widgets.recentActivity.typeOtpSent",
+  otp_verified: "dashboard.widgets.recentActivity.typeOtpVerified",
+  password_reset: "dashboard.widgets.recentActivity.typePasswordReset",
+};
 
 interface RecentActivityProps {
   activities: ActivityItem[];
@@ -36,11 +35,22 @@ interface RecentActivityProps {
  */
 
 export function RecentActivity({ activities, loading }: RecentActivityProps) {
+  const t = useTranslations();
+
+  function timeAgo(iso: string): string {
+    const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+    if (mins < 1) return t("dashboard.widgets.recentActivity.justNow");
+    if (mins < 60) return t("dashboard.widgets.recentActivity.minutesAgo").replace("{min}", String(mins));
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return t("dashboard.widgets.recentActivity.hoursAgo").replace("{hours}", String(hrs));
+    return t("dashboard.widgets.recentActivity.daysAgo").replace("{days}", String(Math.floor(hrs / 24)));
+  }
+
   return (
     <div className="rounded-xl border border-border/60 bg-muted/40 p-5 backdrop-blur-xl">
       <div className="mb-4 flex items-center gap-2">
         <Activity className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-        <h3 className="text-sm font-medium text-foreground">Recent Activity</h3>
+        <h3 className="text-sm font-medium text-foreground">{t("dashboard.widgets.recentActivity.title")}</h3>
       </div>
 
       <div className="max-h-72 space-y-1 overflow-y-auto">
@@ -72,7 +82,7 @@ export function RecentActivity({ activities, loading }: RecentActivityProps) {
                   <cfg.icon className="h-3.5 w-3.5" style={{ color: cfg.color }} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm text-muted-foreground">{act.description}</p>
+                  <p className="truncate text-sm text-muted-foreground">{t(TYPE_LABEL_KEYS[act.type]) || act.description}</p>
                   <p className="truncate text-xs text-muted-foreground/50">{act.email}</p>
                 </div>
                 <span className="shrink-0 text-xs text-muted-foreground/50">{timeAgo(act.timestamp)}</span>
