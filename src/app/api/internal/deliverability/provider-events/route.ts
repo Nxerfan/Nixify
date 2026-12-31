@@ -36,7 +36,7 @@ export const dynamic = "force-dynamic";
  *     {
  *       "provider": "smtp" | <string>,          // 1..32 chars
  *       "providerEventId": "<unique id>",       // 1..191 chars — dedupe key
- *       "type": "delivered" | "deferred" | "bounce" | "complained" | "rejected",
+ *       "type": "delivered" | "deferred" | "bounced" | "complained" | "rejected",
  *       "bounceType": "hard" | "soft",          // required iff type=bounce
  *       "providerMessageId": "<id>",            // EITHER this or deliveryId
  *       "deliveryId": "<public uuid>",
@@ -96,7 +96,7 @@ function validateEvent(raw: unknown, index: number): ValidationOutcome {
     return {
       ok: false,
       error:
-        "event.type must be one of delivered, deferred, bounce, complained, rejected",
+        "event.type must be one of delivered, deferred, bounced, complained, rejected",
     };
   }
 

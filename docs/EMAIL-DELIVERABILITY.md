@@ -275,6 +275,6 @@ suppressions):**
    webhook bridge, cron poller) forwards normalized events; the tenant is
    resolved from the delivery row by `(provider, providerMessageId)` or the
    public delivery UUID. Batch up to 50 events; each event:
-   `{provider, providerEventId, type: delivered|deferred|bounce|complained|rejected, bounceType?: hard|soft, providerMessageId?|deliveryId?, occurredAt?, safeMetadata?}`.
+   `{provider, providerEventId, type: delivered|deferred|bounced|complained|rejected, bounceType?: hard|soft, providerMessageId?|deliveryId?, occurredAt?, safeMetadata?}`.
    Hard bounces and complaints create/refresh `SuppressionEntry` rows
    atomically with the event history (deduped by `(provider, providerEventId)`).
