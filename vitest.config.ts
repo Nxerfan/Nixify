@@ -13,8 +13,8 @@ export default defineConfig({
     env: {
       // Force DATABASE_URL from .env (Bun may cache a stale value)
       DATABASE_URL: result.parsed?.DATABASE_URL ?? process.env.DATABASE_URL ?? "",
-      OTP_PEPPER: result.parsed?.OTP_PEPPER ?? process.env.OTP_PEPPER ?? "test-pepper-32-bytes-hex-placeholder!!",
-      JWT_SECRET: result.parsed?.JWT_SECRET ?? process.env.JWT_SECRET ?? "test-jwt-secret-32-bytes-hex-placeholder!!",
+      OTP_PEPPER: result.parsed?.OTP_PEPPER ?? process.env.OTP_PEPPER ?? "vitest-local-otp-pepper-a1b2c3d4e5f6-not-for-production",
+      JWT_SECRET: result.parsed?.JWT_SECRET ?? process.env.JWT_SECRET ?? "vitest-local-jwt-secret-a1b2c3d4e5f6-not-for-production",
     },
   },
   resolve: {

@@ -1,4 +1,5 @@
 import { SignJWT, jwtVerify, type JWTPayload } from "jose";
+import { assertUsableSecret } from "@/lib/security/secret-strength";
 
 /**
  * JWT signing/verification using `jose` (edge-compatible, so the same module is
@@ -52,10 +53,17 @@ export interface IssuancePayload {
   sessionVersion: number;
 }
 
-/** @internal Exposed for tests that need to sign legacy/malformed tokens. */
+/**
+ * @internal Exposed for tests that need to sign legacy/malformed tokens.
+ *
+ * Fail-closed on insecure values (canonical `assertUsableSecret`): a missing,
+ * empty, known-placeholder (e.g. `.env.example` values, the repo's test
+ * default), or too-short (<16 chars) JWT_SECRET throws — never silently signs
+ * user sessions with a predictable secret. The error message NEVER includes
+ * the secret value.
+ */
 export function getSecret(): Uint8Array {
-  const secret = process.env.JWT_SECRET;
-  if (!secret) throw new Error("Missing required env var: JWT_SECRET");
+  const secret = assertUsableSecret("JWT_SECRET", process.env.JWT_SECRET);
   // Accept either a hex string or raw UTF-8. Hex is recommended (32 bytes).
   if (/^[0-9a-fA-F]+$/.test(secret) && secret.length % 2 === 0 && secret.length >= 32) {
     return Buffer.from(secret, "hex");
