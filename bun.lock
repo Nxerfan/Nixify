@@ -80,6 +80,8 @@
         "zustand": "^5.0.6",
       },
       "devDependencies": {
+        "@electric-sql/pglite": "^0.6.4",
+        "@electric-sql/pglite-socket": "^0.3.5",
         "@tailwindcss/postcss": "^4",
         "@testing-library/dom": "^10.4.2",
         "@testing-library/react": "^16.3.3",
@@ -239,6 +241,24 @@
     "@dnd-kit/sortable": ["@dnd-kit/sortable@10.0.0", "", { "dependencies": { "@dnd-kit/utilities": "^3.2.2", "tslib": "^2.0.0" }, "peerDependencies": { "@dnd-kit/core": "^6.3.0", "react": ">=16.8.0" } }, "sha512-+xqhmIIzvAYMGfBYYnbKuNicfSsk4RksY2XdmJhT+HAC01nix6fHCztU68jooFiMUB01Ky3F0FyOvhG/BZrWkg=="],
 
     "@dnd-kit/utilities": ["@dnd-kit/utilities@3.2.2", "", { "dependencies": { "tslib": "^2.0.0" }, "peerDependencies": { "react": ">=16.8.0" } }, "sha512-+MKAJEOfaBe5SmV6t34p80MMKhjvUz0vRrvVJbPT0WElzaOJ/1xs+D+KDv+tD/NE5ujfrChEcshd4fLn0wpiqg=="],
+
+    "@electric-sql/pglite": ["@electric-sql/pglite@0.6.4", "", {}, "sha512-iRuBmkwJ0/vjJ9YQDJC1kk5s1eZI+hiNE9bvLXF7FaO0nvLyYc31l4sek+oDmBkBYz8rJp/XK6gg3SnTdNs0vQ=="],
+
+    "@electric-sql/pglite-age": ["@electric-sql/pglite-age@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-MipiNjYS4FC5i/lxo5sl0eItjAw4h8/bBUYWm1DqUkEjtUsW4Jdd4YjPusjJ5HaEcuIcOatt7ZX6IpBw4bInQw=="],
+
+    "@electric-sql/pglite-pg_hashids": ["@electric-sql/pglite-pg_hashids@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-kvkRgWnJUa2sf+49EoRuWE2/UMtcVgnj1cSzDT3foLGU+06mnX8lW9xnyzXBPv6+sAFUGtULmsf9bXMVUy2n3Q=="],
+
+    "@electric-sql/pglite-pg_ivm": ["@electric-sql/pglite-pg_ivm@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-voGOcKhMAKhqkYxpRNpLrR/WNxcFn/76B5Y2uQkq40IRfrEjBu9jjv1OVikYCJ2JAmt1ynItFAdYLtKXELlZ+Q=="],
+
+    "@electric-sql/pglite-pg_textsearch": ["@electric-sql/pglite-pg_textsearch@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-R6IkXjErm5CueEHyg5ohDRGJPETgCptDzc9EWo69MA12FMIcRrBTcCzZ5LqTKq5NND9fRD9qdDrBVxNbluxf9A=="],
+
+    "@electric-sql/pglite-pg_uuidv7": ["@electric-sql/pglite-pg_uuidv7@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-hA4usW9v0UnRDXillwy/K+M91H2qrO9ofNpZZ/ieMHw3yTSfod7ezjSoPLEdvaQlg+B3J1dGb+6aCCSWJ7uJwg=="],
+
+    "@electric-sql/pglite-pgtap": ["@electric-sql/pglite-pgtap@0.1.4", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-SQD7K3LN7b3ELDsRKV9lBymrg0iMkfDs4gAXycoZeT8ndN2pSrXFzIFj3nrxlQhwPWEYjRj49LGMtyuWw6xHIA=="],
+
+    "@electric-sql/pglite-pgvector": ["@electric-sql/pglite-pgvector@0.2.0", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4" } }, "sha512-hxe3TALnZek72lDKIeCstM1PJ+/8Jv/rhRYwhO+P4hBJELJzBGqkbOipgZNxfGhEqu46uRHLl2dmVydl1xhLlQ=="],
+
+    "@electric-sql/pglite-socket": ["@electric-sql/pglite-socket@0.3.5", "", { "peerDependencies": { "@electric-sql/pglite": "0.6.4", "@electric-sql/pglite-age": "0.1.4", "@electric-sql/pglite-pg_hashids": "0.1.4", "@electric-sql/pglite-pg_ivm": "0.1.4", "@electric-sql/pglite-pg_textsearch": "0.1.4", "@electric-sql/pglite-pg_uuidv7": "0.1.4", "@electric-sql/pglite-pgtap": "0.1.4", "@electric-sql/pglite-pgvector": "0.2.0" }, "bin": { "pglite-server": "dist/scripts/server.js" } }, "sha512-gJqvTtBGqsrfXXbu/BTzooIbrGhny5uBJYXHQpR00fkTN6GMTy+gMxN70SkSBkJ79vwOM5Kq9RCIjsNLVTOzTg=="],
 
     "@eloqnt/config": ["@eloqnt/config@0.1.0", "", {}, "sha512-SLR6ZSHxu6XdZtmOz3xRmC3gsY/sCzqtLMD1gxbW2I3XXPBbupwL5RZbkLU/NcZm74AKZrIUPfz3CtEJfxUKqQ=="],
 
