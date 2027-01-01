@@ -133,6 +133,13 @@ function toVersionRow(v: {
   };
 }
 
+/**
+ * deep-audit M-Messaging-7 — per-template version retention: when a content
+ * edit creates a new version, the OLDEST versions beyond the newest
+ * TEMPLATE_VERSION_RETENTION are pruned (same transaction).
+ */
+export const TEMPLATE_VERSION_RETENTION = 50;
+
 // ---- Create (section 22) ---------------------------------------------------
 
 /**
@@ -280,21 +287,61 @@ export async function getVersion(
 
 // ---- List versions (section 24) -------------------------------------------
 
+/**
+ * deep-audit M-Messaging-7 — versions list page size (fixed at 20) and the
+ * maximum listable page. Previously listVersions did an unbounded findMany
+ * of EVERY version: a template edited daily grows by hundreds of versions a
+ * quarter, and every dashboard/API list call fetched them all.
+ */
+export const TEMPLATE_VERSIONS_PAGE_SIZE = 20;
+export const TEMPLATE_VERSIONS_MAX_PAGE = 50;
+
+export interface ListVersionsResult {
+  versions: TemplateVersionRow[];
+  /** Total version rows for the template (for pagination UI). */
+  total: number;
+  /** The (clamped) page that was returned. */
+  page: number;
+  pageSize: number;
+}
+
+/**
+ * List a template's immutable versions, newest first, ONE PAGE at a time.
+ *
+ * deep-audit M-Messaging-7 — `page` is clamped to [1, TEMPLATE_VERSIONS_MAX_PAGE]
+ * and the page size is fixed at TEMPLATE_VERSIONS_PAGE_SIZE (20). Returns
+ * null when the template is not owned by the user (no existence leakage).
+ */
 export async function listVersions(
   userId: number,
   templateId: number,
-): Promise<TemplateVersionRow[] | null> {
+  opts: { page?: number } = {},
+): Promise<ListVersionsResult | null> {
   const owned = await db.transactionalTemplate.findFirst({
     where: { id: templateId, userId },
     select: { id: true },
   });
   if (!owned) return null;
 
-  const versions = await db.transactionalTemplateVersion.findMany({
-    where: { templateId },
-    orderBy: { version: "desc" },
-  });
-  return versions.map(toVersionRow);
+  const page = Math.min(
+    TEMPLATE_VERSIONS_MAX_PAGE,
+    Math.max(1, opts.page ?? 1),
+  );
+  const [versions, total] = await Promise.all([
+    db.transactionalTemplateVersion.findMany({
+      where: { templateId },
+      orderBy: { version: "desc" },
+      skip: (page - 1) * TEMPLATE_VERSIONS_PAGE_SIZE,
+      take: TEMPLATE_VERSIONS_PAGE_SIZE,
+    }),
+    db.transactionalTemplateVersion.count({ where: { templateId } }),
+  ]);
+  return {
+    versions: versions.map(toVersionRow),
+    total,
+    page,
+    pageSize: TEMPLATE_VERSIONS_PAGE_SIZE,
+  };
 }
 
 // ---- Update (section 23) ---------------------------------------------------
@@ -396,6 +443,25 @@ export async function updateTemplate(
         variables,
       },
     });
+
+    // deep-audit M-Messaging-7 — retention cap: prune the OLDEST versions
+    // beyond the newest TEMPLATE_VERSION_RETENTION. Runs in the SAME
+    // transaction as the version creation, so a template can never grow an
+    // unbounded version history (a daily-edited template used to accumulate
+    // hundreds of rows that every send/list call then loaded). The current
+    // version is always the newest, so pruning only removes history.
+    const retained = await tx.transactionalTemplateVersion.findMany({
+      where: { templateId },
+      orderBy: { version: "desc" },
+      skip: TEMPLATE_VERSION_RETENTION - 1,
+      take: 1,
+      select: { version: true },
+    });
+    if (retained.length === 1) {
+      await tx.transactionalTemplateVersion.deleteMany({
+        where: { templateId, version: { lt: retained[0].version } },
+      });
+    }
 
     return { template: incremented, newVersion: newVersionRow };
   });

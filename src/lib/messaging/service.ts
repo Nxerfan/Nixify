@@ -21,7 +21,6 @@
  */
 import { db } from "@/lib/db";
 import {
-  getTemplate,
   getVersion,
   TemplateNotFoundError,
   validateVariableValues,
@@ -898,18 +897,72 @@ export async function sendTransactionalEmail(
 /**
  * Find a template by slug for a specific user. Tenant-scoped — returns null
  * if the template belongs to another user (no existence leakage).
+ *
+ * deep-audit M-Messaging-7 — the SEND path consumes ONLY `current` (the
+ * latest version; the explicit-historical-version path resolves through
+ * getVersion separately). This previously delegated to getTemplate(), which
+ * loaded EVERY version row of the template on EVERY send. Now exactly ONE
+ * version row is fetched (orderBy version desc, take 1) — the send path's
+ * per-send template cost no longer grows with the template's edit history.
  */
 async function getTemplateBySlug(
   userId: number,
   slug: string,
 ): Promise<TemplateDetail | null> {
-  // getTemplate takes an id; we need a slug lookup. Use a direct query.
   const t = await db.transactionalTemplate.findUnique({
     where: { userId_slug: { userId, slug } },
   });
   if (!t) return null;
-  // Reuse getTemplate to fetch the full detail (current version + history).
-  return getTemplate(userId, t.id);
+
+  // Fetch exactly the current version row (single-row query).
+  let currentRow = await db.transactionalTemplateVersion.findUnique({
+    where: { templateId_version: { templateId: t.id, version: t.currentVersion } },
+  });
+  if (!currentRow) {
+    // Integrity fallback (mirrors getTemplate): if the currentVersion row is
+    // somehow missing, use the newest existing version.
+    currentRow = await db.transactionalTemplateVersion.findFirst({
+      where: { templateId: t.id },
+      orderBy: { version: "desc" },
+      take: 1,
+    });
+  }
+  if (!currentRow) return null;
+
+  const current: TemplateVersionRow = {
+    id: currentRow.id,
+    templateId: currentRow.templateId,
+    version: currentRow.version,
+    subject: currentRow.subject,
+    html: currentRow.html,
+    text: currentRow.text,
+    variables: Array.isArray(currentRow.variables)
+      ? currentRow.variables.filter((x): x is string => typeof x === "string")
+      : [],
+    createdAt: currentRow.createdAt,
+  };
+
+  return {
+    id: t.id,
+    userId: t.userId,
+    name: t.name,
+    slug: t.slug,
+    description: t.description,
+    currentVersion: t.currentVersion,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    current,
+    // The send path never reads the version history — only the current
+    // version is exposed here (see the deep-audit note above).
+    versions: [
+      {
+        version: current.version,
+        createdAt: current.createdAt,
+        subject: current.subject,
+        variables: current.variables,
+      },
+    ],
+  };
 }
 
 /**

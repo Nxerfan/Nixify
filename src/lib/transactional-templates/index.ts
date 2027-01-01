@@ -19,11 +19,15 @@ export {
   deleteTemplate,
   TemplateValidationError,
   TemplateNotFoundError,
+  TEMPLATE_VERSIONS_PAGE_SIZE,
+  TEMPLATE_VERSIONS_MAX_PAGE,
+  TEMPLATE_VERSION_RETENTION,
   type TemplateRow,
   type TemplateVersionRow,
   type TemplateDetail,
   type CreateResult,
   type UpdateResult,
+  type ListVersionsResult,
 } from "./service";
 
 export {
