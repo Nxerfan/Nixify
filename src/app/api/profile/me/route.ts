@@ -25,6 +25,31 @@ export async function GET() {
     return apiError(ERROR_CODES.UNAUTHORIZED, "You must be logged in.", 401);
   }
 
+  // H16 (deep audit) — EXPIRY VISIBILITY: read the RAW plan state BEFORE the
+  // session's lazy downgrade erases it. The lazy downgrade (session.ts) sets
+  // plan → FREE and planExpiresAt → null once the term lapses, so the user
+  // could never SEE that their paid term ended — the settings page showed a
+  // hardcoded "Active" badge forever. The response now carries the truthful
+  // status: "free" (never paid), "active" (paid term live), "expired" (paid
+  // term lapsed — with the ORIGINAL expiry date).
+  let planStatus: "free" | "active" | "expired" = "free";
+  let planExpiresAt: string | null = null;
+  {
+    const raw = await db.user.findUnique({
+      where: { id: user.id },
+      select: { plan: true, planExpiresAt: true },
+    });
+    if (raw && raw.plan !== "FREE") {
+      if (raw.planExpiresAt && raw.planExpiresAt.getTime() <= Date.now()) {
+        planStatus = "expired";
+        planExpiresAt = raw.planExpiresAt.toISOString();
+      } else {
+        planStatus = "active";
+        planExpiresAt = raw.planExpiresAt?.toISOString() ?? null;
+      }
+    }
+  }
+
   // Load firstName/lastName separately with a graceful fallback. If the
   // columns don't exist yet (pending migration), Prisma throws P2021 — we
   // catch it and return null for both fields. Once the migration is applied,
@@ -55,6 +80,9 @@ export async function GET() {
       phoneNumber: user.phoneNumber,
       profileCompleted: user.profileCompleted,
       plan: user.plan,
+      // H16: truthful plan status + expiry (see above).
+      planStatus,
+      planExpiresAt,
     },
   });
 }

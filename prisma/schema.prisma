@@ -42,6 +42,15 @@ model User {
   // (getUserPlan + getAuthenticatedUser) downgrades to FREE past this date —
   // guarded so a concurrent legitimate plan change is never clobbered.
   planExpiresAt DateTime?
+  // H16 (deep audit): plan grant/revoke AUDIT TRAIL. Paid plans are granted
+  // manually by the operator (Bank Melli confirm, or an explicit admin
+  // grant) — the acting AdminUser.id, the reason, and the change time are
+  // persisted ON the User row so every plan mutation is accountable.
+  // ON DELETE SET NULL keeps the audit values when an admin row is removed.
+  planChangedByAdminId Int?
+  planChangeReason     String?
+  planChangedAt        DateTime?
+  planChangedBy        AdminUser? @relation("AdminUserPlanChanges", fields: [planChangedByAdminId], references: [id], onDelete: SetNull)
 
   // ---- Account lock (§9) ----
   lockedReason String? // "brute_force" | "admin" | null
@@ -324,6 +333,8 @@ model AdminUser {
   // the payment audit history.
   confirmedCardPayments CardPayment[] @relation("AdminUserConfirmedCardPayments")
   rejectedCardPayments  CardPayment[] @relation("AdminUserRejectedCardPayments")
+  // H16: plans granted/revoked by this admin (audit trail). ON DELETE SET NULL.
+  plansGranted User[] @relation("AdminUserPlanChanges")
 }
 
 /// OTP event log — the analytics data source. Every discrete OTP lifecycle
