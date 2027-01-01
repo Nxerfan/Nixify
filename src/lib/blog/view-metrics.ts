@@ -24,7 +24,7 @@
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/ratelimit";
 import { createHmac, createHash, timingSafeEqual } from "crypto";
-import { getArticle, getAllSlugs } from "@/lib/blog/content";
+import { getArticle, getAllSlugs, getArticles } from "@/lib/blog/content";
 
 /** Window for view dedup — a second view inside this window doesn't count. */
 const VIEW_DEDUP_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
@@ -172,13 +172,18 @@ export async function getMostViewedArticles(
 ): Promise<Array<{ slug: string; viewCount: number }>> {
   // Pre-filter canonical slugs BEFORE ranking so fabricated rows can't
   // displace real articles.
-  const canonicalSlugs = getAllSlugs();
-  if (canonicalSlugs.length === 0) return [];
+  // STRICT-RECHECK ITEM 30 — rank only the slugs THIS LOCALE EDITION can
+  // actually render: the locale's own articles plus the English fallbacks
+  // (getArticles(locale)). The old filter (getAllSlugs — every slug in ANY
+  // locale) let a fa-only slug appear in the EN Most Viewed list, whose link
+  // then had no EN edition to render.
+  const renderableSlugs = Array.from(new Set(getArticles(locale).map(a => a.slug)));
+  if (renderableSlugs.length === 0) return [];
 
   const grouped = await db.articleView.groupBy({
     by: ["slug"],
     where: {
-      slug: { in: canonicalSlugs },
+      slug: { in: renderableSlugs },
       // This edition's views + legacy rows (pre-locale-tracking).
       OR: [{ locale }, { locale: null }],
     },

@@ -1606,6 +1606,12 @@ source_broadcast: "Broadcast",
       commandPalette: {
         placeholder: "Type a command or search...",
         noResults: "No results found.",
+        // STRICT-RECHECK ITEM 26 — command labels (were hardcoded literals).
+        goDashboard: "Go to Dashboard",
+        goActivity: "View Activity",
+        goSettings: "Go to Settings",
+        sendTestOtp: "Send Test OTP",
+        exportData: "Export Data",
       },
       filter: "Filter",
       save: "Save",

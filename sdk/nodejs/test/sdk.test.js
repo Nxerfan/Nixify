@@ -398,6 +398,44 @@ describe("Nixify SDK", () => {
       expect(result.otp_request_id).toBe("otp-1");
     });
 
+    it("STRICT-RECHECK ITEM 30 — Retry-After >= 60s: NO in-call retry (the old code ignored long values and fell through to the aggressive 500ms backoff); the error surfaces retryAfterSeconds", async () => {
+      const { Nixify } = require("../index.js");
+      const responses = [
+        { status: 429, body: { error: { code: "rate_limited", message: "Too many requests" }, request_id: "r1" }, headers: { "Retry-After": "120", "X-Request-Id": "r1" } },
+        { status: 200, body: { otp_request_id: "never", request_id: "r2", message: "OTP sent", expires_at: "2026-01-01T00:00:00Z" }, headers: { "X-Request-Id": "r2" } },
+      ];
+      const mock = mockFetch(responses);
+      globalThis.fetch = mock;
+
+      const nixify = new Nixify("mg_live_mykey", { maxRetries: 2 });
+      let thrown = null;
+      try {
+        await nixify.otp.send({ email: "user@example.com" });
+      } catch (e) {
+        thrown = e;
+      }
+      // Exactly ONE call — the demanded wait is too long to retry in-call.
+      expect(mock.calls).toHaveLength(1);
+      expect(thrown).toBeTruthy();
+      expect(thrown.code).toBe("rate_limited");
+      expect(thrown.retryAfterSeconds).toBe(120);
+      expect(String(thrown.message)).toMatch(/120s wait/);
+    });
+
+    it("STRICT-RECHECK ITEM 30 — Retry-After < 60s: honored, retry proceeds", async () => {
+      const { Nixify } = require("../index.js");
+      const responses = [
+        { status: 429, body: { error: { code: "rate_limited", message: "Too many requests" }, request_id: "r1" }, headers: { "Retry-After": "0.001", "X-Request-Id": "r1" } },
+        { status: 200, body: { otp_request_id: "otp-1", request_id: "r2", message: "OTP sent", expires_at: "2026-01-01T00:00:00Z" }, headers: { "X-Request-Id": "r2" } },
+      ];
+      const mock = mockFetch(responses);
+      globalThis.fetch = mock;
+      const nixify = new Nixify("mg_live_mykey", { maxRetries: 2 });
+      const result = await nixify.otp.send({ email: "user@example.com" });
+      expect(mock.calls).toHaveLength(2);
+      expect(result.otp_request_id).toBe("otp-1");
+    });
+
     it("429 falls back to backoff when Retry-After is absent", async () => {
       const { Nixify } = require("../index.js");
       const responses = [

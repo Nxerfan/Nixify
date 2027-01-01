@@ -42,7 +42,7 @@
     "test:content": "vitest run src/lib/blog/blog.test.ts src/lib/i18n/server-locale.test.ts",
     "test:seo": "vitest run src/lib/seo/seo.test.ts",
     "test:polish": "vitest run src/lib/seo/polish.test.ts src/lib/seo/profile-behavior.test.ts src/lib/seo/api-contract.test.ts src/lib/seo/otp-correlation.test.ts src/lib/seo/phase-17-behavior.test.ts",
-    "test:security-invariants": "if [ -z \"$TEST_DATABASE_URL\" ]; then echo \"FAIL CLOSED: TEST_DATABASE_URL is required for Security Invariants Tests\" >&2; exit 1; fi; DATABASE_URL=\"$TEST_DATABASE_URL\" vitest run --no-fileParallelism --reporter=default --reporter=json --outputFile.json=/tmp/security-invariants-report.json src/lib/security/security.test.ts src/lib/entitlements/entitlements.test.ts src/lib/otp/regression.test.ts src/lib/entitlements/quota-independence.test.ts src/lib/ratelimit-concurrency.test.ts; node -e \"const r=require('/tmp/security-invariants-report.json');const skipped=(r.numPendingTests||0)+(r.numTodoTests||0);if(skipped>0){console.error('FAIL: '+skipped+' test(s) skipped — security invariants must RUN, not skip, when TEST_DATABASE_URL is set');process.exit(1)};console.log('security-invariants: 0 skipped (all '+r.numTotalTests+' tests executed)')\"",
+    "test:security-invariants": "if [ -z \"$TEST_DATABASE_URL\" ]; then echo \"FAIL CLOSED: TEST_DATABASE_URL is required for Security Invariants Tests\" >&2; exit 1; fi; DATABASE_URL=\"$TEST_DATABASE_URL\" vitest run --no-fileParallelism --reporter=default --reporter=json --outputFile.json=/tmp/security-invariants-report.json src/lib/security/security.test.ts src/lib/entitlements/entitlements.test.ts src/lib/otp/regression.test.ts src/lib/entitlements/quota-independence.test.ts src/lib/ratelimit-concurrency.test.ts && node -e \"const r=require('/tmp/security-invariants-report.json');const skipped=(r.numPendingTests||0)+(r.numTodoTests||0);if(skipped>0){console.error('FAIL: '+skipped+' test(s) skipped — security invariants must RUN, not skip, when TEST_DATABASE_URL is set');process.exit(1)};console.log('security-invariants: 0 skipped (all '+r.numTotalTests+' tests executed)')\"",
     "test:cli": "cd cli && vitest run"
   },
   "prisma": {
@@ -98,11 +98,11 @@
     "input-otp": "^1.4.2",
     "jose": "^6.2.3",
     "lucide-react": "^0.525.0",
-    "next": "^16.1.1",
+    "next": "^16.5.3",
     "next-auth": "^4.24.11",
     "next-intl": "^4.3.4",
     "next-themes": "^0.4.6",
-    "nodemailer": "^9.0.3",
+    "nodemailer": "^10.0.6",
     "prisma": "^6.11.1",
     "react": "^19.0.0",
     "react-day-picker": "^9.8.0",
@@ -113,15 +113,15 @@
     "react-syntax-highlighter": "^15.6.1",
     "recharts": "^2.15.4",
     "sanitize-html": "^2.13.0",
-    "sharp": "^0.34.3",
+    "sharp": "^0.35.6",
     "sonner": "^2.0.6",
     "tailwind-merge": "^3.3.1",
     "tailwindcss-animate": "^1.0.7",
     "uuid": "^11.1.0",
     "vaul": "^1.1.2",
-    "xlsx": "^0.18.5",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "z-ai-web-dev-sdk": "^0.0.18",
-    "zod": "^4.0.2",
+    "zod": "^4.6.7",
     "zustand": "^5.0.6"
   },
   "devDependencies": {
@@ -141,5 +141,13 @@
     "tw-animate-css": "^1.3.5",
     "typescript": "^5",
     "vitest": "^4.1.9"
+  },
+  "overrides": {
+    "deepmerge-ts": "^8.0.0",
+    "domutils": "^4.0.3",
+    "effect": "^3.22.1",
+    "js-yaml": "^4.3.3",
+    "source-map-js": "^1.2.2",
+    "zod": "^4.6.6"
   }
 }

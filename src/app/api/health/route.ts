@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { safeDbDiagnostic, safePrismaCode } from "@/lib/log-sanitizer";
 import { checkRedisHealth } from "@/lib/deployment/redis-health";
+import { checkSchemaCompatibility } from "@/lib/deployment/schema-health";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -67,6 +68,22 @@ export async function GET() {
     });
   }
 
+  // ---- Schema compatibility (CRITICAL for routing — STRICT-RECHECK ITEM 29)
+  // A reachable DB with a half-applied migration set is NOT a healthy app:
+  // every feature touching the missing structures fails while SELECT 1
+  // keeps passing. Unfinished _prisma_migrations rows → incompatible →
+  // HTTP 503 (non-200 for a degraded-but-alive database — the old contract
+  // returned 200 for EVERY degraded state, hiding it from monitors). A
+  // missing _prisma_migrations table (dev/test DB) is "unknown" and does
+  // NOT degrade health.
+  const schemaHealth = await checkSchemaCompatibility();
+  if (schemaHealth.status !== "unknown") {
+    services.schema = {
+      status: schemaHealth.status === "operational" ? "operational" : "degraded",
+      detail: schemaHealth.detail,
+    };
+  }
+
   // ---- SMTP (NON-critical — config-only check, no SMTP transaction) ----
   const smtpUser = process.env.SMTP_USER;
   const smtpPass = process.env.SMTP_PASS;
@@ -103,9 +120,15 @@ export async function GET() {
   // existing omission behavior — absent Redis does NOT degrade health).
 
   // ---- Overall status ----
-  // DB down → overall "down" (503). Redis/SMTP degraded → overall "degraded" (200).
+  // DB down → overall "down" (503). Redis/SMTP degraded → overall "degraded"
+  // (200 — documented non-critical degradation that must not pull the
+  // deployment out of rotation). SCHEMA incompatible → "degraded" but
+  // HTTP 503 (STRICT-RECHECK ITEM 29): a half-applied schema is a broken
+  // deployment for every feature it touches — monitors and load balancers
+  // must see a non-200, unlike the softer config-only degradations.
   const allDown = Object.values(services).some((s) => s.status === "down");
   const anyDegraded = Object.values(services).some((s) => s.status === "degraded");
+  const schemaIncompatible = services.schema?.status === "degraded";
   const overall = allDown ? "down" : anyDegraded ? "degraded" : "operational";
 
   return NextResponse.json(
@@ -115,6 +138,6 @@ export async function GET() {
       error: null,
       timestamp: new Date().toISOString(),
     },
-    { status: overall === "down" ? 503 : 200, headers: { "Cache-Control": "no-store" } },
+    { status: overall === "down" || schemaIncompatible ? 503 : 200, headers: { "Cache-Control": "no-store" } },
   );
 }

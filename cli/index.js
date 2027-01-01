@@ -42,6 +42,63 @@ const { randomUUID } = require("crypto");
 const VERSION = "nixify-cli v1.1.0";
 const DEFAULT_BASE_URL = "https://nixify.ir";
 
+/**
+ * STRICT-RECHECK ITEM 25 — validate a base URL BEFORE it is stored or used.
+ * The API key travels in the Authorization header on every request, so a
+ * plain-HTTP remote base URL would leak it. HTTP is allowed ONLY for local
+ * development loops (localhost / 127.0.0.1). Non-URLs are rejected.
+ */
+function validateBaseUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { ok: false, error: `Invalid URL: "${raw}"` };
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    return { ok: false, error: `Unsupported protocol ${u.protocol} — use https://` };
+  }
+  if (u.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) {
+    return { ok: false, error: "HTTP is only allowed for localhost (your API key would be sent in cleartext otherwise)." };
+  }
+  return { ok: true, url: u };
+}
+
+/**
+ * STRICT-RECHECK ITEM 25 — resolve the API key. NIXIFY_API_KEY (key never
+ * touches disk) takes precedence over the saved config.
+ */
+function resolveApiKey(cfg) {
+  const env = process.env.NIXIFY_API_KEY;
+  if (env && env.trim()) return env.trim();
+  return cfg && cfg.apiKey ? cfg.apiKey : null;
+}
+
+/**
+ * STRICT-RECHECK ITEM 25 — reject unknown --flags instead of silently
+ * swallowing them (a typo like --purpsoe used to be ignored).
+ */
+const COMMAND_FLAGS = {
+  "send-otp": ["--purpose", "--idempotency-key"],
+  "verify-otp": ["--purpose"],
+  "send-message": ["--var", "--idempotency-key"],
+};
+
+function assertNoUnknownFlags(command, args) {
+  const allowed = COMMAND_FLAGS[command] || [];
+  for (const a of args) {
+    if (a.startsWith("--")) {
+      const name = a.split("=")[0];
+      if (!allowed.includes(name)) {
+        process.stderr.write(`Unknown flag: ${name} (command: ${command})\n`);
+        process.stderr.write(`Run 'nixify help' for usage.\n`);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // NOTE: config paths are computed lazily via `getConfigDir()` / `getConfigFile()`
 // so tests can point HOME at a temp dir between tests. They honor
 // `process.env.HOME` at call-time, not at module-load time.
@@ -110,16 +167,22 @@ function resolveIdempotencyKey(explicitKey) {
  * Returns the parsed JSON body on success.
  */
 async function apiRequest(cfg, method, urlPath, body, opts = {}) {
-  if (!cfg || !cfg.apiKey) {
-    throw new Error("Not logged in. Run `nixify login <api-key>` or `nixify init` first.");
+  const apiKey = resolveApiKey(cfg);
+  if (!apiKey) {
+    throw new Error("Not logged in. Run `nixify login <api-key>` or `nixify init` first (or set NIXIFY_API_KEY).");
   }
-  const baseUrl = (cfg.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
+  const rawBase = (cfg && cfg.baseUrl) || DEFAULT_BASE_URL;
+  const baseCheck = validateBaseUrl(rawBase);
+  if (!baseCheck.ok) {
+    throw new Error(`Configured base URL is invalid: ${baseCheck.error} (configured: ${rawBase})`);
+  }
+  const baseUrl = rawBase.replace(/\/$/, "");
   const url = baseUrl + urlPath;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const headers = {
-      Authorization: `Bearer ${cfg.apiKey}`,
+      Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
       "User-Agent": "@nixify/cli/1.1.0",
     };
@@ -240,6 +303,11 @@ function cmdConfig(args) {
       process.stderr.write("Usage: nixify config set baseUrl <url>\n");
       return 1;
     }
+    const check = validateBaseUrl(url);
+    if (!check.ok) {
+      process.stderr.write(`Error: ${check.error}\n`);
+      return 1;
+    }
     const cfg = loadConfig() || { apiKey: null };
     cfg.baseUrl = url;
     saveConfig(cfg);
@@ -272,6 +340,7 @@ async function cmdSendOtp(args) {
     process.stderr.write("Usage: nixify send-otp <email> [--purpose signup|login|reset] [--idempotency-key <key>]\n");
     return 1;
   }
+  if (!assertNoUnknownFlags("send-otp", args)) return 1;
   const purpose = parsePurposeArg(args) || "signup";
   if (!VALID_PURPOSES.includes(purpose)) {
     process.stderr.write(`Invalid purpose: ${purpose}. Must be one of: signup, login, reset.\n`);
@@ -297,16 +366,19 @@ async function cmdVerifyOtp(args) {
     process.stderr.write("Usage: nixify verify-otp <email> <code> [--purpose signup|login|reset]\n");
     return 1;
   }
-  // --purpose is optional and defaults to signup server-side; it MUST be sent
-  // when the OTP was issued for login|reset, because verification matches
-  // (targetEmail, purpose).
-  const purpose = parsePurposeArg(args);
-  if (purpose && !VALID_PURPOSES.includes(purpose)) {
+  if (!assertNoUnknownFlags("verify-otp", args)) return 1;
+  // STRICT-RECHECK ITEM 25 — the purpose is sent EXPLICITLY (default signup,
+  // the same default as send-otp). Verification matches (targetEmail,
+  // purpose): sending it explicitly keeps the default deterministic on both
+  // ends instead of relying on the server-side implicit default, and a
+  // login/reset OTP verified WITHOUT --purpose now fails with an actionable
+  // hint instead of a bare not_found.
+  const purpose = parsePurposeArg(args) || "signup";
+  if (!VALID_PURPOSES.includes(purpose)) {
     process.stderr.write(`Invalid purpose: ${purpose}. Must be one of: signup, login, reset.\n`);
     return 1;
   }
-  const body = { email, code };
-  if (purpose) body.purpose = purpose;
+  const body = { email, code, purpose };
 
   const cfg = loadConfig();
   try {
@@ -326,6 +398,7 @@ async function cmdSendMessage(args) {
     process.stderr.write("Usage: nixify send-message <to> <template-slug> [--var key=value]... [--idempotency-key <key>]\n");
     return 1;
   }
+  if (!assertNoUnknownFlags("send-message", args)) return 1;
   let variables;
   try {
     variables = parseVarArgs(args.slice(2));
@@ -367,6 +440,13 @@ async function cmdInit() {
       }
       rl.question(`Base URL (default: ${DEFAULT_BASE_URL}): `, (baseUrlInput) => {
         const baseUrl = (baseUrlInput || "").trim() || DEFAULT_BASE_URL;
+        const check = validateBaseUrl(baseUrl);
+        if (!check.ok) {
+          rl.close();
+          process.stderr.write(`Error: ${check.error}\n`);
+          resolve(1);
+          return;
+        }
         rl.close();
         saveConfig({ apiKey: key, baseUrl });
         process.stdout.write("\nConfigured!\n");
@@ -483,6 +563,8 @@ module.exports = {
   getConfigDir,
   getConfigFile,
   resolveIdempotencyKey,
+  validateBaseUrl,
+  resolveApiKey,
   parsePurposeArg,
   parseIdempotencyKeyArg,
   parseVarArgs,

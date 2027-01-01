@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import type { Transporter, SendMailOptions } from "nodemailer";
 import type { SmtpAccountConfig, EmailService } from "@/lib/messaging/providers/service-types";
 import { loadSmtpConfig, assertSmtpConfig } from "@/lib/messaging/providers/service-types";
 
@@ -71,7 +72,7 @@ export interface MailSender {
  * compatibility alias is exported below.
  */
 export class SmtpMailTransport implements MailTransport, MailSender {
-  private transporter: nodemailer.Transporter;
+  private transporter: Transporter;
   private readonly config: SmtpAccountConfig;
 
   constructor(config?: SmtpAccountConfig) {
@@ -129,7 +130,7 @@ export class SmtpMailTransport implements MailTransport, MailSender {
       "Auto-Submitted": "auto-generated",
       "X-Auto-Response-Suppress": "All",
     };
-    const mailOptions: nodemailer.SendMailOptions = {
+    const mailOptions: SendMailOptions = {
       from: this.config.from,
       to: message.to,
       subject: message.subject,

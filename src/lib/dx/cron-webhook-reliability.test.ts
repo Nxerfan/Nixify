@@ -154,8 +154,11 @@ describe("webhook wire contract — source inspection of real files", () => {
   it("processOneJob signs at attempt time (not scheduling time)", () => {
     const src = read("src/lib/dx/webhooks.ts");
     const fn = src.split("async function processOneJob")[1]?.split("async function markJobFailedCAS")[0] ?? "";
-    // The fresh signature is generated from the current endpoint secret.
-    expect(fn).toMatch(/signWebhook\(endpoint\.secret/);
+    // The fresh signature is generated at attempt time from the endpoint's
+    // (decrypted, rotation-grace-aware — STRICT-RECHECK ITEM 24c/24e) signing
+    // secret resolved from CURRENT DB state, never the stale stored secret.
+    expect(fn).toMatch(/decryptWebhookSecret\(endpoint\.secret\)/);
+    expect(fn).toMatch(/signWebhook\(signingSecret/);
     // The scheduling-time stored signature (job.signature) is NOT passed to singleAttempt.
     // singleAttempt receives freshSignature, not job.signature.
     expect(fn).toMatch(/freshSignature/);

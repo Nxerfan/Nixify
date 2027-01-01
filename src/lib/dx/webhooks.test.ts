@@ -7,6 +7,7 @@ import {
   scheduleTestDelivery,
   scheduleReplayDelivery,
   processWebhookQueue,
+  rotateWebhookEndpointSecret,
   classifyFetchError,
   signWebhook,
   verifyWebhookSignature,
@@ -32,7 +33,7 @@ vi.mock("@/lib/dx/ssrf", async (importOriginal) => {
   };
 });
 
-import { pinnedWebhookFetch } from "@/lib/dx/ssrf";
+import { pinnedWebhookFetch, type PinnedFetchInit } from "@/lib/dx/ssrf";
 
 /**
  * Phase 7 Webhook system — DB integration tests.
@@ -927,6 +928,172 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
 
     it("endpointMatchesEvent: non-matching subscription → false", () => {
       expect(endpointMatchesEvent("otp.sent", "nixify.event.received")).toBe(false);
+    });
+  });
+
+  // ====================================================================
+  // SECTION: STRICT-RECHECK ITEM 24 — retries, guards, rotation grace, at-rest
+  // ====================================================================
+
+  describe("STRICT-RECHECK ITEM 24 — webhook retry / guard / rotation regressions", () => {
+    it("24a. FREE plan → ZERO retries: a failed delivery is TERMINAL, never re-queued", async () => {
+      await db.user.update({ where: { id: userA }, data: { plan: "FREE" } });
+      try {
+        const ep = await createEndpoint({ userId: userA, events: "*" });
+        await scheduleUserWebhookDeliveries(userA, makeEvent());
+        let attemptCount = 0;
+        vi.mocked(pinnedWebhookFetch).mockImplementation(async () => {
+          attemptCount++;
+          return { ok: false, status: 500, error: null };
+        });
+        await processWebhookQueue();
+        expect(attemptCount).toBe(1); // exactly ONE attempt — no retries
+        const job = await db.webhookQueue.findFirstOrThrow({ where: { endpointId: ep.id } });
+        expect(job.maxRetries).toBe(0); // FREE quota honored as ZERO (was `0 || 3` → 3)
+        expect(job.status).toBe("failed"); // terminal
+        const delivery = await db.webhookDelivery.findFirstOrThrow({ where: { endpointId: ep.id } });
+        expect(delivery.status).toBe("failed");
+      } finally {
+        await db.user.update({ where: { id: userA }, data: { plan: "PRO" } });
+      }
+    });
+
+    it("24a. plan-resolution failure fails CLOSED (0 retries), never a silent default of 3", async () => {
+      const engine = await import("@/lib/entitlements/engine");
+      const spy = vi.spyOn(engine, "getUserPlan").mockRejectedValue(new Error("plan resolution failed"));
+      try {
+        const ep = await createEndpoint({ userId: userA, events: "*" });
+        await scheduleUserWebhookDeliveries(userA, makeEvent());
+        let attemptCount = 0;
+        vi.mocked(pinnedWebhookFetch).mockImplementation(async () => {
+          attemptCount++;
+          return { ok: false, status: 500, error: null };
+        });
+        await processWebhookQueue();
+        expect(attemptCount).toBe(1);
+        const job = await db.webhookQueue.findFirstOrThrow({ where: { endpointId: ep.id } });
+        expect(job.maxRetries).toBe(0); // fail-closed — NOT the old open default of 3
+        expect(job.status).toBe("failed");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("24b. TEST delivery to a DEACTIVATED endpoint is refused", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" });
+      await db.webhookEndpoint.update({ where: { id: ep.id }, data: { isActive: false } });
+      await expect(scheduleTestDelivery(ep.id, userA)).rejects.toThrow("endpoint_missing");
+    });
+
+    it("24b. REPLAY for a DEACTIVATED endpoint is refused", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" });
+      await scheduleUserWebhookDeliveries(userA, makeEvent());
+      const d = await db.webhookDelivery.findFirstOrThrow({ where: { endpointId: ep.id } });
+      await db.webhookEndpoint.update({ where: { id: ep.id }, data: { isActive: false } });
+      await expect(scheduleReplayDelivery(d.deliveryId, userA)).rejects.toThrow("endpoint_inactive");
+    });
+
+    it("24c+24e. rotation grace: pre-rotation queue job keeps the OLD-secret signature; secrets stored encrypted at rest", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" }); // legacy plaintext secret
+      const oldSecret = ep.secret;
+      await scheduleUserWebhookDeliveries(userA, makeEvent());
+
+      const { newSecret } = await rotateWebhookEndpointSecret(ep.id);
+      expect(newSecret).not.toBe(oldSecret);
+
+      // At rest: both the new and the previous secret are AES-256-GCM envelopes.
+      const stored = await db.webhookEndpoint.findUniqueOrThrow({ where: { id: ep.id } });
+      expect(stored.secret.startsWith("wenc:v1:")).toBe(true);
+      expect(stored.secret).not.toContain(newSecret);
+      expect(stored.previousSecret!.startsWith("wenc:v1:")).toBe(true);
+      expect(stored.previousSecret!).not.toContain(oldSecret);
+      expect(stored.secretRotatedAt).not.toBeNull();
+
+      // The pre-rotation pending job (scheduled BEFORE the rotation, inside
+      // the grace window) delivers with a signature the OLD secret verifies.
+      let sentSig: string | null = null;
+      let sentBody = "";
+      vi.mocked(pinnedWebhookFetch).mockImplementation(async (_u: string, init?: PinnedFetchInit) => {
+        sentSig = ((init?.headers as Record<string, string>) || {})["Nixify-Signature"] ?? null;
+        sentBody = (init?.body as string) ?? "";
+        return { ok: true, status: 200, error: null };
+      });
+      await processWebhookQueue();
+      expect(sentSig).toBeTruthy();
+      expect(verifyWebhookSignature(oldSecret, sentBody, sentSig!)).toBe(true);
+      expect(verifyWebhookSignature(newSecret, sentBody, sentSig!)).toBe(false);
+    });
+
+    it("24c. after the grace window lapses, the current secret signs (no stale-secret forever)", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" });
+      const oldSecret = ep.secret;
+      await scheduleUserWebhookDeliveries(userA, makeEvent());
+      const { newSecret } = await rotateWebhookEndpointSecret(ep.id);
+      // Age the rotation beyond the 24h grace.
+      await db.webhookEndpoint.update({
+        where: { id: ep.id },
+        data: { secretRotatedAt: new Date(Date.now() - 25 * 60 * 60 * 1000) },
+      });
+      let sentSig: string | null = null;
+      let sentBody = "";
+      vi.mocked(pinnedWebhookFetch).mockImplementation(async (_u: string, init?: PinnedFetchInit) => {
+        sentSig = ((init?.headers as Record<string, string>) || {})["Nixify-Signature"] ?? null;
+        sentBody = (init?.body as string) ?? "";
+        return { ok: true, status: 200, error: null };
+      });
+      await processWebhookQueue();
+      expect(verifyWebhookSignature(newSecret, sentBody, sentSig!)).toBe(true);
+      expect(verifyWebhookSignature(oldSecret, sentBody, sentSig!)).toBe(false);
+    });
+
+    it("24c. a job scheduled AFTER the rotation signs with the CURRENT secret immediately", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" });
+      const { newSecret } = await rotateWebhookEndpointSecret(ep.id);
+      await scheduleUserWebhookDeliveries(userA, makeEvent()); // scheduled AFTER rotation
+      let sentSig: string | null = null;
+      let sentBody = "";
+      vi.mocked(pinnedWebhookFetch).mockImplementation(async (_u: string, init?: PinnedFetchInit) => {
+        sentSig = ((init?.headers as Record<string, string>) || {})["Nixify-Signature"] ?? null;
+        sentBody = (init?.body as string) ?? "";
+        return { ok: true, status: 200, error: null };
+      });
+      await processWebhookQueue();
+      expect(verifyWebhookSignature(newSecret, sentBody, sentSig!)).toBe(true);
+    });
+
+    it("28. WebhookQueue.deliveryId is DB-ENFORCED (FK): a queue row with a bogus deliveryId is rejected", async () => {
+      const ep = await createEndpoint({ userId: userA, events: "*" });
+      await expect(
+        db.webhookQueue.create({
+          data: {
+            endpointId: ep.id,
+            deliveryId: 987654321, // nonexistent delivery
+            payload: "{}",
+            signature: "t=1,v1=deadbeef",
+            eventType: "otp.sent",
+            attempts: 0,
+            maxRetries: 3,
+            nextRetryAt: new Date(),
+            status: "pending",
+          },
+        }),
+      ).rejects.toMatchObject({ code: "P2003" }); // FK violation
+    });
+
+    it("24e. encrypt/decrypt round trip + legacy plaintext passthrough", async () => {
+      const { encryptWebhookSecret, decryptWebhookSecret, isEncryptedWebhookSecret } =
+        await import("@/lib/dx/webhook-secret-crypto");
+      const secret = "mg_whs_test_" + "a".repeat(40);
+      const enc = encryptWebhookSecret(secret);
+      expect(enc.startsWith("wenc:v1:")).toBe(true);
+      expect(enc).not.toContain(secret);
+      expect(decryptWebhookSecret(enc)).toBe(secret);
+      expect(decryptWebhookSecret(secret)).toBe(secret); // legacy plaintext passes through
+      expect(isEncryptedWebhookSecret(enc)).toBe(true);
+      expect(isEncryptedWebhookSecret(secret)).toBe(false);
+      // Tampered envelope fails LOUD (auth tag), never a silent wrong key.
+      const tampered = enc.slice(0, -4) + "AAAA";
+      expect(() => decryptWebhookSecret(tampered)).toThrow();
     });
   });
 });

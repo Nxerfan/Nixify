@@ -118,8 +118,13 @@ export async function countUserResources(
       });
 
     case "webhook_endpoints":
+      // STRICT-RECHECK ITEM 24d — capacity counts ACTIVE endpoints only:
+      // DELETE soft-deletes (isActive=false) and frees capacity. This now
+      // matches the dashboard's documented capacity contract; before, the
+      // admin path counted soft-deleted endpoints while the dashboard path
+      // did not (two different capacities for the same limit).
       return tx.webhookEndpoint.count({
-        where: { userId },
+        where: { userId, isActive: true },
       });
 
     case "email_templates":

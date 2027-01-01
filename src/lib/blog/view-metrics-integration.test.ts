@@ -198,3 +198,31 @@ describe.skipIf(!RUN_BLOG_TESTS)("Article View Metrics DB Integration", () => {
   });
 
 });
+
+// ─── STRICT-RECHECK ITEM 30 — Most Viewed is locale-renderable ───────────────
+
+describe.skipIf(!RUN_BLOG_TESTS)("STRICT-RECHECK ITEM 30 — Most Viewed ranking contains only locale-renderable slugs", () => {
+  it("every EN-ranked slug renders in the EN edition (fa-only slugs can never leak in)", async () => {
+    const { getArticles } = await import("@/lib/blog/content");
+    const enRenderable = new Set(getArticles("en").map(a => a.slug));
+    const faRenderable = new Set(getArticles("fa").map(a => a.slug));
+    for (const slug of enRenderable) {
+      await recordArticleView({ slug, ip: "203.0.113.30", locale: "en" });
+    }
+    for (const slug of faRenderable) {
+      await recordArticleView({ slug, ip: "203.0.113.31", locale: "fa" });
+    }
+    const ranked = await getMostViewedArticles(10, "en");
+    expect(ranked.length).toBeGreaterThan(0);
+    for (const r of ranked) {
+      expect(enRenderable.has(r.slug)).toBe(true);
+    }
+    // And the fa ranking ⊆ fa-renderable set (non-empty: views were recorded).
+    const rankedFa = await getMostViewedArticles(10, "fa");
+    expect(rankedFa.length).toBeGreaterThan(0);
+    for (const r of rankedFa) {
+      expect(faRenderable.has(r.slug)).toBe(true);
+    }
+  });
+});
+

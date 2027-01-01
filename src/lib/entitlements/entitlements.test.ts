@@ -182,4 +182,130 @@ describe("Entitlement Integration Tests", () => {
       expect(FEATURE_LIMITS.brand_kit.PRO.ratePerMin).toBe(5);
     });
   });
+
+  // ─── STRICT-RECHECK ITEM 24d — capacity race (concurrency-safe create) ───
+
+  describe("Webhook endpoint capacity race (STRICT-RECHECK ITEM 24d)", () => {
+    it("concurrent creates at the quota boundary → exactly ONE succeeds (row-lock serialization)", async () => {
+      const { createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
+      const email = `ent-race-${Date.now()}@example.com`;
+      const u = await db.user.create({
+        data: {
+          email,
+          passwordHash: await hashPassword("testpass123"),
+          emailVerified: true,
+          plan: "PRO",
+        },
+      });
+      try {
+        // PRO webhook_endpoints quota = 3. Fill to 2 with ACTIVE endpoints,
+        // then race 2 concurrent creates — only ONE may win.
+        for (let i = 0; i < 2; i++) {
+          await db.webhookEndpoint.create({
+            data: {
+              userId: u.id,
+              url: "https://example.com/hook",
+              events: "otp.sent",
+              secret: "race-test-secret",
+              isActive: true,
+            },
+          });
+        }
+        const create = () =>
+          createResourceWithCapacity(
+            u.id,
+            FEATURE_KEYS.WEBHOOK_ENDPOINTS,
+            (tx) =>
+              tx.webhookEndpoint.create({
+                data: {
+                  userId: u.id,
+                  url: "https://example.com/hook-race",
+                  events: "otp.sent",
+                  secret: "race-test-secret",
+                  isActive: true,
+                },
+              }),
+          );
+        const results = await Promise.allSettled([create(), create()]);
+        const won = results.filter((r) => r.status === "fulfilled");
+        const lost = results.filter((r) => r.status === "rejected");
+        expect(won).toHaveLength(1);
+        expect(lost).toHaveLength(1);
+        expect((lost[0] as PromiseRejectedResult).reason.reason).toBe("quota_exhausted");
+        // DB state: exactly quota (3) ACTIVE endpoints — the count-then-create
+        // race (two concurrent reads of 2 → two creates → 4) is impossible.
+        expect(
+          await db.webhookEndpoint.count({ where: { userId: u.id, isActive: true } }),
+        ).toBe(3);
+      } finally {
+        await db.webhookEndpoint.deleteMany({ where: { userId: u.id } });
+        await db.user.delete({ where: { id: u.id } });
+      }
+    });
+
+    it("soft-deleted (isActive=false) endpoints do NOT consume capacity", async () => {
+      const email = `ent-soft-${Date.now()}@example.com`;
+      const u = await db.user.create({
+        data: {
+          email,
+          passwordHash: await hashPassword("testpass123"),
+          emailVerified: true,
+          plan: "PRO",
+        },
+      });
+      try {
+        for (let i = 0; i < 3; i++) {
+          await db.webhookEndpoint.create({
+            data: {
+              userId: u.id,
+              url: "https://example.com/hook",
+              events: "otp.sent",
+              secret: "soft-test-secret",
+              isActive: i < 2, // third is soft-deleted
+            },
+          });
+        }
+        // 2 ACTIVE + 1 soft-deleted: capacity sees 2, one more create fits.
+        const { createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
+        const created = await createResourceWithCapacity(
+          u.id,
+          FEATURE_KEYS.WEBHOOK_ENDPOINTS,
+          (tx) =>
+            tx.webhookEndpoint.create({
+              data: {
+                userId: u.id,
+                url: "https://example.com/hook-3",
+                events: "otp.sent",
+                secret: "soft-test-secret",
+                isActive: true,
+              },
+            }),
+        );
+        expect(created).toBeTruthy();
+        expect(
+          await db.webhookEndpoint.count({ where: { userId: u.id, isActive: true } }),
+        ).toBe(3); // at quota now
+        // A fourth would be rejected.
+        await expect(
+          createResourceWithCapacity(
+            u.id,
+            FEATURE_KEYS.WEBHOOK_ENDPOINTS,
+            (tx) =>
+              tx.webhookEndpoint.create({
+                data: {
+                  userId: u.id,
+                  url: "https://example.com/hook-4",
+                  events: "otp.sent",
+                  secret: "soft-test-secret",
+                  isActive: true,
+                },
+              }),
+          ),
+        ).rejects.toMatchObject({ reason: "quota_exhausted" });
+      } finally {
+        await db.webhookEndpoint.deleteMany({ where: { userId: u.id } });
+        await db.user.delete({ where: { id: u.id } });
+      }
+    });
+  });
 });

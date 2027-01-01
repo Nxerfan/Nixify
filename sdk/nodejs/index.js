@@ -215,12 +215,26 @@ class Nixify {
       this._log({ method, path, status: res.status, durationMs, attempt, requestId, error: errorObj, willRetry: shouldRetry });
       if (shouldRetry) {
         lastError = errorObj;
-        // Honor Retry-After for 429s (seconds, or HTTP-date not supported —
-        // we only honor integer-seconds values, clamped to a sane bound).
+        // Honor Retry-After for 429s (seconds only — HTTP-date not supported).
+        // STRICT-RECHECK ITEM 30 — a Retry-After of 60s or more means the
+        // server is demanding a wait longer than any in-call retry should
+        // block for. The old code IGNORED such values and fell through to the
+        // aggressive 500ms fallback backoff — hammering a rate-limited server
+        // that just said "wait a minute". Now: >= 60s → do NOT retry; surface
+        // the demanded wait on the error so callers can schedule properly.
         const retryAfter = res.headers.get("Retry-After");
         if (retryAfter) {
           const retryMs = parseInt(retryAfter, 10) * 1000;
-          if (!isNaN(retryMs) && retryMs >= 0 && retryMs < 60_000) {
+          if (!isNaN(retryMs) && retryMs >= 0) {
+            if (retryMs >= 60_000) {
+              const waitSeconds = parseInt(retryAfter, 10);
+              const longWait = new NixifyError(
+                `Rate limited — server demands a ${waitSeconds}s wait; not retrying in-call`,
+                { code: "rate_limited", status: 429, requestId: requestId || null },
+              );
+              longWait.retryAfterSeconds = waitSeconds;
+              throw longWait;
+            }
             await sleep(retryMs);
             continue;
           }

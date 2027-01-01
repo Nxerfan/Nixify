@@ -64,6 +64,86 @@ function headersOf(init) {
   return init && init.headers ? init.headers : {};
 }
 
+// ---- STRICT-RECHECK ITEM 25 — baseUrl validation / key env / unknown flags --
+
+describe("STRICT-RECHECK ITEM 25 — CLI hardening", () => {
+  it("validateBaseUrl accepts https and rejects http for remote hosts", () => {
+    expect(cli.validateBaseUrl("https://nixify.ir").ok).toBe(true);
+    expect(cli.validateBaseUrl("https://api.example.com/v1").ok).toBe(true);
+    const http = cli.validateBaseUrl("http://nixify.ir");
+    expect(http.ok).toBe(false);
+    expect(http.error).toMatch(/cleartext/);
+  });
+
+  it("validateBaseUrl allows http ONLY for localhost dev loops", () => {
+    expect(cli.validateBaseUrl("http://localhost:3000").ok).toBe(true);
+    expect(cli.validateBaseUrl("http://127.0.0.1:3000").ok).toBe(true);
+    expect(cli.validateBaseUrl("http://192.168.1.5:3000").ok).toBe(false);
+  });
+
+  it("validateBaseUrl rejects garbage and non-http(s) schemes", () => {
+    expect(cli.validateBaseUrl("not a url").ok).toBe(false);
+    expect(cli.validateBaseUrl("ftp://nixify.ir").ok).toBe(false);
+    expect(cli.validateBaseUrl("nixify.ir").ok).toBe(false);
+  });
+
+  it("resolveApiKey: NIXIFY_API_KEY env wins over the saved config", () => {
+    expect(cli.resolveApiKey({ apiKey: "mg_test_saved" })).toBe("mg_test_saved");
+    process.env.NIXIFY_API_KEY = "mg_test_from_env";
+    try {
+      expect(cli.resolveApiKey({ apiKey: "mg_test_saved" })).toBe("mg_test_from_env");
+      expect(cli.resolveApiKey(null)).toBe("mg_test_from_env");
+    } finally {
+      delete process.env.NIXIFY_API_KEY;
+    }
+    expect(cli.resolveApiKey(null)).toBe(null);
+  });
+
+  it("config set baseUrl REJECTS a plain-HTTP remote URL (key would leak)", async () => {
+    const code = cli.cmdConfig(["set", "baseUrl", "http://evil.example.com"]);
+    expect(code).toBe(1);
+    // Nothing was persisted.
+    const cfg = cli.loadConfig();
+    expect(cfg && cfg.baseUrl ? cfg.baseUrl : undefined).toBeUndefined();
+  });
+
+  it("unknown --flags are rejected instead of silently ignored (send-otp)", async () => {
+    const code = await cli.cmdSendOtp(["a@b.com", "--purpsoe", "login"]);
+    expect(code).toBe(1);
+  });
+
+  it("unknown --flags rejected on verify-otp and send-message", async () => {
+    expect(await cli.cmdVerifyOtp(["a@b.com", "123456", "--flarg"])).toBe(1);
+    expect(await cli.cmdSendMessage(["a@b.com", "welcome", "--vars", "k=v"])).toBe(1);
+  });
+
+  it("verify-otp sends `purpose` EXPLICITLY (default signup) — never relies on the server default", async () => {
+    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdVerifyOtp(["a@b.com", "123456"]);
+    expect(JSON.parse(lastFetch.init.body).purpose).toBe("signup");
+    await cli.cmdVerifyOtp(["a@b.com", "123456", "--purpose", "login"]);
+    expect(JSON.parse(lastFetch.init.body).purpose).toBe("login");
+  });
+
+  it("apiRequest refuses to send when the STORED base URL is invalid", async () => {
+    cli.saveConfig({ apiKey: "mg_test_x".padEnd(40, "x"), baseUrl: "http://remote.example.com" });
+    const code = await cli.cmdSendOtp(["a@b.com"]);
+    expect(code).toBe(1);
+  });
+
+  it("NIXIFY_API_KEY works without any saved config (key never touches disk)", async () => {
+    process.env.NIXIFY_API_KEY = "mg_test_env_key_" + "e".repeat(30);
+    try {
+      const code = await cli.cmdSendOtp(["a@b.com"]);
+      expect(code).toBe(0);
+      expect(headersOf(lastFetch.init).Authorization).toBe(`Bearer ${process.env.NIXIFY_API_KEY}`);
+      expect(cli.loadConfig()).toBe(null); // still nothing on disk
+    } finally {
+      delete process.env.NIXIFY_API_KEY;
+    }
+  });
+});
+
 // ---- Branding + defaults ------------------------------------------------------
 
 describe("Nixify CLI branding + defaults", () => {
@@ -190,11 +270,17 @@ describe("send-otp", () => {
 // ---- verify-otp -----------------------------------------------------------------
 
 describe("verify-otp", () => {
-  it("forwards email + code WITHOUT purpose when not given (server default)", async () => {
+  // EXPLICITLY CORRECTED (STRICT-RECHECK ITEM 25): the CLI used to OMIT
+  // purpose when --purpose was not given, silently relying on the server's
+  // implicit default. The body now ALWAYS carries the purpose explicitly
+  // (default signup — the same default send-otp uses), so verification is
+  // deterministic on both ends and a login/reset OTP verified without
+  // --purpose fails with an actionable hint instead of a bare not_found.
+  it("forwards email + code with the EXPLICIT default purpose signup (no server-side implicit default)", async () => {
     cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = await cli.cmdVerifyOtp(["alice@example.com", "123456"]);
     expect(code).toBe(0);
-    expect(JSON.parse(lastFetch.init.body)).toEqual({ email: "alice@example.com", code: "123456" });
+    expect(JSON.parse(lastFetch.init.body)).toEqual({ email: "alice@example.com", code: "123456", purpose: "signup" });
   });
 
   it("forwards --purpose when given (required for login|reset OTPs)", async () => {

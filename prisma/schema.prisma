@@ -385,7 +385,16 @@ model WebhookEndpoint {
   userId    Int? // owner; null = system/admin-managed endpoint
   user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
   url       String
-  secret    String // HMAC signing secret (shown once at creation)
+  // STRICT-RECHECK ITEM 24e — the signing secret is stored ENCRYPTED AT REST
+  // (AES-256-GCM envelope, src/lib/dx/webhook-secret-crypto.ts). Legacy
+  // plaintext rows are read through the same decrypt helper (passthrough)
+  // and are re-encrypted on the next rotation.
+  secret    String // HMAC signing secret — AES-256-GCM envelope at rest (shown once at creation)
+  // STRICT-RECHECK ITEM 24c — rotation grace: the previous secret (encrypted
+  // at rest) + rotation timestamp. Queue jobs scheduled before the rotation
+  // keep the old-secret signature for WEBHOOK_SECRET_ROTATION_GRACE_MS.
+  previousSecret String?
+  secretRotatedAt DateTime?
   events    String // comma-separated event types: "otp.sent,otp.verified"
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
@@ -429,6 +438,8 @@ model WebhookDelivery {
   @@index([endpointId, createdAt])
   @@index([status])
   @@index([dedupeKey])
+  // Backrelation for the queue's delivery FK (STRICT-RECHECK ITEM 28).
+  queueJobs  WebhookQueue[]
 }
 
 /// Request log — every v1 API call gets a row for the live request-log viewer.
@@ -534,7 +545,12 @@ model WebhookQueue {
   id          Int             @id @default(autoincrement())
   endpointId  Int
   endpoint    WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
-  deliveryId  Int // links to WebhookDelivery for audit
+  // STRICT-RECHECK ITEM 28 — the audit link to WebhookDelivery is now
+  // DB-ENFORCED (FK + CASCADE). It was a bare Int before: deleting a
+  // delivery left queue rows pointing at nothing. Orphan rows are cleaned
+  // by migration 20261238000000_webhook_queue_delivery_fk.
+  deliveryId  Int
+  delivery    WebhookDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
   payload     String // JSON string
   signature   String // HMAC-SHA256
   eventType   String // "nixify.event.received", "otp.sent", etc.

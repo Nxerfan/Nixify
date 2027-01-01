@@ -169,36 +169,51 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Capacity check: count ACTIVE endpoints owned by this user, compare to
-  // plan quota. Soft-deleted (isActive=false) endpoints don't count.
-  const limits = FEATURE_LIMITS[FEATURE_KEYS.WEBHOOK_ENDPOINTS][access.plan];
-  if (limits && limits.quota !== Infinity) {
-    const activeCount = await db.webhookEndpoint.count({
-      where: { userId: user.id, isActive: true },
-    });
-    if (activeCount >= limits.quota) {
-      return NextResponse.json(
-        { error: { code: "quota_exhausted", message: `Webhook endpoint limit reached (${limits.quota} on ${access.plan}). Disable an existing endpoint or upgrade.` } },
-        { status: 402 },
-      );
-    }
-  }
-
-  // Normalize events: dedupe + comma-join (storage format matches
-  // endpointMatchesEvent() expectations in src/lib/dx/webhooks.ts).
+  // STRICT-RECHECK ITEM 24d — CAPACITY RACE. The previous count-then-create
+  // ran OUTSIDE any transaction: two concurrent POSTs both read the same
+  // count and both created, over-admitting past the plan quota. All capacity
+  // enforcement now goes through createResourceWithCapacity — ONE
+  // transaction with a User-row FOR UPDATE lock serializing concurrent
+  // capacity checks (the same concurrency-safe path the admin route uses).
+  // Capacity counts ACTIVE endpoints: soft-deleted (isActive=false)
+  // endpoints don't count (countUserResources), matching DELETE's
+  // soft-delete contract.
   const eventsStr = Array.from(new Set(body.events)).join(",");
   const secret = generateWebhookSecret();
+  // STRICT-RECHECK ITEM 24e — the secret is ENCRYPTED AT REST (AES-256-GCM
+  // envelope). The PLAINTEXT secret is returned exactly ONCE, in this
+  // response, and never stored in plaintext.
+  const { encryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  const { createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
 
-  const created = await db.webhookEndpoint.create({
-    data: {
-      userId: user.id,
-      url: body.url,
-      events: eventsStr,
-      secret,
-      isActive: true,
-      createdBy: `user:${user.id}`,
-    },
-  });
+  let created;
+  try {
+    created = await createResourceWithCapacity(
+      user.id,
+      FEATURE_KEYS.WEBHOOK_ENDPOINTS,
+      async (tx) =>
+        tx.webhookEndpoint.create({
+          data: {
+            userId: user.id,
+            url: body.url,
+            events: eventsStr,
+            secret: encryptWebhookSecret(secret),
+            isActive: true,
+            createdBy: `user:${user.id}`,
+          },
+        }),
+    );
+  } catch (e: any) {
+    const reason = e?.reason === "not_available_on_plan" ? "not_available_on_plan" : "quota_exhausted";
+    const message =
+      reason === "not_available_on_plan"
+        ? "Webhook endpoints are not available on your plan. Upgrade to PRO."
+        : `Webhook endpoint limit reached (${FEATURE_LIMITS[FEATURE_KEYS.WEBHOOK_ENDPOINTS][access.plan].quota} on ${access.plan}). Disable an existing endpoint or upgrade.`;
+    return NextResponse.json(
+      { error: { code: reason, message } },
+      { status: 402 },
+    );
+  }
 
   return NextResponse.json(
     {

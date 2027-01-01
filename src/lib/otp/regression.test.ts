@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import type { Locale } from "@/lib/i18n/locales";
 import { issueOtp, consumeOtp } from "@/lib/otp/verifier";
 import { hashOtpCode, decideOtp, OTP_MAX_ATTEMPTS, OTP_TTL_MS } from "@/lib/otp/generator";
+import { RATE_LIMITS } from "@/lib/ratelimit";
 import type { MailTransport } from "@/lib/mail/transport";
 
 /**
@@ -35,9 +36,14 @@ const PURPOSE = "signup" as const;
 function fakeTransport(): MailTransport & { lastCode: string | null } {
   const holder: { lastCode: string | null } = { lastCode: null };
   return Object.assign(holder, {
-    async send({ to, html }: { to: string; subject: string; text: string; html: string }) {
-      // Extract the 6-digit code from the HTML body for the test to read.
-      const match = html.match(/\b(\d{6})\b/);
+    async send({ to, text }: { to: string; subject: string; text: string; html: string }) {
+      // Extract the 6-digit code from the PLAIN-TEXT body for the test to
+      // read. (Extracting from the HTML was unreliable: the branded HTML
+      // template carries the emerald accent color `#059669` in its inline
+      // styles, and the first 6-digit run in the HTML was that COLOR, not
+      // the code — every verify silently compared the wrong "code".) The
+      // text body contains exactly one 6-digit run: the code itself.
+      const match = text.match(/\b(\d{6})\b/);
       // We only care about the most recent send to this address.
       if (to === TARGET_EMAIL) holder.lastCode = match ? match[1] : null;
       return { messageId: "test-message-id" };
@@ -67,12 +73,28 @@ beforeEach(async () => {
   await db.otpCode.deleteMany({
     where: { OR: [{ targetEmail: TARGET_EMAIL }, { environment: "development" }] },
   });
+  // Also wipe this address's rate-limit buckets. consumeOtp enforces
+  // 5 verifies/min PER EMAIL — this suite deliberately fires many legitimate
+  // verifies (single-use, concurrent, boundary) against ONE address, so
+  // without wiping, later tests get rate-limited `not_found` outcomes that
+  // have nothing to do with the behavior under test. (This cross-test
+  // pollution is exactly why these tests never passed — the CI job's `;`
+  // chain masked them.)
+  await db.rateLimitBucket.deleteMany({
+    where: { key: { startsWith: `otp_verify_min:${TARGET_EMAIL}` } },
+  });
+  await db.rateLimitBucket.deleteMany({
+    where: { key: { contains: `:${TARGET_EMAIL}` } },
+  });
 });
 
 afterAll(async () => {
   if (!dbAvailable) return;
   await db.otpCode.deleteMany({
     where: { OR: [{ targetEmail: TARGET_EMAIL }, { environment: "development" }] },
+  });
+  await db.rateLimitBucket.deleteMany({
+    where: { key: { contains: `:${TARGET_EMAIL}` } },
   });
   await db.$disconnect();
 });
@@ -253,7 +275,12 @@ describe("OTP regression: already-used (atomic single-use)", () => {
     });
     const code = transport.lastCode!;
 
-    const N = 8;
+    // N is capped at the product's per-email verify rate limit
+    // (RATE_LIMITS.OTP_VERIFY_PER_MIN, 5/min): consumeOtp rate-limits every
+    // verify, so more racers than the limit would return rate-limited
+    // `not_found` outcomes unrelated to the atomicity under test (this test
+    // wipes the bucket first, so exactly N verifies fit the window).
+    const N = RATE_LIMITS.OTP_VERIFY_PER_MIN;
     const results = await Promise.all(
       Array.from({ length: N }, () =>
         consumeOtp({

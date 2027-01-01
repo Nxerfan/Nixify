@@ -75,6 +75,9 @@ vi.mock("@/lib/dx/webhooks", () => ({
   generateWebhookSecret: vi.fn(),
   scheduleTestDelivery: vi.fn(),
   scheduleReplayDelivery: vi.fn(),
+  // STRICT-RECHECK ITEM 24c — the rotate route delegates to this helper
+  // (grace-preserving, at-rest-encrypted rotation).
+  rotateWebhookEndpointSecret: vi.fn(),
 }));
 
 // Mock the DB with granular per-table stubs. Each test sets return values.
@@ -102,6 +105,17 @@ vi.mock("@/lib/db", () => ({
       findFirst: vi.fn(),
       count: vi.fn(),
     },
+    // STRICT-RECHECK ITEM 24d — the dashboard create path now goes through
+    // createResourceWithCapacity: db.$transaction with a User-row FOR
+    // UPDATE lock, a plan read, and the create inside the SAME transaction.
+    // Unit-test double: run the transaction callback with the mocked db
+    // itself as the transaction client.
+    user: {
+      findUnique: vi.fn(),
+      update: vi.fn(),
+    },
+    $executeRaw: vi.fn(),
+    $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   },
 }));
 
@@ -129,6 +143,7 @@ const {
   generateWebhookSecret,
   scheduleTestDelivery,
   scheduleReplayDelivery,
+  rotateWebhookEndpointSecret,
 } = await import("@/lib/dx/webhooks");
 const { db } = await import("@/lib/db");
 
@@ -162,6 +177,9 @@ function setupHappyPath(userId = 1) {
   vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" } as any);
   vi.mocked(validateWebhookDestination).mockResolvedValue({ ok: true });
   vi.mocked(generateWebhookSecret).mockReturnValue("mg_whsec_generated_secret_value");
+  // Item 24d — plan read inside the capacity transaction.
+  vi.mocked(db.user.findUnique).mockResolvedValue({ plan: "PRO" } as any);
+  vi.mocked(db.$executeRaw).mockResolvedValue(0);
 }
 
 function fakeEndpointRow(id: number, userId: number) {
@@ -450,10 +468,13 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
     }));
     const data = await res.json();
     expect(data.secret).toBe("mg_whsec_fresh_secret_xyz");
-    // The persisted record must store the secret — but only the response
-    // exposes it. Subsequent GET detail must NOT.
+    // STRICT-RECHECK ITEM 24e — the persisted record stores the AES-256-GCM
+    // ENVELOPE, never the plaintext (the plaintext is returned exactly once,
+    // above). The old assertion encoded the plaintext-at-rest defect.
     const createCall = vi.mocked(db.webhookEndpoint.create).mock.calls[0];
-    expect(createCall?.[0]?.data).toMatchObject({ secret: "mg_whsec_fresh_secret_xyz" });
+    const storedSecret = (createCall?.[0]?.data as Record<string, unknown>)?.secret;
+    expect(storedSecret).not.toBe("mg_whsec_fresh_secret_xyz"); // NEVER plaintext at rest
+    expect(String(storedSecret)).toMatch(/^wenc:v1:/); // encrypted envelope
   });
 
   it("GET /webhooks (list) does NOT expose secrets", async () => {
@@ -494,9 +515,12 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
   // ---- rotate-secret: returns new secret once ----------------------------
 
   it("POST /webhooks/:id/rotate-secret returns a new secret ONCE", async () => {
-    vi.mocked(generateWebhookSecret).mockReturnValue("mg_whsec_rotated_new_secret");
+    // STRICT-RECHECK ITEM 24c — the route delegates to the grace-preserving,
+    // at-rest-encrypting helper; its DB persistence (previousSecret kept,
+    // secretRotatedAt set, envelope stored) is regression-covered in the
+    // DB-gated webhooks suite (src/lib/dx/webhooks.test.ts).
     vi.mocked(db.webhookEndpoint.findFirst).mockResolvedValue({ id: 1 } as any);
-    vi.mocked(db.webhookEndpoint.update).mockResolvedValue(fakeEndpointRow(1, 1) as any);
+    vi.mocked(rotateWebhookEndpointSecret).mockResolvedValue({ newSecret: "mg_whsec_rotated_new_secret" });
     const res = await rotateSecretPOST(
       mockReq("/api/dashboard/webhooks/1/rotate-secret", { method: "POST" }),
       { params: mockParams("1") },
@@ -504,9 +528,13 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
     const data = await res.json();
     expect(res.status).toBe(200);
     expect(data.secret).toBe("mg_whsec_rotated_new_secret");
-    // The persisted record must store the new secret.
-    const updateCall = vi.mocked(db.webhookEndpoint.update).mock.calls[0];
-    expect(updateCall?.[0]?.data).toMatchObject({ secret: "mg_whsec_rotated_new_secret" });
+    // Rotation is tenant-checked, then delegated with the endpoint id.
+    expect(db.webhookEndpoint.findFirst).toHaveBeenCalledWith({
+      where: { id: 1, userId: 1 },
+      select: { id: true },
+    });
+    expect(rotateWebhookEndpointSecret).toHaveBeenCalledWith(1);
+    expect(rotateWebhookEndpointSecret).toHaveBeenCalledTimes(1);
   });
 
   // ---- test delivery: scheduleTestDelivery called with correct userId ----
