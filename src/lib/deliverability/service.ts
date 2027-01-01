@@ -99,6 +99,9 @@ export type DeliveryStatus = (typeof DELIVERY_STATUSES)[keyof typeof DELIVERY_ST
 export const DELIVERY_SOURCES = {
   BROADCAST: "broadcast",
   TRANSACTIONAL: "transactional",
+  // M-DOTP-3: OTP authentication mail is recorded in the SAME delivery
+  // state machine (observability + provider events + suppression flows).
+  OTP: "otp",
 } as const;
 export type DeliverySourceType = (typeof DELIVERY_SOURCES)[keyof typeof DELIVERY_SOURCES];
 
@@ -546,6 +549,19 @@ export async function acquireDelivery(opts: CreateDeliveryInput): Promise<Create
         currentStatus: DELIVERY_STATUSES.QUEUED,
         lastErrorCode: null,
         provider: opts.provider,
+        // M-DOTP-1 (deep audit): a re-armed row is a NEW attempt — every
+        // provider identity from the PREVIOUS attempt must be cleared, or
+        // (a) the new attempt's webhook events resolve to this row by the
+        // STALE providerMessageId and mutate it for the wrong attempt, and
+        // (b) a null-messageId new attempt leaves the old id visible.
+        providerMessageId: null,
+        lastProviderEventAt: null,
+        acceptedAt: null,
+        deliveredAt: null,
+        bouncedAt: null,
+        complainedAt: null,
+        rejectedAt: null,
+        failedAt: null,
       },
     });
     if (rearm.count === 1) {
@@ -590,6 +606,16 @@ export async function acquireDelivery(opts: CreateDeliveryInput): Promise<Create
             currentStatus: DELIVERY_STATUSES.QUEUED,
             lastErrorCode: null,
             provider: opts.provider,
+            // M-DOTP-1: clear stale provider identities (see the primary
+            // re-arm path above).
+            providerMessageId: null,
+            lastProviderEventAt: null,
+            acceptedAt: null,
+            deliveredAt: null,
+            bouncedAt: null,
+            complainedAt: null,
+            rejectedAt: null,
+            failedAt: null,
           },
         });
         if (rearm.count === 1) {
@@ -663,7 +689,9 @@ export async function updateDeliveryAfterProviderSend(
       },
       data: {
         currentStatus: DELIVERY_STATUSES.PROVIDER_ACCEPTED,
-        providerMessageId: result.messageId ?? undefined,
+        // M-DOTP-1: write NULL explicitly when the provider returned no id —
+        // `undefined` would leave a previous attempt's stale id in place.
+        providerMessageId: result.messageId ?? null,
         acceptedAt: now,
       },
     });
@@ -1059,6 +1087,44 @@ export async function ingestProviderEvent(opts: IngestProviderEventInput): Promi
     }
     throw err;
   }
+}
+
+
+/**
+ * M-DOTP-2 (deep audit) — durable recovery for crashed `queued` deliveries.
+ *
+ * A process can die between acquireDelivery() and the provider call /
+ * updateDeliveryAfterProviderSend(). Nothing else sweeps EmailDelivery rows:
+ * the broadcast recovery paths cover OTHER tables, so a crashed queued
+ * delivery row stayed `queued` forever — worse, acquireDelivery's P2002 path
+ * rethrows for a stuck-queued row, so a legitimate later re-send of the same
+ * message crashed into the orphaned row and every retry failed.
+ *
+ * Policy: a `queued` row older than RECOVER_QUEUED_AFTER_MS is provably not
+ * in flight (no provider call takes 10 minutes) — finalize it as `failed`
+ * with errorCode `recovered_stale_queued`. It is NOT re-queued blindly: the
+ * messaging layer's bounded re-claim machinery owns retries, and a truthful
+ * terminal `failed` lets it make an informed re-attempt decision.
+ *
+ * CAS: only `queued` rows whose updatedAt is older than the cutoff are
+ * touched, so an in-flight attempt is never disturbed.
+ */
+export const RECOVER_QUEUED_AFTER_MS = 10 * 60 * 1000;
+
+export async function recoverStaleQueuedDeliveries(): Promise<number> {
+  const cutoff = new Date(Date.now() - RECOVER_QUEUED_AFTER_MS);
+  const res = await db.emailDelivery.updateMany({
+    where: {
+      currentStatus: DELIVERY_STATUSES.QUEUED,
+      updatedAt: { lt: cutoff },
+    },
+    data: {
+      currentStatus: DELIVERY_STATUSES.FAILED,
+      failedAt: new Date(),
+      lastErrorCode: "recovered_stale_queued",
+    },
+  });
+  return res.count;
 }
 
 /**

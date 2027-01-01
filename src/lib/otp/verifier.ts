@@ -169,12 +169,19 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
   // block OTP — authentication mail is critical (password resets, login) and
   // a marketing unsubscribe must never lock the user out of their account.
   // Only the complaint signal (a legal stop) is enforced here.
-  if (userId) {
-    const complaint = await db.suppressionEntry.findFirst({
-      where: { userId, email, reason: "complaint", active: true },
-      select: { id: true },
-    });
-    if (complaint) {
+  //
+  // M-DOTP-3 (deep audit): the old lookup was (a) skipped entirely for
+  // userId-less sends (signup/login OTP — the most exposed surface), and
+  // (b) tenant-scoped, so a complaint recorded by ANOTHER tenant on the
+  // shared sending domain did not block OTP. The gate is now EMAIL-scoped
+  // and tenant-agnostic (cross-tenant complaints count — the same rationale
+  // the messaging path applies for the shared From domain).
+  {
+    const { getCrossTenantDeliverabilitySuppression } = await import(
+      "@/lib/consent/service"
+    );
+    const cross = await getCrossTenantDeliverabilitySuppression(email);
+    if (cross === "complaint") {
       throw new Error("recipient_complained");
     }
   }
@@ -258,8 +265,50 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
     userId: userId ?? null,
   });
 
+  // M-DOTP-3 (deep audit): record this OTP send in the delivery state
+  // machine (sourceType 'otp', sourceId = the OTP requestId) so OTP
+  // bounces/complaints flow through the SAME provider-event + suppression
+  // machinery as broadcast/transactional mail. Best-effort: an OTP must
+  // still be deliverable even if delivery-row bookkeeping fails.
+  let otpDelivery: { id: number; deliveryId: string } | null = null;
+  if (userId) {
+    // Ownerless (signup) OTP sends have no tenant row to own a delivery —
+    // they stay observable via OtpEvent rows.
+    try {
+      const { createDelivery, DELIVERY_SOURCES } = await import(
+        "@/lib/deliverability/service"
+      );
+      otpDelivery = await createDelivery({
+        userId,
+        sourceType: DELIVERY_SOURCES.OTP,
+        sourceId: created.requestId,
+        provider: "smtp",
+      });
+    } catch {
+      otpDelivery = null;
+    }
+  }
+
   try {
-    await transport.send({ to: email, subject, text, html });
+    const sent = await transport.send({ to: email, subject, text, html });
+    if (otpDelivery) {
+      try {
+        const { updateDeliveryAfterProviderSend } = await import(
+          "@/lib/deliverability/service"
+        );
+        await updateDeliveryAfterProviderSend(
+          userId as number, // narrowed: otpDelivery only exists for owned sends
+          otpDelivery.id,
+          {
+            accepted: true,
+            messageId: sent?.messageId ?? null,
+            responseClassification: "accepted",
+          },
+        );
+      } catch {
+        // Bookkeeping only — the OTP WAS sent.
+      }
+    }
     await logOtpEvent({
       requestId: created.requestId,
       email,
@@ -270,6 +319,18 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
       userId: userId ?? null,
     });
   } catch (sendErr) {
+    if (otpDelivery) {
+      try {
+        const { markDeliveryFailed } = await import("@/lib/deliverability/service");
+        await markDeliveryFailed(
+          userId as number, // narrowed: otpDelivery only exists for owned sends
+          otpDelivery.id,
+          classifyOtpSendError(sendErr),
+        );
+      } catch {
+        // Bookkeeping only — the original transport error is rethrown below.
+      }
+    }
     await logOtpEvent({
       requestId: created.requestId,
       email,

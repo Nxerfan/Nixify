@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { claimJobs, recoverStaleLocks, failJob, type QueuedJob } from "@/lib/automation";
 import { processOtpVerifiedJob } from "@/lib/automation";
 import { verifyCronSecret } from "@/lib/security/cron-auth";
+import { recoverStaleQueuedDeliveries } from "@/lib/deliverability/service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,6 +27,11 @@ export async function POST(req: Request) {
 
   // ---- Recover stale locks first ----
   const recovered = await recoverStaleLocks();
+
+  // ---- M-DOTP-2: finalize crashed queued EmailDelivery rows (durable
+  // recovery — a `queued` row older than the 10-minute bound is provably
+  // not in flight; the messaging layer's re-claim machinery owns retries). ----
+  const recoveredQueuedDeliveries = await recoverStaleQueuedDeliveries().catch(() => 0);
 
   // ---- Claim + process a bounded batch ----
   const jobs = await claimJobs(10);
@@ -64,6 +70,7 @@ export async function POST(req: Request) {
   return NextResponse.json({
     success: true,
     recovered_stale: recovered,
+    recovered_stale_queued_deliveries: recoveredQueuedDeliveries,
     processed: results.length,
     results,
   });

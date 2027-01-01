@@ -1267,6 +1267,9 @@ model EmailDelivery {
   id                            Int                  @id @default(autoincrement())
   deliveryId                    String               @unique @default(uuid())
   userId                        Int
+  // 'transactional' | 'broadcast' | 'otp' (CHECK-constrained; the 'otp'
+  // value records OTP sends in the delivery state machine — deep-audit
+  // M-DOTP-3).
   sourceType                    String
   sourceId                      String?
   emailMessageId                String?

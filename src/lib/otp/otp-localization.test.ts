@@ -276,9 +276,9 @@ describe.skipIf(!RUN)("OTP production-path locale integration (Phase 13)", () =>
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -513,9 +513,9 @@ describe.skipIf(!RUN)("OTP BrandKit + EmailTheme preservation (Phase 13)", () =>
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -729,9 +729,9 @@ describe.skipIf(!RUN)("OTP purpose + resend production-path tests (Phase 13)", (
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -886,9 +886,9 @@ describe.skipIf(!RUN)("Account-deletion email never looks like sign-in (BLOCKER 
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -1139,3 +1139,135 @@ describe.skipIf(!RUN)("Account-deletion email never looks like sign-in (BLOCKER 
 
 // ─── Import db for afterAll cleanup ──────────────────────────────────────
 import { db } from "@/lib/db";
+
+// ─── M-DOTP-3 (deep audit): OTP in the delivery state machine --------------
+//
+// OTP sends are recorded as EmailDelivery rows (sourceType 'otp') so OTP
+// bounces/complaints flow through the SAME provider-event + suppression
+// machinery as broadcast/transactional mail, and the complaint gate is
+// EMAIL-scoped (cross-tenant complaints on the shared sending domain block
+// OTP too — the old lookup was tenant-scoped AND skipped ownerless sends).
+
+describe.skipIf(!RUN)("OTP delivery-state-machine integration (M-DOTP-3)", () => {
+  const testUserIds: number[] = [];
+
+  function makeTestTransport(opts: { fail?: boolean } = {}) {
+    const calls: MailMessage[] = [];
+    const transport = {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
+        if (opts.fail) {
+          throw Object.assign(new Error("550 5.1.1 User unknown"), {
+            code: "EENVELOPE",
+            responseCode: 550,
+          });
+        }
+        calls.push(msg);
+        return { messageId: "test-" + (calls.length + 1), accepted: [String(msg.to ?? "").toLowerCase()], rejected: [] };
+      },
+    };
+    return { transport, calls };
+  }
+
+  async function makeUser(prefix: string): Promise<number> {
+    const { hashPassword } = await import("@/lib/auth/password");
+    const user = await db.user.create({
+      data: {
+        email: `otp-dotp3-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "FREE",
+        preferredLocale: "en",
+      },
+    });
+    testUserIds.push(user.id);
+    return user.id;
+  }
+
+  afterAll(async () => {
+    if (testUserIds.length > 0) {
+      await db.emailDeliveryEvent.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.emailDelivery.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.otpCode.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.otpEvent.deleteMany({ where: { userId: { in: testUserIds } } }).catch(() => {});
+      await db.usageTracking.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.suppressionEvent.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.suppressionEntry.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.user.deleteMany({ where: { id: { in: testUserIds } } });
+    }
+    await db.$disconnect();
+  });
+
+  it("M-DOTP-3: an owned OTP send records an EmailDelivery row (sourceType 'otp') and advances it to provider_accepted", async () => {
+    const userId = await makeUser("row");
+    const { transport } = makeTestTransport();
+    const email = `otp-dotp3-row-${Date.now()}@example.com`;
+
+    const result = await issueOtp({
+      email, purpose: "login", userId, locale: "en",
+      transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    const row = await db.emailDelivery.findFirst({
+      where: { userId, sourceType: "otp", sourceId: result.requestId },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.currentStatus).toBe("provider_accepted");
+    expect(row!.providerMessageId).toBeTruthy();
+    expect(row!.acceptedAt).not.toBeNull();
+    // The row is still delivered-to-state-machine observable even though OTP
+    // is authentication mail (never gated by marketing suppression).
+  });
+
+  it("M-DOTP-3: an OTP transport failure is recorded on the delivery row (failed, safe classification)", async () => {
+    const userId = await makeUser("fail");
+    const { transport } = makeTestTransport({ fail: true });
+    const email = `otp-dotp3-fail-${Date.now()}@example.com`;
+
+    await expect(
+      issueOtp({
+        email, purpose: "login", userId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow();
+
+    const row = await db.emailDelivery.findFirst({
+      where: { userId, sourceType: "otp" },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.currentStatus).toBe("failed");
+    expect(row!.failedAt).not.toBeNull();
+    expect(row!.lastErrorCode).toBeTruthy();
+  });
+
+  it("M-DOTP-3: a COMPLAINT recorded by ANOTHER tenant blocks OTP issue for the same email (the old gate was tenant-scoped + ownerless-skipping)", async () => {
+    const complainantId = await makeUser("complainant");
+    const otpUserId = await makeUser("otp-user");
+    const sharedEmail = `otp-dotp3-shared-${Date.now()}@example.com`;
+
+    // Tenant B records a complaint against the shared address.
+    const { suppressEmail } = await import("@/lib/consent/service");
+    await suppressEmail({
+      userId: complainantId,
+      email: sharedEmail,
+      reason: "complaint",
+      source: "system",
+    });
+
+    const { transport, calls } = makeTestTransport();
+    // Tenant A (a DIFFERENT user) tries to OTP the same email — signup/login
+    // OTP used to be issued (the old lookup only saw tenant A's own rows,
+    // and ownerless signup sends skipped the check entirely).
+    await expect(
+      issueOtp({
+        email: sharedEmail, purpose: "login", userId: otpUserId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow("recipient_complained");
+
+    // Nothing was sent, and NO delivery row was created.
+    expect(calls.length).toBe(0);
+    expect(
+      await db.emailDelivery.count({ where: { userId: otpUserId, sourceType: "otp" } }),
+    ).toBe(0);
+  });
+});

@@ -479,11 +479,23 @@ export async function sendTransactionalEmail(
     // postal address, marketing mail is REFUSED (never sent without the
     // CAN-SPAM §5(d) footer).
     assertMarketingPostalAddress();
+    // M-Messaging-3 (deep audit) — a working unsubscribe URL is equally
+    // mandatory: the footer builder used to silently OMIT the link when the
+    // caller supplied none, so a future caller could send marketing mail
+    // with a footer that has a postal address but NO way to unsubscribe.
+    // Fail closed at the service boundary (the sole current caller — the
+    // automation processor — already mints a per-recipient token).
+    if (!req.marketingUnsubscribeUrl || !req.marketingUnsubscribeToken) {
+      throw new MessagingValidationError(
+        "marketing_unsubscribe_required",
+        "Marketing mail requires a per-recipient unsubscribe URL and token (fail closed).",
+      );
+    }
     finalHtml = appendMarketingSystemFooter(finalHtml, {
-      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+      unsubscribeUrl: req.marketingUnsubscribeUrl,
     });
     finalText = appendMarketingSystemTextFooter(finalText, {
-      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+      unsubscribeUrl: req.marketingUnsubscribeUrl,
     });
   }
 
@@ -616,6 +628,71 @@ export async function sendTransactionalEmail(
     emailMessageId: messageRow.messageId,
     provider: provider.name,
   });
+
+  // M-Messaging-4 (deep audit) — suppression TOCTOU recheck. The step-3.5
+  // check ran BEFORE the idempotency claim, quota consumption, and delivery
+  // row creation; a complaint/hard-bounce webhook that committed in that
+  // window would be ignored for this send. Re-run the SAME suppression
+  // gate here (inside the message's claimed single-flight — no concurrent
+  // replay can slip past), shrinking the race to the provider call itself.
+  {
+    const recheck = await getActiveSuppressionByEmail(req.userId, toEmail);
+    const recheckReason = recheck.active && recheck.reason ? recheck.reason : null;
+    // Service mail: only the legal-stop deliverability reasons block.
+    // Marketing mail: EVERY active reason blocks (unsubscribe included).
+    const tenantBlocked =
+      recheckReason !== null &&
+      (mailClass === "marketing" ||
+        recheckReason === SUPPRESSION_REASONS.HARD_BOUNCE ||
+        recheckReason === SUPPRESSION_REASONS.COMPLAINT);
+    let crossReason: string | null = null;
+    if (mailClass === "marketing" && !tenantBlocked) {
+      const crossRecheck = await getCrossTenantDeliverabilitySuppression(toEmail);
+      if (crossRecheck) crossReason = crossRecheck;
+    }
+    if (tenantBlocked || crossReason) {
+      // Fail closed — and do NOT leak the claimed row: the EmailMessage was
+      // already created (pending), the quota unit consumed, and the delivery
+      // row queued. Finalize them EXACTLY like a pre-acceptance provider
+      // failure (failed row + delivery failed + quota refund) so a later
+      // re-claim can't resurrect a send the suppression forbids and the
+      // quota accounting stays precise. Best-effort bookkeeping — the
+      // MessagingValidationError below is the outcome callers rely on.
+      try {
+        await db.emailMessage.update({
+          where: { id: messageRow.id },
+          data: {
+            status: "failed",
+            failedAt: new Date(),
+            errorCode: "recipient_suppressed",
+            errorMessage: "Recipient is suppressed (post-claim recheck).",
+          },
+        });
+      } catch (e) {
+        console.error("[messaging] safe_error_code: suppressed_finalize_failed", {
+          messageId: messageRow.messageId,
+        });
+      }
+      try {
+        await markDeliveryFailed(req.userId, delivery.id, "recipient_suppressed");
+      } catch (e) {
+        console.error("[messaging] safe_error_code: suppressed_delivery_fail_failed", {
+          deliveryId: delivery.id,
+        });
+      }
+      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      if (!refunded) {
+        console.error("[messaging] safe_error_code: quota_refund_failed", {
+          messageId: messageRow.messageId,
+          errorCode: "recipient_suppressed",
+        });
+      }
+      throw new MessagingValidationError(
+        "recipient_suppressed",
+        "This recipient is suppressed and cannot receive this email.",
+      );
+    }
+  }
 
   // Phase A: Provider call (separate catch scope — BLOCKER #2).
   // Only actual provider/network errors reach this catch. Post-provider

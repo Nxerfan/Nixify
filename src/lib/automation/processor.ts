@@ -133,10 +133,67 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
       return;
     }
 
+    // ---- 6b. H9 (deep audit): MARKETING CONSENT GATE ----
+    // The welcome automation is marketing-class lifecycle mail. Contacts are
+    // created with marketingStatus "unknown" — previously ANY verified OTP
+    // (even a signup/login code the recipient never opted in with) triggered
+    // a marketing welcome. Marketing mail now requires POSITIVE consent:
+    // marketingStatus must be "subscribed" before the send.
+    {
+      const contact = await db.contact.findUnique({
+        where: { userId_id: { userId, id: contactResult.contact.id } },
+        select: { marketingStatus: true },
+      });
+      if (!contact || contact.marketingStatus !== "subscribed") {
+        // Not positively opted in — complete the job (contact sync +
+        // ContactEvent still happened) without sending marketing mail.
+        await completeJob(job.jobId, job.lockedBy);
+        return;
+      }
+    }
+
+    // ---- 6c. H9 (deep audit): PER-CONTACT WELCOME DEDUPE ----
+    // Each new OTP purpose used to enqueue another welcome (dedupe was per
+    // otpCodeId). The welcome is a ONE-PER-CONTACT message: a deterministic
+    // idempotency key bound to the CONTACT makes repeated-purpose triggers
+    // (login → signup → reset, each verified) send at most ONE welcome.
+    const welcomeDedupeKey = `automation:welcome:contact:${contactResult.contact.id}`;
+
+    // 6c.1 — deterministic dedupe pre-check. If a welcome message row for
+    // this contact ALREADY exists (sent, or a pending claim owned by another
+    // in-flight attempt), this job completes WITHOUT a send. Without this,
+    // a second purpose whose variables differ (e.g. the contact gained a
+    // name between attempts) would hit the messaging layer's
+    // same-key-different-fingerprint conflict and FAIL the job — safe (no
+    // duplicate email) but noisy and untruthful. A `failed`/`rejected` row
+    // deliberately falls through: the messaging layer's bounded re-claim
+    // machinery owns genuine re-sends of provably-not-sent failures
+    // (STRICT-RECHECK ITEM 21 — skipping a failed row here would silently
+    // lose the welcome).
+    {
+      const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+      const existingWelcome = await db.emailMessage.findFirst({
+        where: {
+          userId,
+          idempotencyKeyHash: hashIdempotencyKey(welcomeDedupeKey),
+        },
+        select: { status: true },
+      });
+      if (
+        existingWelcome &&
+        (existingWelcome.status === "sent" || existingWelcome.status === "pending")
+      ) {
+        await completeJob(job.jobId, job.lockedBy);
+        return;
+      }
+    }
+
     // ---- 7. Invoke Phase 4 messaging service ----
-    // Derive a deterministic idempotency key from the OTP verification identity
-    // so retries can't duplicate the email delivery.
-    const idempotencyKey = `automation:otp_verified_welcome:${payload.otpCodeId}`;
+    // H9: the idempotency key is the PER-CONTACT welcome key (see 6c) —
+    // repeated verified OTP purposes cannot trigger additional marketing
+    // welcomes for the same contact. The key is namespaced away from any
+    // user-provided key space.
+    const idempotencyKey = welcomeDedupeKey;
 
     // Build the built-in variables. email is always provided. name only if
     // the Contact has a non-empty name.

@@ -54,12 +54,27 @@ export interface MailMessage {
   headers?: Record<string, string>;
 }
 
+/**
+ * Transport send result — deep-audit M-SMTP-2: nodemailer can resolve with
+ * PER-RECIPIENT outcomes (info.accepted / info.rejected / info.rejectedErrors,
+ * e.g. when a pooled session partially accepts a multi-recipient envelope).
+ * Callers MUST honor these instead of treating any resolve as full success.
+ */
+export interface MailTransportResult {
+  messageId: string;
+  /** Recipients the relay accepted (normalized lowercase emails). */
+  accepted: string[];
+  /** Recipients the relay rejected, with the raw rejection reason. */
+  rejected: Array<{ recipient: string; response?: string }>;
+}
+
 export interface MailTransport {
-  send(message: MailMessage): Promise<{ messageId: string }>;
+  send(message: MailMessage): Promise<MailTransportResult>;
+  // (overload shape kept for callers using positional args)
 }
 
 export interface MailSender {
-  send(to: string, subject: string, text: string, html: string): Promise<{ messageId: string }>;
+  send(to: string, subject: string, text: string, html: string): Promise<MailTransportResult>;
 }
 
 /**
@@ -149,7 +164,30 @@ export class SmtpMailTransport implements MailTransport, MailSender {
     }
 
     const info = await this.transporter.sendMail(mailOptions);
-    return { messageId: info.messageId };
+    // M-SMTP-2: surface nodemailer's per-recipient outcomes. The values are
+    // arrays of addresses (sometimes "Name <addr>" for accepted) — normalize
+    // to bare lowercase emails.
+    const stripAddr = (v: unknown): string => {
+      const raw = typeof v === "string" ? v : String(v ?? "");
+      const m = /<([^>]+)>/.exec(raw);
+      return (m ? m[1] : raw).trim().toLowerCase();
+    };
+    const accepted: string[] = ((info as { accepted?: unknown[] }).accepted ?? [])
+      .map(stripAddr)
+      .filter(Boolean);
+    const rejectedRaw = (info as { rejected?: unknown[]; rejectedErrors?: unknown[] }).rejected ?? [];
+    const rejectedErrors = (info as { rejectedErrors?: unknown[] }).rejectedErrors ?? [];
+    const rejected: Array<{ recipient: string; response?: string }> = rejectedRaw
+      .map((r, i) => {
+        const err = rejectedErrors[i];
+        const response =
+          err && typeof err === "object" && "message" in err
+            ? String((err as { message?: unknown }).message).slice(0, 200)
+            : undefined;
+        return { recipient: stripAddr(r), response };
+      })
+      .filter((r) => r.recipient !== "");
+    return { messageId: info.messageId, accepted, rejected };
   }
 }
 
@@ -186,7 +224,9 @@ export class ConsoleMailTransport implements MailTransport, MailSender {
         `MessageId: ${messageId}`,
       ].join(" | "),
     );
-    return { messageId };
+    // M-SMTP-2: the console transport "accepts" every recipient (nothing is
+    // actually relayed) — the unified MailTransportResult shape.
+    return { messageId, accepted: [String(message.to).toLowerCase()], rejected: [] };
   }
 }
 
