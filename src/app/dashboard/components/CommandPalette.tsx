@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, LayoutDashboard, Activity, Plus, Settings, Mail, Download } from "lucide-react";
+import { Search, LayoutDashboard, Activity, Plus, Settings } from "lucide-react";
 import { useTranslations } from "@/lib/i18n/LocaleProvider";
 
 const EASE = [0.22, 1, 0.36, 1] as const;
@@ -29,15 +30,21 @@ interface Command {
 
 export function CommandPalette({ open, onClose, onAddWidget }: CommandPaletteProps) {
   const t = useTranslations();
+  const router = useRouter();
+  // deep-audit M-DUI-2 — goto-* commands actually NAVIGATE now (they only
+  // closed the palette before). The fake send-test / export-data no-op
+  // entries were removed entirely.
+  const goto = (path: string) => {
+    router.push(path);
+    onClose();
+  };
   const commands: Command[] = [
     // STRICT-RECHECK ITEM 26 — command labels come from the dictionaries
     // (were hardcoded English literals; the v2 scanner caught them).
-    { id: "goto-dashboard", label: t("dashboard.common.commandPalette.goDashboard"), icon: LayoutDashboard, action: onClose },
-    { id: "goto-activity", label: t("dashboard.common.commandPalette.goActivity"), icon: Activity, action: onClose },
-    { id: "goto-settings", label: t("dashboard.common.commandPalette.goSettings"), icon: Settings, action: onClose },
+    { id: "goto-dashboard", label: t("dashboard.common.commandPalette.goDashboard"), icon: LayoutDashboard, action: () => goto("/dashboard") },
+    { id: "goto-activity", label: t("dashboard.common.commandPalette.goActivity"), icon: Activity, action: () => goto("/dashboard/activity") },
+    { id: "goto-settings", label: t("dashboard.common.commandPalette.goSettings"), icon: Settings, action: () => goto("/dashboard/settings") },
     { id: "add-widget", label: t("dashboard.common.addWidget"), icon: Plus, shortcut: "A", action: () => { onAddWidget(); onClose(); } },
-    { id: "send-test", label: t("dashboard.common.commandPalette.sendTestOtp"), icon: Mail, action: onClose },
-    { id: "export-data", label: t("dashboard.common.commandPalette.exportData"), icon: Download, action: onClose },
   ];
 
   // Keyboard navigation handler (always active; only acts when open)
