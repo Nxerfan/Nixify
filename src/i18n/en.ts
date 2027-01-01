@@ -1379,6 +1379,8 @@ source_broadcast: "Broadcast",
     },
     playground: {
       title: "API Playground",
+      // deep-audit M-DUI-8 — confirmation before any REAL request.
+      confirmRealRequest: "This will perform a REAL API request and consume your plan quota. Continue?",
       subtitle: "Send real requests against the v1 API and inspect responses + generated code",
       idempotencyKey: "Idempotency-Key",
       idempotencyKeyPending: "(generated on your next send)",

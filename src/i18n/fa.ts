@@ -1381,6 +1381,8 @@ source_broadcast: "ارسال انبوه",
     },
     playground: {
       title: "محیط تست API",
+      // deep-audit M-DUI-8 — confirmation before any REAL request.
+      confirmRealRequest: "این عملیات یک درخواست واقعی به API ارسال می‌کند و از سهمیهٔ پلن شما مصرف می‌کند. ادامه می‌دهید؟",
       subtitle: "درخواست‌های واقعی به v1 API ارسال کنید و پاسخ‌ها و کد تولیدشده را بررسی کنید",
       idempotencyKey: "Idempotency-Key",
       idempotencyKeyPending: "(در ارسال بعدی شما ساخته می‌شود)",

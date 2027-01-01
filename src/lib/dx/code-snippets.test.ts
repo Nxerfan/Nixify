@@ -7,7 +7,10 @@
  * contract (no stray header).
  */
 import { describe, it, expect } from "vitest";
-import { generateSnippet } from "@/lib/dx/code-snippets";
+import {
+  generateSnippet,
+  MASKED_API_KEY_PLACEHOLDER,
+} from "@/lib/dx/code-snippets";
 
 const BASE_INPUT = {
   method: "POST",
@@ -56,5 +59,49 @@ describe("generateSnippet — Idempotency-Key support", () => {
       expect(snippet).toContain("mg_live_testkey");
       expect(snippet).toContain("welcome");
     }
+  });
+});
+
+// ─── deep-audit M-DUI-8 — displayed snippets never contain the real key ────
+
+describe("generateSnippet — maskKey (deep-audit M-DUI-8)", () => {
+  it("with maskKey, the DISPLAYED snippet never contains the real key (even when apiKey is provided) — in every language", () => {
+    for (const language of LANGUAGES) {
+      const masked = generateSnippet({ ...BASE_INPUT, language, maskKey: true });
+      expect(masked, language).not.toContain("mg_live_testkey");
+      expect(masked, language).toContain(MASKED_API_KEY_PLACEHOLDER);
+      expect(masked, language).toContain("Bearer " + MASKED_API_KEY_PLACEHOLDER);
+    }
+  });
+
+  it("with maskKey and NO apiKey, the default template key stays (nothing to leak)", () => {
+    const { apiKey: _omit, ...noKey } = BASE_INPUT;
+    const masked = generateSnippet({ ...noKey, language: "curl", maskKey: true });
+    expect(masked).toContain("mg_live_xxxxxxxxxxxxxxxxxxxxxxxx");
+    expect(masked).not.toContain(MASKED_API_KEY_PLACEHOLDER);
+  });
+
+  it("without maskKey, the real key is still embedded (unchanged contract for non-display uses)", () => {
+    const snippet = generateSnippet({ ...BASE_INPUT, language: "curl" });
+    expect(snippet).toContain("mg_live_testkey");
+  });
+
+  it("the masked placeholder is substitutable back into the real key (clipboard flow)", () => {
+    const masked = generateSnippet({ ...BASE_INPUT, language: "javascript", maskKey: true });
+    const clipboard = masked.replaceAll(MASKED_API_KEY_PLACEHOLDER, "mg_live_testkey");
+    // The clipboard text is the runnable snippet with the REAL key.
+    expect(clipboard).toContain("Bearer mg_live_testkey");
+    expect(clipboard).not.toContain(MASKED_API_KEY_PLACEHOLDER);
+  });
+
+  it("maskKey keeps the Idempotency-Key header intact (masking is key-only)", () => {
+    const masked = generateSnippet({
+      ...BASE_INPUT,
+      language: "curl",
+      maskKey: true,
+      idempotencyKey: "idem-42",
+    });
+    expect(masked).toContain("Idempotency-Key: idem-42");
+    expect(masked).not.toContain("mg_live_testkey");
   });
 });

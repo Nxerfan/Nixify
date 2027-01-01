@@ -35,6 +35,14 @@ export interface SnippetParams {
    * POST /api/v1/messages/send — see the messaging idempotency contract).
    */
   idempotencyKey?: string;
+  /**
+   * deep-audit M-DUI-8 — when true AND an apiKey is provided, the snippet
+   * text uses the MASKED_API_KEY_PLACEHOLDER instead of the real key. The
+   * API playground displays the MASKED snippet (the real key must never be
+   * rendered in the UI) and substitutes the real key only into the
+   * clipboard text when the user copies.
+   */
+  maskKey?: boolean;
 }
 
 // The canonical production origin is resolved at runtime via getSiteOrigin()
@@ -44,9 +52,20 @@ import { getSiteOrigin } from "@/lib/site/site-url";
 const DEFAULT_BASE = getSiteOrigin();
 const DEFAULT_KEY = "mg_live_xxxxxxxxxxxxxxxxxxxxxxxx";
 
+/**
+ * deep-audit M-DUI-8 — the placeholder substituted into DISPLAYED snippets
+ * when a real API key is provided (maskKey: true). The playground's copy
+ * handler replaces this placeholder with the real key in the CLIPBOARD text
+ * only — the real key is never rendered on screen.
+ */
+export const MASKED_API_KEY_PLACEHOLDER = "mg_live_YOUR_API_KEY";
+
 export function generateSnippet(params: SnippetParams): string {
   const base = params.baseUrl || DEFAULT_BASE;
-  const key = params.apiKey || DEFAULT_KEY;
+  const key =
+    params.maskKey && params.apiKey
+      ? MASKED_API_KEY_PLACEHOLDER
+      : params.apiKey || DEFAULT_KEY;
   const url = base + params.path;
   const method = (params.method || "POST").toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD" && params.body != null;
