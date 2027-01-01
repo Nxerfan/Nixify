@@ -289,6 +289,12 @@ export async function sendTransactionalEmail(
       // Environment scoping: same key across dev/live keys is a CONFLICT,
       // never a silent cross-environment replay.
       environment: req.environment ?? null,
+      // deep-audit M-Messaging-5 — mailClass + source scoping: the same key
+      // used for a service-class and a marketing-class send (or an api_v1
+      // vs dashboard_test send) is a CONFLICT (409), never a silent replay
+      // of the first send for the materially different second request.
+      mailClass: req.mailClass ?? null,
+      source: req.source ?? null,
     });
 
     const existing = await db.emailMessage.findUnique({

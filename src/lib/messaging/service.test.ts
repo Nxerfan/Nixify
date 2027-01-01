@@ -290,6 +290,7 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
       requestId: opts.requestId ?? "req-test-1",
       source: opts.source ?? "api_v1",
       environment: opts.environment ?? "production",
+      mailClass: opts.mailClass,
     };
   }
 
@@ -937,6 +938,11 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
           templateSlug: tmpl.slug,
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract: the fingerprint is
+          // now scoped by mailClass + source as well (buildSend defaults:
+          // mailClass undefined → null, source "api_v1").
+          mailClass: null,
+          source: "api_v1",
         }),
       },
     });

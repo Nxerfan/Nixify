@@ -70,6 +70,7 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
       requestId: opts.requestId ?? "req-takeover",
       source: opts.source ?? "api_v1",
       environment: opts.environment ?? "production",
+      mailClass: opts.mailClass,
     };
   }
 
@@ -162,6 +163,42 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
     expect(provider.calls.length).toBe(1); // only the dev send
   });
 
+  it("same key + same body but DIFFERENT mailClass → 409 conflict, never a cross-class replay (M-Messaging-5)", async () => {
+    const key = `mailclass-key-${Date.now()}`;
+    // Service-class send succeeds first.
+    const first = await sendTransactionalEmail(
+      buildSend({ idempotencyKey: key }),
+      provider,
+    );
+    expect(first.status).toBe("sent");
+
+    // The SAME key with the identical body but MARKETING class must NOT
+    // silently replay the service send — marketing mail has materially
+    // different suppression/footer/RFC 8058 semantics. It is a conflict.
+    const err = await sendTransactionalEmail(
+      buildSend({ idempotencyKey: key, mailClass: "marketing" }),
+      provider,
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(IdempotencyConflictError);
+    expect(provider.calls.length).toBe(1); // only the first (service) send
+  });
+
+  it("same key + same body + same mailClass → still a replay (no regression)", async () => {
+    const key = `same-mailclass-key-${Date.now()}`;
+    const first = await sendTransactionalEmail(
+      buildSend({ idempotencyKey: key, mailClass: "service" }),
+      provider,
+    );
+    expect(first.status).toBe("sent");
+    const replay = await sendTransactionalEmail(
+      buildSend({ idempotencyKey: key, mailClass: "service" }),
+      provider,
+    );
+    expect(replay.replay).toBe(true);
+    expect(replay.status).toBe("sent");
+    expect(provider.calls.length).toBe(1);
+  });
+
   it("same key + same body + same environment → still a replay (no regression)", async () => {
     const key = `same-env-key-${Date.now()}`;
     const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider);
@@ -202,6 +239,11 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
           templateSlug: "takeover-welcome",
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract: the fingerprint is
+          // now scoped by mailClass + source (buildSend defaults: mailClass
+          // undefined → null, source "api_v1").
+          mailClass: null,
+          source: "api_v1",
         }),
         updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60 * 1000),
       },
@@ -248,6 +290,11 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
           templateSlug: "takeover-welcome",
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract: the fingerprint is
+          // now scoped by mailClass + source (buildSend defaults: mailClass
+          // undefined → null, source "api_v1").
+          mailClass: null,
+          source: "api_v1",
         }),
       },
     });
@@ -283,6 +330,11 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
           templateSlug: "takeover-welcome",
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract: the fingerprint is
+          // now scoped by mailClass + source (buildSend defaults: mailClass
+          // undefined → null, source "api_v1").
+          mailClass: null,
+          source: "api_v1",
         }),
         updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60 * 1000),
       },
@@ -381,6 +433,9 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
           templateSlug: "takeover-welcome",
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract (see above).
+          mailClass: null,
+          source: "api_v1",
         }),
       },
     });
