@@ -147,9 +147,10 @@ export async function scheduleUserWebhookDeliveries(
   const matching = endpoints.filter((ep) => endpointMatchesEvent(ep.events, event.type));
   let scheduled = 0;
 
+  const { decryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
   for (const ep of matching) {
     const payload = JSON.stringify(event);
-    const signature = signWebhook(ep.secret, payload);
+    const signature = signWebhook(decryptWebhookSecret(ep.secret), payload);
     const deliveryId = randomUUID();
     const dedupeKey = dedupeKeyPrefix
       ? `${dedupeKeyPrefix}:endpoint:${ep.id}`
@@ -158,7 +159,12 @@ export async function scheduleUserWebhookDeliveries(
     // Create delivery record (pending) + queue job (pending) — atomically.
     // dedupeKey is DB-enforced unique — P2002 means a concurrent request
     // already scheduled this delivery (idempotent — skip).
+    // The retry ceiling is resolved BEFORE the transaction: getMaxRetriesForEndpoint
+    // reads through the GLOBAL client, and a global-db read inside an interactive
+    // transaction violates the transaction-boundary rule resource-capacity.ts
+    // enforces (and deadlocks single-lane serialized databases like PGlite).
     try {
+      const maxRetries = await getMaxRetriesForEndpoint(ep.id);
       await db.$transaction(async (tx) => {
         const delivery = await tx.webhookDelivery.create({
           data: {
@@ -173,7 +179,6 @@ export async function scheduleUserWebhookDeliveries(
             dedupeKey,
           },
         });
-        const maxRetries = await getMaxRetriesForEndpoint(ep.id);
         await tx.webhookQueue.create({
           data: {
             endpointId: ep.id,
@@ -211,11 +216,14 @@ export async function scheduleSystemWebhookDeliveries(
   });
   const matching = endpoints.filter((ep) => endpointMatchesEvent(ep.events, event.type));
 
+  const { decryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
   for (const ep of matching) {
     const payload = JSON.stringify(event);
-    const signature = signWebhook(ep.secret, payload);
+    const signature = signWebhook(decryptWebhookSecret(ep.secret), payload);
     const deliveryId = randomUUID();
 
+    // Retry ceiling BEFORE the transaction (see scheduleUserWebhookDeliveries).
+    const maxRetries = await getMaxRetriesForEndpoint(ep.id);
     await db.$transaction(async (tx) => {
       const delivery = await tx.webhookDelivery.create({
         data: {
@@ -229,7 +237,6 @@ export async function scheduleSystemWebhookDeliveries(
           attempts: 0,
         },
       });
-      const maxRetries = await getMaxRetriesForEndpoint(ep.id);
       await tx.webhookQueue.create({
         data: {
           endpointId: ep.id,
@@ -257,9 +264,11 @@ export async function scheduleTestDelivery(
   endpointId: number,
   userId: number,
 ): Promise<{ deliveryId: string }> {
-  // Verify ownership (tenant-scoped).
+  // Verify ownership (tenant-scoped). STRICT-RECHECK ITEM 24b — a TEST
+  // delivery to a deactivated endpoint is refused (the queue worker refuses
+  // inactive endpoints at attempt time; scheduling must not bypass that).
   const ep = await db.webhookEndpoint.findFirst({
-    where: { id: endpointId, userId },
+    where: { id: endpointId, userId, isActive: true },
   });
   if (!ep) throw new Error("endpoint_missing");
 
@@ -271,9 +280,12 @@ export async function scheduleTestDelivery(
     data: { message: "Test webhook delivery from Nixify dashboard" },
   };
   const payload = JSON.stringify(event);
-  const signature = signWebhook(ep.secret, payload);
+  const { decryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  const signature = signWebhook(decryptWebhookSecret(ep.secret), payload);
   const deliveryId = randomUUID();
 
+  // Retry ceiling BEFORE the transaction (see scheduleUserWebhookDeliveries).
+  const maxRetries = await getMaxRetriesForEndpoint(ep.id);
   await db.$transaction(async (tx) => {
     const delivery = await tx.webhookDelivery.create({
       data: {
@@ -287,7 +299,6 @@ export async function scheduleTestDelivery(
         attempts: 0,
       },
     });
-    const maxRetries = await getMaxRetriesForEndpoint(ep.id);
     await tx.webhookQueue.create({
       data: {
         endpointId: ep.id,
@@ -322,12 +333,18 @@ export async function scheduleReplayDelivery(
   });
   if (!original || !original.endpoint) throw new Error("endpoint_missing");
   if (original.endpoint.userId !== userId) throw new Error("endpoint_missing"); // cross-tenant = not found
+  // STRICT-RECHECK ITEM 24b — replays are refused for deactivated endpoints
+  // (same guard the queue worker enforces at attempt time).
+  if (!original.endpoint.isActive) throw new Error("endpoint_inactive");
 
   // Re-sign with the CURRENT secret + fresh timestamp.
   const payload = original.payload; // same payload
-  const signature = signWebhook(original.endpoint.secret, payload);
+  const { decryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  const signature = signWebhook(decryptWebhookSecret(original.endpoint.secret), payload);
   const deliveryId = randomUUID();
 
+  // Retry ceiling BEFORE the transaction (see scheduleUserWebhookDeliveries).
+  const maxRetries = await getMaxRetriesForEndpoint(original.endpointId);
   await db.$transaction(async (tx) => {
     const delivery = await tx.webhookDelivery.create({
       data: {
@@ -342,7 +359,6 @@ export async function scheduleReplayDelivery(
         replayOfId: original.id,
       },
     });
-    const maxRetries = await getMaxRetriesForEndpoint(original.endpointId);
     await tx.webhookQueue.create({
       data: {
         endpointId: original.endpointId,
@@ -516,6 +532,7 @@ async function recoverStaleLocks(): Promise<StaleRecoveryResult> {
 async function processOneJob(job: {
   id: number; endpointId: number; deliveryId: number; payload: string;
   signature: string; eventType: string; attempts: number; maxRetries: number;
+  createdAt?: Date | null;
 }, workerId: string): Promise<JobOutcome> {
   const endpoint = await db.webhookEndpoint.findUnique({
     where: { id: job.endpointId },
@@ -540,8 +557,28 @@ async function processOneJob(job: {
     return await markJobFailedCAS(job, workerId, "endpoint_missing", job.attempts, null);
   }
 
-  // Sign at attempt time: fresh timestamp, current endpoint secret, exact payload.
-  const freshSignature = signWebhook(endpoint.secret, job.payload);
+  // Sign at attempt time: fresh timestamp, exact payload.
+  // STRICT-RECHECK ITEM 24c — ROTATION GRACE: if the endpoint's secret was
+  // rotated AFTER this job was scheduled and within the grace window, the
+  // job keeps being signed with the PREVIOUS secret (the receiver may not
+  // have rotated yet; the rotate route has always documented this contract,
+  // but the worker previously re-signed with the new secret, breaking
+  // in-flight deliveries mid-rotation). Jobs scheduled after the rotation,
+  // and any job once the grace window lapses, use the CURRENT secret.
+  const { decryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  let signingSecret = decryptWebhookSecret(endpoint.secret);
+  const rotatedAt = endpoint.secretRotatedAt;
+  const scheduledAt = job.createdAt ?? null;
+  if (
+    rotatedAt &&
+    endpoint.previousSecret &&
+    scheduledAt &&
+    scheduledAt.getTime() <= rotatedAt.getTime() &&
+    Date.now() - rotatedAt.getTime() < WEBHOOK_SECRET_ROTATION_GRACE_MS
+  ) {
+    signingSecret = decryptWebhookSecret(endpoint.previousSecret);
+  }
+  const freshSignature = signWebhook(signingSecret, job.payload);
 
   // Single HTTP attempt with safe fetch options (redirect: error, 10s timeout).
   // Send Nixify-Delivery-Id (public UUID, stable across retries).
@@ -751,7 +788,19 @@ export async function deliverWebhook(event: WebhookEvent, userId?: number | null
 
 // ---- Helpers ---------------------------------------------------------------
 
-/** Resolve max retry attempts from the endpoint owner's WEBHOOK_RETRIES entitlement. */
+/**
+ * STRICT-RECHECK ITEM 24a — resolve the per-plan WEBHOOK_RETRIES ceiling for an
+ * endpoint's owner.
+ *
+ *   - FREE has quota 0 = ZERO retries: a failed delivery is terminal, never
+ *     re-attempted. (The old `limits.quota || 3` coerced FREE's 0 to 3 —
+ *     free-tier endpoints silently burned 3 retry HTTP calls each.)
+ *   - Plan/DB resolution failure fails CLOSED (0 retries) and logs a safe
+ *     code — a capacity boundary must never fail open to retries.
+ *   - System endpoints (userId null) keep the platform default of 3.
+ */
+export const WEBHOOK_RETRY_DEFAULT_SYSTEM = 3;
+
 async function getMaxRetriesForEndpoint(endpointId: number): Promise<number> {
   try {
     const { FEATURE_LIMITS, FEATURE_KEYS } = await import("@/lib/entitlements/config");
@@ -760,11 +809,54 @@ async function getMaxRetriesForEndpoint(endpointId: number): Promise<number> {
       where: { id: endpointId },
       select: { userId: true },
     });
-    if (!endpoint || !endpoint.userId) return 3; // system endpoint default
+    if (!endpoint || !endpoint.userId) return WEBHOOK_RETRY_DEFAULT_SYSTEM; // system endpoint default
     const plan = await getUserPlan(endpoint.userId);
     const limits = FEATURE_LIMITS[FEATURE_KEYS.WEBHOOK_RETRIES][plan];
-    return limits.quota || 3;
-  } catch {
-    return 3;
+    if (!limits || !limits.access) return 0; // plan without access (FREE/downgraded) — zero retries
+    return limits.quota; // quota respected AS-IS — including 0
+  } catch (err) {
+    logger.error("webhook_retry_resolution_failed", {
+      component: "webhook-queue",
+      operation: "retry-resolution",
+      error: safeErrorRep(err),
+    });
+    return 0; // FAIL CLOSED — never default to retries on resolution failure
   }
+}
+
+/**
+ * STRICT-RECHECK ITEM 24c — rotation grace window. Queue jobs scheduled BEFORE
+ * a secret rotation keep being signed with the OLD secret for this long, so
+ * receivers can verify in-flight deliveries while they rotate their side.
+ */
+export const WEBHOOK_SECRET_ROTATION_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * STRICT-RECHECK ITEM 24c — rotate an endpoint's signing secret, KEEPING the
+ * previous secret (encrypted at rest) + the rotation timestamp for the grace
+ * window. Tenant-scoped by the caller. Returns the plaintext secret exactly
+ * once (the caller returns it to the user a single time).
+ */
+export async function rotateWebhookEndpointSecret(
+  endpointId: number,
+): Promise<{ newSecret: string }> {
+  const existing = await db.webhookEndpoint.findUnique({
+    where: { id: endpointId },
+    select: { id: true, secret: true },
+  });
+  if (!existing) throw new Error("endpoint_missing");
+  const newSecret = generateWebhookSecret();
+  const { encryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  await db.webhookEndpoint.update({
+    where: { id: endpointId },
+    data: {
+      // Keep the OLD secret (encrypted at rest like the new one) so in-flight
+      // queue jobs scheduled before the rotation stay verifiable for the
+      // grace window — exactly what the rotate route has always documented.
+      previousSecret: encryptWebhookSecret(existing.secret),
+      secret: encryptWebhookSecret(newSecret),
+      secretRotatedAt: new Date(),
+    },
+  });
+  return { newSecret };
 }

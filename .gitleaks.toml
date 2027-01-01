@@ -1,0 +1,36 @@
+# STRICT-RECHECK ITEM 27 — secret scanning (gitleaks, working tree only).
+# History scans are NOT used: the repository's own history documents the
+# REDACTED legacy leak that PR #67 cleaned up; scanning history would fail
+# forever on the already-remediated event. This config scans the CURRENT
+# tree (gitleaks detect --no-git) so a NEW real secret fails CI.
+#
+# Every allowlist entry below is a REVIEWED fixture: test fakes, documented
+# example keys in guides/blog, and placeholder config. Keep this list
+# tight — a new finding outside these paths fails the Secret Scan job.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed fixtures: test fakes, documented examples, placeholders"
+paths = [
+  # Build artifacts (gitignored — never committed; keeps local runs clean).
+  '\.next/.*',
+  # Test fixtures — every key below is a fake generated for tests.
+  '\.test\.(ts|tsx|mjs|js)$',
+  # Documented product examples (guides, blog, landing snippets) use
+  # placeholder/example keys on purpose.
+  'content/blog/.*',
+  'src/lib/guide/.*',
+  'src/lib/seo/landing-snippets\.ts',
+  # Placeholder-only example environment file.
+  '\.env\.example$',
+  # CI's own non-production test constants (documented not-for-production).
+  '\.github/workflows/ci\.yml$',
+  # The sanitized worklog references redacted/example key FORMS only
+  # (mg_live_XXXX…, mg_test_…examples) — PR #67 redacted the real leak.
+  'worklog\.md$',
+  # i18n dictionary keys like `key: "pricing.faq.items.0"` trip the
+  # generic-api-key rule; they are translation keys, not secrets.
+  'src/lib/pricingData\.ts$',
+]

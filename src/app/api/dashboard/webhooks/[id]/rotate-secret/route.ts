@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { generateWebhookSecret } from "@/lib/dx/webhooks";
+import { rotateWebhookEndpointSecret } from "@/lib/dx/webhooks";
 import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
@@ -55,11 +55,10 @@ export async function POST(
     );
   }
 
-  const newSecret = generateWebhookSecret();
-  await db.webhookEndpoint.update({
-    where: { id },
-    data: { secret: newSecret },
-  });
+  // STRICT-RECHECK ITEM 24c — rotation keeps the previous secret (encrypted
+  // at rest) + timestamp so in-flight queue jobs stay verifiable for the
+  // 24h grace window; the new secret is stored ENCRYPTED AT REST (item 24e).
+  const { newSecret } = await rotateWebhookEndpointSecret(id);
 
   return NextResponse.json({
     id,

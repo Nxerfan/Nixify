@@ -51,12 +51,42 @@ permissions:
   contents: read
   deployments: read
 
+env:
+  # STRICT-RECHECK ITEM 27 — the production origin the post-deploy health
+  # check probes (canonical origin documented in DEPLOY.md).
+  PRODUCTION_ORIGIN: "https://nixify.ir"
+
 jobs:
   verify-production-deployment:
     name: Verify Vercel production deployment
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      # STRICT-RECHECK ITEM 27 — the old job verified the DEPLOYMENT state
+      # (GitHub Deployment Ready) but never the RUNNING application. After
+      # readiness, the production /api/health endpoint must answer HTTP 200
+      # with a known overall status — a deployed-but-broken app (bad
+      # binding, crashed runtime, incompatible schema) now fails CD.
+      - name: Verify the production app is actually healthy (/api/health)
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 10); do
+            code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 30 "${PRODUCTION_ORIGIN}/api/health" || true)
+            if [ "$code" = "200" ]; then
+              status=$(jq -r '.data.status // "unknown"' /tmp/health.json)
+              if [ "$status" = "operational" ] || [ "$status" = "degraded" ]; then
+                echo "Production health: $status (HTTP 200)."
+                exit 0
+              fi
+              echo "::error::/api/health returned 200 but unknown status: $status"
+              exit 1
+            fi
+            echo "/api/health returned HTTP $code — retrying in 15s..."
+            sleep 15
+          done
+          echo "::error::Production /api/health did not return HTTP 200 after the deployment was Ready."
+          exit 1
+
       - name: Wait for the Vercel production deployment to become Ready
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

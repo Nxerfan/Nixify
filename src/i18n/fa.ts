@@ -1608,6 +1608,12 @@ source_broadcast: "ارسال انبوه",
       commandPalette: {
         placeholder: "یک دستور تایپ کنید یا جستجو کنید...",
         noResults: "نتیجه‌ای یافت نشد.",
+        // STRICT-RECHECK ITEM 26 — برچسب‌های پالت فرمان (قبلاً به انگلیسی هاردکد بودند).
+        goDashboard: "رفتن به داشبورد",
+        goActivity: "مشاهده فعالیت",
+        goSettings: "رفتن به تنظیمات",
+        sendTestOtp: "ارسال کد آزمایشی",
+        exportData: "خروجی گرفتن از داده‌ها",
       },
       filter: "فیلتر",
       save: "ذخیره",

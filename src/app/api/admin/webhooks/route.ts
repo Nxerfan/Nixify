@@ -104,6 +104,10 @@ export async function POST(req: NextRequest) {
   }
 
   const secret = generateWebhookSecret();
+  // STRICT-RECHECK ITEM 24e — encrypt the signing secret at rest (AES-256-GCM
+  // envelope); the plaintext is returned exactly once below.
+  const { encryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+  const storedSecret = encryptWebhookSecret(secret);
   const eventsStr = Array.from(new Set(data.events)).join(",");
 
   // ADMIN MODE: system endpoint (userId=null) — platform-owned, no user-plan
@@ -114,7 +118,7 @@ export async function POST(req: NextRequest) {
         userId: null,
         url: data.url,
         events: eventsStr,
-        secret,
+        secret: storedSecret,
         isActive: true,
         createdBy: `admin:${auth.adminEmail ?? "unknown"}`,
       },
@@ -151,7 +155,7 @@ export async function POST(req: NextRequest) {
             userId: auth.userId!,
             url: data.url,
             events: eventsStr,
-            secret,
+            secret: storedSecret,
             isActive: true,
             createdBy: `user:${auth.userId}`,
           },

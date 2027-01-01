@@ -60,11 +60,15 @@ describe("rateLimit concurrency invariants (real Postgres)", () => {
     const admitted = results.filter((r) => r.allowed).length;
     expect(admitted).toBe(limit);
 
-    // The stored counter must equal the number of admitted requests (the
-    // old implementation could under-count while over-admitting).
+    // The stored counter must be EXACT under concurrency. rateLimit's
+    // documented contract (src/lib/ratelimit.ts) counts ATTEMPTS in the
+    // window (allowed = count <= limit), so after N attempts the counter
+    // equals N — the invariant the old read-modify-write implementation
+    // broke is EXACTNESS (it under-counted while over-admitting). With the
+    // atomic upsert, all 40 attempts are counted, none lost.
     const bucket = await db.rateLimitBucket.findUnique({ where: { key } });
     expect(bucket).not.toBeNull();
-    expect(bucket!.count).toBe(limit);
+    expect(bucket!.count).toBe(concurrency);
   });
 
   it("admits exactly `limit` requests even when racing from the FIRST hit (concurrent INSERT path)", async () => {
@@ -117,10 +121,14 @@ describe("rateLimit concurrency invariants (real Postgres)", () => {
     // Wait until the window has JUST expired, then race reset vs. reset —
     // the old implementation could both reset to count=1 and then both
     // increment, or worse, both see the expired window and each admit "1".
+    // NOTE: the racers use the SAME window size as the exhausted window
+    // (tinyWindow). A bucket's window-eligibility is judged per-request via
+    // windowMs — racing with a LARGER window would find the tiny window
+    // still "current" (not expired) and admit nobody, testing nothing.
     await new Promise((r) => setTimeout(r, 150));
 
     const results = await Promise.all(
-      Array.from({ length: 12 }, () => rateLimit(key, limit, 60_000)),
+      Array.from({ length: 12 }, () => rateLimit(key, limit, tinyWindow)),
     );
     const admitted = results.filter((r) => r.allowed).length;
     // After reset there are 2 fresh slots; 12 racers must not exceed them.

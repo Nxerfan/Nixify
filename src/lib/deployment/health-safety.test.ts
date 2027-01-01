@@ -197,3 +197,63 @@ describe("health endpoint semantics", () => {
     });
   });
 });
+
+// ─── STRICT-RECHECK ITEM 29 — schema-compatibility health ──────────────────
+
+describe("STRICT-RECHECK ITEM 29 — schema compatibility (health + readyz)", () => {
+  it("unfinished _prisma_migrations rows → /api/health 503 (degraded is NON-200)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }]) // SELECT 1 — DB reachable
+      .mockResolvedValueOnce([{ count: 2 }]); // 2 unfinished migrations
+    const { GET } = await import("@/app/api/health/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.data.services.schema.status).toBe("degraded");
+    expect(body.data.services.schema.detail).toContain("unfinished_migrations");
+  });
+
+  it("finished migrations only → schema operational, health 200", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ count: 0 }]);
+    const { GET } = await import("@/app/api/health/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.services.schema.status).toBe("operational");
+  });
+
+  it("_prisma_migrations table missing (dev DB) → schema 'unknown', NOT degraded, health 200", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockRejectedValueOnce(new Error("relation _prisma_migrations does not exist"));
+    const { GET } = await import("@/app/api/health/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.services.schema).toBeUndefined();
+  });
+
+  it("unfinished migrations → /api/readyz 503 with a schema-incompatible error", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ count: 1 }]);
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+  });
+
+  it("schema operational → /api/readyz 200 with schema status", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ count: 0 }]);
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    // apiOk(data) wraps nothing — the data IS the JSON body.
+    expect(body.schema).toBe("operational");
+    expect(body.status).toBe("ready");
+  });
+});

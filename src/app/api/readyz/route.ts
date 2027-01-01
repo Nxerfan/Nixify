@@ -2,15 +2,27 @@ import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { safeDbDiagnostic, safePrismaCode } from "@/lib/log-sanitizer";
 import { logger } from "@/lib/logger";
+import { checkSchemaCompatibility } from "@/lib/deployment/schema-health";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// 200 if the DB is reachable (simple SELECT 1).
+// 200 only if the DB is reachable AND the schema is compatible (STRICT-RECHECK
+// ITEM 29): a half-applied migration set leaves the app unusable for every
+// feature it touches — readiness must be non-200, not a SELECT-1 green light.
 export async function GET() {
   try {
     await db.$queryRaw`SELECT 1`;
-    return apiOk({ status: "ready", database: "ok" });
+    const schema = await checkSchemaCompatibility();
+    if (schema.status === "incompatible") {
+      logger.error("readyz schema incompatible", {
+        component: "readyz",
+        route: "/api/readyz",
+        diagnostic: schema.detail ?? "schema_incompatible",
+      });
+      return apiError(ERROR_CODES.INTERNAL, "Schema incompatible (unfinished migrations)", 503);
+    }
+    return apiOk({ status: "ready", database: "ok", schema: schema.status });
   } catch (err) {
     // SECURITY: do NOT log the raw err.message — it can contain hostnames,
     // connection-string fragments, or credential-adjacent text. Log only a

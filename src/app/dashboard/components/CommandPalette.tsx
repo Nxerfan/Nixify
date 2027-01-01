@@ -30,12 +30,14 @@ interface Command {
 export function CommandPalette({ open, onClose, onAddWidget }: CommandPaletteProps) {
   const t = useTranslations();
   const commands: Command[] = [
-    { id: "goto-dashboard", label: "Go to Dashboard", icon: LayoutDashboard, action: onClose },
-    { id: "goto-activity", label: "View Activity", icon: Activity, action: onClose },
-    { id: "goto-settings", label: "Go to Settings", icon: Settings, action: onClose },
+    // STRICT-RECHECK ITEM 26 — command labels come from the dictionaries
+    // (were hardcoded English literals; the v2 scanner caught them).
+    { id: "goto-dashboard", label: t("dashboard.common.commandPalette.goDashboard"), icon: LayoutDashboard, action: onClose },
+    { id: "goto-activity", label: t("dashboard.common.commandPalette.goActivity"), icon: Activity, action: onClose },
+    { id: "goto-settings", label: t("dashboard.common.commandPalette.goSettings"), icon: Settings, action: onClose },
     { id: "add-widget", label: t("dashboard.common.addWidget"), icon: Plus, shortcut: "A", action: () => { onAddWidget(); onClose(); } },
-    { id: "send-test", label: "Send Test OTP", icon: Mail, action: onClose },
-    { id: "export-data", label: "Export Data", icon: Download, action: onClose },
+    { id: "send-test", label: t("dashboard.common.commandPalette.sendTestOtp"), icon: Mail, action: onClose },
+    { id: "export-data", label: t("dashboard.common.commandPalette.exportData"), icon: Download, action: onClose },
   ];
 
   // Keyboard navigation handler (always active; only acts when open)
