@@ -65,6 +65,8 @@ export {
   MAX_TEXT_BYTES,
   SLUG_RE,
   VARIABLE_NAME_RE,
+  FORBIDDEN_VARIABLE_NAMES,
+  isForbiddenVariableName,
   type CreateTemplateInput,
   type PatchTemplateInput,
   type PreviewInput,

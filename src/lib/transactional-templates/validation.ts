@@ -38,6 +38,46 @@ export const SLUG_RE = /^[a-z][a-z0-9-]{0,79}$/;
  */
 export const VARIABLE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
+// ---- Forbidden (dangerous) variable names -----------------------------------
+
+/**
+ * deep-audit M-TCI-1 — variable names that collide with inherited
+ * Object.prototype members (or the prototype chain itself) can NEVER be
+ * declared as template variables. A template declaring {{toString}} or
+ * {{constructor}} used to be treated as "provided" by the old
+ * `name in provided` check in findMissingVariables (an inherited member
+ * satisfies `in`), so it rendered the inherited native-code function string
+ * (e.g. `function Object() { [native code] }`) instead of failing loudly.
+ *
+ * These names are rejected in BOTH places:
+ *   1. Grammar rejection: extractVariables never extracts them (they are not
+ *      valid variables, exactly like names that fail VARIABLE_NAME_RE).
+ *   2. Missing-variables check: findMissingVariables always reports them as
+ *      missing — they can never be supplied, so a render that somehow has one
+ *      in its required list fails closed with a structured
+ *      missing_template_variables error instead of substituting anything.
+ */
+export const FORBIDDEN_VARIABLE_NAMES: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "toLocaleString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+/** Predicate: is `name` a forbidden (dangerous, inherited-member) variable name? */
+export function isForbiddenVariableName(name: string): boolean {
+  return FORBIDDEN_VARIABLE_NAMES.has(name);
+}
+
 // ---- Zod schemas -----------------------------------------------------------
 
 export const slugSchema = z

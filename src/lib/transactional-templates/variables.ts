@@ -12,7 +12,7 @@
  * no conditionals, no helpers, no triple-brace raw HTML. Humanity has enough
  * programming languages already.
  */
-import { VARIABLE_NAME_RE } from "./validation";
+import { VARIABLE_NAME_RE, isForbiddenVariableName } from "./validation";
 
 // Matches {{name}} where name is letters/digits/underscore starting with a
 // letter. Whitespace inside the braces is tolerated ({{ name }} → "name").
@@ -35,7 +35,10 @@ export function extractVariables(...sources: (string | undefined | null)[]): str
     TOKEN_RE.lastIndex = 0; // reusable regex — reset
     while ((m = TOKEN_RE.exec(src)) !== null) {
       const name = m[1];
-      if (VARIABLE_NAME_RE.test(name)) {
+      // deep-audit M-TCI-1 — dangerous names (toString, constructor, …) are
+      // rejected by the grammar exactly like invalid names: they are not
+      // valid variables, are never extracted, and can never be declared.
+      if (VARIABLE_NAME_RE.test(name) && !isForbiddenVariableName(name)) {
         set.add(name);
       }
       // Names that fail VARIABLE_NAME_RE (e.g. empty or invalid) are simply
@@ -54,5 +57,16 @@ export function findMissingVariables(
   required: string[],
   provided: Record<string, unknown>,
 ): string[] {
-  return required.filter((name) => !(name in provided));
+  return required.filter(
+    (name) =>
+      // deep-audit M-TCI-1 — forbidden names (toString, constructor, …) are
+      // ALWAYS missing: they can never be declared or supplied, so a render
+      // that somehow has one in its required list fails closed.
+      isForbiddenVariableName(name) ||
+      // deep-audit M-TCI-1 — OWN-property check. The old `name in provided`
+      // also matched INHERITED Object.prototype members, so a template
+      // declaring {{toString}} with no supplied value was treated as
+      // "provided" and rendered the inherited native-code function string.
+      !Object.prototype.hasOwnProperty.call(provided, name),
+  );
 }

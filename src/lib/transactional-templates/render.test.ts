@@ -8,6 +8,8 @@ import {
   sanitizeTemplateHtml,
   validateVariableValues,
   previewSchema,
+  isForbiddenVariableName,
+  FORBIDDEN_VARIABLE_NAMES,
 } from "@/lib/transactional-templates";
 
 /**
@@ -99,6 +101,88 @@ describe("findMissingVariables", () => {
 
   it("returns the full list when nothing is provided", () => {
     expect(findMissingVariables(["a", "b", "c"], {})).toEqual(["a", "b", "c"]);
+  });
+});
+
+// ---- deep-audit M-TCI-1: inherited-read wart + dangerous variable names ----
+
+describe("M-TCI-1 — dangerous variable names cannot be declared or inherited", () => {
+  it("extractVariables NEVER extracts dangerous names ({{toString}}, {{constructor}}, {{__proto__}})", () => {
+    // Grammar rejection: dangerous names are not valid variables — exactly
+    // like names that fail VARIABLE_NAME_RE.
+    const vars = extractVariables(
+      "A: {{toString}} B: {{constructor}} C: {{hasOwnProperty}} D: {{name}}",
+    );
+    expect(vars).toEqual(["name"]);
+  });
+
+  it("findMissingVariables treats an inherited-only name (toString) as MISSING, not provided", () => {
+    // deep-audit M-TCI-1 — corrected contract. `name in provided` matched the
+    // inherited Object.prototype member, so {{toString}} with NO supplied
+    // value was previously reported as provided.
+    const missing = findMissingVariables(["toString", "name"], { name: "Alice" });
+    expect(missing).toEqual(["toString"]);
+  });
+
+  it("findMissingVariables fails CLOSED even when a forbidden name is supplied as an own property", () => {
+    // Dangerous names can never be declared: even an own-property value does
+    // not satisfy the required list.
+    const missing = findMissingVariables(["constructor"], { constructor: "supplied" });
+    expect(missing).toEqual(["constructor"]);
+    expect(findMissingVariables(["valueOf"], { valueOf: 1 })).toEqual(["valueOf"]);
+  });
+
+  it("a template declaring {{toString}} with NO value → structured missing-variable error, NOT the native-code string", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hello {{toString}}",
+      html: "<p>{{toString}}</p>",
+      text: "{{toString}}",
+      variables: ["toString"],
+      values: {},
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return; // type-narrow
+    expect(result.code).toBe("missing_template_variables");
+    expect(result.missing).toEqual(["toString"]);
+  });
+
+  it("rendering a dangerous-name template never emits the inherited native-code function string", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hello {{toString}}",
+      html: "<p>{{toString}}</p>",
+      text: "{{toString}}",
+      variables: ["toString", "constructor"],
+      values: {},
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return; // type-narrow
+    // The failure is the structured missing-variables error; the native-code
+    // leak is gone from every field.
+    expect(result.missing.sort()).toEqual(["constructor", "toString"]);
+    expect(JSON.stringify(result)).not.toContain("native code");
+    expect(JSON.stringify(result)).not.toContain("function Object");
+  });
+
+  it("isForbiddenVariableName / FORBIDDEN_VARIABLE_NAMES expose the rejection set", () => {
+    expect(isForbiddenVariableName("toString")).toBe(true);
+    expect(isForbiddenVariableName("constructor")).toBe(true);
+    expect(isForbiddenVariableName("__proto__")).toBe(true);
+    expect(isForbiddenVariableName("name")).toBe(false);
+    expect(isForbiddenVariableName("email")).toBe(false);
+    expect(FORBIDDEN_VARIABLE_NAMES.has("hasOwnProperty")).toBe(true);
+  });
+
+  it("a NORMAL inherited-looking-but-own-supplied variable still renders (no false positives)", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hi {{name}}",
+      html: "<p>{{name}}</p>",
+      text: null,
+      variables: ["name"],
+      values: { name: "Alice" },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.subject).toBe("Hi Alice");
   });
 });
 
