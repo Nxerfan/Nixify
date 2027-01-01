@@ -683,7 +683,7 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
 
       const user = await db.user.findUnique({
         where: { email: testEmail },
-        select: { emailVerified: true, passwordHash: true, fullName: true },
+        select: { id: true, emailVerified: true, passwordHash: true, fullName: true },
       });
       expect(user!.emailVerified).toBe(true);
       const { verifyPassword } = await import("@/lib/auth/password");
