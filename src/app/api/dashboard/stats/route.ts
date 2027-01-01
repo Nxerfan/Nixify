@@ -32,9 +32,25 @@ export async function GET() {
 
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const weekStart = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000); // 7 days incl. today
+  const DAY_MS = 24 * 60 * 60 * 1000;
 
-  const [otpsSentToday, otpsVerifiedAllTime, otpsFailedAllTime, weeklyEvents] =
+  // Build the 7-day series keys + per-day bounds (oldest → newest), keyed by
+  // local calendar day. deep-audit M-DUI-5 — the series is computed with 7
+  // BOUNDED per-day count queries instead of loading EVERY OtpEvent row in
+  // the window (the old findMany had unbounded memory on high-volume
+  // accounts: one row per OTP for 7 days, all materialized at once).
+  // [dayStart, dayStart + 1 day) maps exactly to one local calendar day.
+  const dayKeys: string[] = [];
+  const dayBounds: Array<{ gte: Date; lt: Date }> = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(todayStart.getTime() - i * DAY_MS);
+    dayKeys.push(
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
+    );
+    dayBounds.push({ gte: d, lt: new Date(d.getTime() + DAY_MS) });
+  }
+
+  const [otpsSentToday, otpsVerifiedAllTime, otpsFailedAllTime, ...dailyCounts] =
     await Promise.all([
       db.otpEvent.count({
         where: {
@@ -56,37 +72,23 @@ export async function GET() {
           eventType: "failed",
         },
       }),
-      db.otpEvent.findMany({
-        where: {
-          userId: user.id,
-          eventType: { in: ["requested", "resent"] },
-          createdAt: { gte: weekStart },
-        },
-        select: { createdAt: true },
-      }),
+      // 7 ascending per-day count queries — each bounded to a single day.
+      ...dayBounds.map((bound) =>
+        db.otpEvent.count({
+          where: {
+            userId: user.id,
+            eventType: { in: ["requested", "resent"] },
+            createdAt: { gte: bound.gte, lt: bound.lt },
+          },
+        }),
+      ),
     ]);
-
-  // Build the 7-day series (oldest → newest), keyed by local calendar day.
-  const dayKeys: string[] = [];
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(todayStart.getTime() - i * 24 * 60 * 60 * 1000);
-    dayKeys.push(
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
-    );
-  }
-  const counts = new Map<string, number>(dayKeys.map((k) => [k, 0]));
-  for (const ev of weeklyEvents) {
-    const d = new Date(ev.createdAt);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    const current = counts.get(key);
-    if (current !== undefined) counts.set(key, current + 1);
-  }
 
   return apiOk({
     otpSentToday: otpsSentToday,
     otpsVerifiedAllTime,
     otpsFailedAllTime,
     daysSinceJoined: Math.floor((now.getTime() - user.createdAt.getTime()) / (24 * 60 * 60 * 1000)),
-    dailyOtpSeries: dayKeys.map((date) => ({ date, count: counts.get(date) ?? 0 })),
+    dailyOtpSeries: dayKeys.map((date, i) => ({ date, count: dailyCounts[i] })),
   });
 }
