@@ -12,6 +12,12 @@
  *   - send-message parses --var key=value pairs and sends {to, template_slug,
  *     variables}.
  *   - --help documents the Idempotency-Key resolution order.
+ *   - M-SC-5: `login <api-key>` warns (stderr) that argv leaks the key and
+ *     NEVER echoes it; interactive key entry uses a muted (no-echo) prompt
+ *     (asterisk echo + backspace on a TTY; plain readline fallback otherwise).
+ *   - M-SC-6: the config file is symlink-safe on read AND write (refusal, no
+ *     write through symlinks; parent dirs checked up to the home root) and
+ *     every save chmods the file to 0o600.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
@@ -19,6 +25,7 @@ import os from "os";
 import path from "path";
 import { execFileSync } from "child_process";
 import { createRequire } from "module";
+import { PassThrough } from "stream";
 
 // The CLI is intentionally CommonJS (no build step) — load it via createRequire.
 const require2 = createRequire(import.meta.url);
@@ -369,5 +376,208 @@ describe("API error surface", () => {
     }));
     const code = await cli.cmdSendOtp(["alice@example.com"]);
     expect(code).toBe(1);
+  });
+});
+
+// ---- deep-audit M-SC-5 — argv key exposure + muted prompt -------------------
+
+/** Capture everything written to stderr while fn() runs. */
+function captureStderr(fn) {
+  const orig = process.stderr.write;
+  let out = "";
+  process.stderr.write = (c) => {
+    out += String(c);
+    return true;
+  };
+  try {
+    return { result: fn(), out };
+  } finally {
+    process.stderr.write = orig;
+  }
+}
+
+/** Capture everything written to stdout while fn() runs. */
+function captureStdout(fn) {
+  const orig = process.stdout.write;
+  let out = "";
+  process.stdout.write = (c) => {
+    out += String(c);
+    return true;
+  };
+  try {
+    return { result: fn(), out };
+  } finally {
+    process.stdout.write = orig;
+  }
+}
+
+/**
+ * Swap process.stdin for a fake stream (vitest exposes stdin as a getter-only
+ * property, so plain assignment throws — defineProperty works and restores the
+ * original descriptor). Returns a restore() function.
+ */
+function swapStdin(fake) {
+  const origDesc = Object.getOwnPropertyDescriptor(process, "stdin");
+  Object.defineProperty(process, "stdin", {
+    value: fake,
+    configurable: true,
+    writable: true,
+    enumerable: !!origDesc && !!origDesc.enumerable,
+  });
+  return () => Object.defineProperty(process, "stdin", origDesc);
+}
+
+describe("M-SC-5 — argv key exposure + muted (hidden-input) prompt", () => {
+  const ARGV_KEY = "mg_live_argv_secret_DO_NOT_ECHO_0123456789";
+
+  it("login via argv prints a WARNING to stderr and NEVER echoes the key (still saves it)", () => {
+    const cap = captureStdout(() => captureStderr(() => cli.cmdLogin([ARGV_KEY])));
+    const stderrOut = cap.result.out;
+    const stdoutOut = cap.out;
+
+    // Backward compatible: the argv key is still accepted and saved.
+    expect(cap.result.result).toBe(0);
+    expect(cli.loadConfig().apiKey).toBe(ARGV_KEY);
+
+    // The warning is on stderr and points at safer alternatives.
+    expect(stderrOut).toMatch(/Warning: the API key was passed as a command-line argument/);
+    expect(stderrOut).toMatch(/ps/);
+    expect(stderrOut).toMatch(/shell history/);
+    expect(stderrOut).toMatch(/NIXIFY_API_KEY/);
+
+    // The key itself is NEVER echoed anywhere.
+    expect(stderrOut + stdoutOut).not.toContain(ARGV_KEY);
+  });
+
+  it("promptMuted non-TTY fallback returns the entered value (no local echo)", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (c) => {
+      out += c.toString("utf8");
+    });
+
+    const p = cli.promptMuted("Enter key: ", { input, output });
+    input.write("mg_test_typed_secret\n");
+    await expect(p).resolves.toBe("mg_test_typed_secret");
+
+    // The question is shown; neither the value nor asterisks are echoed.
+    expect(out).toContain("Enter key:");
+    expect(out).not.toContain("*");
+    expect(out).not.toContain("mg_test_typed_secret");
+  });
+
+  it("promptMuted TTY raw mode echoes ONLY asterisks; backspace works; Enter submits", async () => {
+    const input = new PassThrough();
+    Object.defineProperty(input, "isTTY", { value: true });
+    const rawModes = [];
+    input.setRawMode = (m) => rawModes.push(m);
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (c) => {
+      out += c.toString("utf8");
+    });
+
+    const p = cli.promptMuted("Enter key: ", { input, output });
+    input.write("abc"); // *** echoed
+    input.write("\u007f"); // backspace erases "c"
+    input.write("d\r"); // "d" echoed as *, then Enter submits
+    await expect(p).resolves.toBe("abd");
+
+    expect(out).toContain("Enter key:");
+    expect(out).toContain("***"); // asterisks only…
+    expect(out).toContain("\b \b"); // …backspace erases the asterisk…
+    expect(out).not.toContain("abd"); // …the value itself is NEVER echoed.
+    expect(rawModes).toEqual([true, false]); // raw mode entered and restored
+  });
+
+  it("promptMuted TTY raw mode Ctrl-C resolves null (cancelled, no value leaked)", async () => {
+    const input = new PassThrough();
+    Object.defineProperty(input, "isTTY", { value: true });
+    input.setRawMode = () => {};
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (c) => {
+      out += c.toString("utf8");
+    });
+
+    const p = cli.promptMuted("Enter key: ", { input, output });
+    input.write("ab\u0003"); // a, b, Ctrl-C
+    await expect(p).resolves.toBeNull();
+    expect(out).toContain("**");
+    expect(out).not.toContain("ab\r");
+  });
+
+  it("login with NO argv key prompts with the muted prompt and saves it (no argv warning)", async () => {
+    const fakeStdin = new PassThrough();
+    const restoreStdin = swapStdin(fakeStdin);
+    const origErr = process.stderr.write;
+    const origOut = process.stdout.write;
+    let stderrOut = "";
+    let stdoutOut = "";
+    process.stderr.write = (c) => {
+      stderrOut += String(c);
+      return true;
+    };
+    process.stdout.write = (c) => {
+      stdoutOut += String(c);
+      return true;
+    };
+    try {
+      // cmdLogin([]) returns a Promise in the interactive branch.
+      const p = cli.cmdLogin([]);
+      fakeStdin.write("mg_live_prompted_key_9876543210\n");
+      const code = await p;
+      expect(code).toBe(0);
+      expect(cli.loadConfig().apiKey).toBe("mg_live_prompted_key_9876543210");
+      // No argv warning (the key never touched argv)…
+      expect(stderrOut).not.toMatch(/Warning: the API key was passed as a command-line argument/);
+      // …and the key is never echoed anywhere.
+      expect(stderrOut + stdoutOut).not.toContain("mg_live_prompted_key_9876543210");
+    } finally {
+      process.stderr.write = origErr;
+      process.stdout.write = origOut;
+      restoreStdin();
+    }
+  });
+
+  it("login with NO argv key and empty input aborts with a clear error (exit 1)", async () => {
+    const fakeStdin = new PassThrough();
+    const restoreStdin = swapStdin(fakeStdin);
+    const origErr = process.stderr.write;
+    let stderrOut = "";
+    process.stderr.write = (c) => {
+      stderrOut += String(c);
+      return true;
+    };
+    try {
+      const p = cli.cmdLogin([]);
+      fakeStdin.write("\n");
+      const code = await p;
+      expect(code).toBe(1);
+      expect(stderrOut).toMatch(/No API key provided/);
+      expect(cli.loadConfig()).toBe(null); // nothing saved
+    } finally {
+      process.stderr.write = origErr;
+      restoreStdin();
+    }
+  });
+
+  it("init prompts for the key with the muted prompt and stores key + baseUrl", async () => {
+    const fakeStdin = new PassThrough();
+    const restoreStdin = swapStdin(fakeStdin);
+    try {
+      const p = cli.cmdInit();
+      fakeStdin.write("mg_live_init_key_5555555555\n");
+      await new Promise((r) => setTimeout(r, 25));
+      fakeStdin.write("https://api.nixify.ir\n");
+      const code = await p;
+      expect(code).toBe(0);
+      const cfg = cli.loadConfig();
+      expect(cfg.apiKey).toBe("mg_live_init_key_5555555555");
+      expect(cfg.baseUrl).toBe("https://api.nixify.ir");
+    } finally {
+      restoreStdin();
+    }
   });
 });
