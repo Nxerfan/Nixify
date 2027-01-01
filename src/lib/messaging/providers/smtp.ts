@@ -107,27 +107,67 @@ export class SmtpEmailProvider implements EmailProvider {
       // hard reject suppresses the address just like an async provider
       // bounce webhook would. Config errors (auth/connection) get no bounce
       // classification (the message never reached the rejection stage).
+      //
+      // STRICT-RECHECK ITEMS 20 + 22 — RETRYABLE = provably not sent. The
+      // pipeline uses `retryable` to decide (a) bounded re-attempt eligibility
+      // and (b) whether the consumed quota unit is refunded. The safe set is
+      // errors where the message provably never reached the recipient's
+      // server:
+      //   - connection never established (ECONNREFUSED / ENOTFOUND /
+      //     ECONNTIMEOUT / EGREETING / auth failures) — nothing was sent;
+      //   - envelope rejected (EENVELOPE: MAIL FROM / RCPT TO refused) — the
+      //     server accepted nothing;
+      //   - message rejected (EMESSAGE: DATA rejected by the server);
+      //   - 4xx soft reject (smtpBounceType "soft") — explicit refusal.
+      // Ambiguous mid-session deaths (ECONNECTION, ETIMEDOUT after DATA may
+      // have been transmitted) are NEVER retryable — re-sending could
+      // duplicate the message.
       const raw = err instanceof Error ? err.message : String(err);
       const code = (err as { code?: string } | null)?.code ?? "";
       const responseCode = (err as { responseCode?: number } | null)?.responseCode;
-      const isConfig =
+      const connectionNeverEstablished =
         code.startsWith("EAUTH") ||
         code === "ECONNTIMEOUT" ||
         code === "ENOTFOUND" ||
         code === "ECONNREFUSED" ||
-        /auth|credential|login/i.test(raw);
+        code.startsWith("EGREETING");
+      const envelopeOrMessageRejected =
+        code.startsWith("EENVELOPE") || code.startsWith("EMESSAGE");
+      const authRejected = /auth|credential|login/i.test(raw);
+      // Mid-session socket death / timeout AFTER the connection was
+      // established: DATA may already have been transmitted — the outcome is
+      // ambiguous and must never be auto-retried or refunded.
+      const ambiguousMidSession =
+        code === "ECONNECTION" || code.startsWith("ETIMEDOUT");
+      const isConfig = connectionNeverEstablished || authRejected;
       const smtpBounceType: "hard" | "soft" | undefined =
         !isConfig && typeof responseCode === "number" && responseCode >= 500
           ? "hard"
           : !isConfig && typeof responseCode === "number" && responseCode >= 400
             ? "soft"
             : undefined;
+      // PROVABLY NOT SENT — retryable is true only when the error guarantees
+      // the message never reached the recipient's server: the connection was
+      // never established (incl. auth rejected pre-session), the ENVELOPE or
+      // MESSAGE was explicitly rejected, or the server gave a 4xx soft
+      // refusal. A 5xx hard reject is a real delivery attempt against a bad
+      // address — provably refused, but NOT retryable (retrying can never
+      // succeed) and NOT refundable (real send work was performed).
+      const provablyNotSent =
+        !ambiguousMidSession &&
+        smtpBounceType !== "hard" &&
+        (connectionNeverEstablished ||
+          authRejected ||
+          envelopeOrMessageRejected ||
+          smtpBounceType === "soft");
+      const retryable = provablyNotSent;
       const classification: "provider_error" | "configuration_error" =
         isConfig ? "configuration_error" : "provider_error";
       throw new ProviderError(
         classification,
         isConfig ? "SMTP configuration error" : "SMTP delivery failed",
         smtpBounceType,
+        retryable,
       );
     }
   }

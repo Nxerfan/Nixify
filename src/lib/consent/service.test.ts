@@ -10,6 +10,8 @@ import {
   suppressEmail,
   unsuppressEmail,
   unsuppressByPublicId,
+  getActiveSuppressionByEmail,
+  getCrossTenantDeliverabilitySuppression,
   getMarketingEligibility,
   getMarketingEligibilityByEmail,
   getConsentSummary,
@@ -529,6 +531,49 @@ describe.skipIf(!RUN)("Consent & Suppression — DB integration (audit revision)
     expect(events.length).toBe(1);
     expect(events[0].operation).toBe(SUPPRESSION_OPERATIONS.SUPPRESS);
     expect(events[0].action).toBe("suppressed");
+  });
+
+  // ─── STRICT-RECHECK ITEM 19 — the unsubscribe/resubscribe cycle is honest ───
+
+  it("FULL CYCLE: subscribe → unsubscribe → resubscribe → marketing eligibility is restored", async () => {
+    const email = uniqueEmail("cs-cycle");
+    const upsert = await upsertContact(userA, { email, source: "api" });
+    const contactId = upsert.contact.id;
+
+    // Start subscribed.
+    await subscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.DASHBOARD });
+    let eligible = await getMarketingEligibilityByEmail(userA, email);
+    expect(eligible.eligible).toBe(true);
+
+    // Unsubscribe (marketing status + suppression).
+    await unsubscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.UNSUBSCRIBE });
+    eligible = await getMarketingEligibilityByEmail(userA, email);
+    expect(eligible.eligible).toBe(false);
+
+    // Resubscribe — the ordinary cycle must work for unsubscribe (liftable).
+    const resub = await subscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.UNSUBSCRIBE });
+    expect(resub.status).not.toBe("blocked");
+    eligible = await getMarketingEligibilityByEmail(userA, email);
+    expect(eligible.eligible).toBe(true);
+  });
+
+  it("CYCLE with complaint: unsubscribe → complaint → resubscribe is BLOCKED (provider reason wins)", async () => {
+    const email = uniqueEmail("cs-cycle-complaint");
+    const upsert = await upsertContact(userA, { email, source: "api" });
+    const contactId = upsert.contact.id;
+
+    await subscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.DASHBOARD });
+    await unsubscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.UNSUBSCRIBE });
+    // A provider complaint arrives while unsubscribed (stronger reason).
+    await suppressEmail({
+      userId: userA, email, reason: SUPPRESSION_REASONS.COMPLAINT, source: CONSENT_SOURCES.SYSTEM,
+    });
+    // Resubscribe is refused — the complaint outranks the user's click.
+    await expect(
+      subscribeContact({ userId: userA, contactId: contactId, source: CONSENT_SOURCES.UNSUBSCRIBE }),
+    ).rejects.toThrow(/complaint/);
+    const eligible = await getMarketingEligibilityByEmail(userA, email);
+    expect(eligible.eligible).toBe(false);
   });
 
   // ─── STRICT-RECHECK ITEM 18 — reason precedence + lift protection ───

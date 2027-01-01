@@ -24,15 +24,17 @@ import {
 // ---- Canonical unsubscribe + postal footer --------------------------------
 
 /**
- * The sender's valid physical postal address (CAN-SPAM §5(f)(2) / GDPR
+ * The sender's valid physical postal address (CAN-SPAM §5(d)-(f) / GDPR
  * transparency). Configured once per platform via the MARKETING_POSTAL_ADDRESS
  * env var — the sender is the platform operator (the SMTP envelope sender),
  * not the individual campaign author. Returned trimmed, or null when unset.
  *
- * When unset, marketing mail still goes out WITHOUT the postal line (fail-open
- * so existing deployments keep working) — operators sending marketing mail
- * MUST set it (see docs/EMAIL-DELIVERABILITY.md). A structured warning is
- * logged once per process by warnIfPostalAddressMissing().
+ * STRICT-RECHECK ITEM 19 — fail-closed: when unset (or whitespace-only),
+ * marketing mail is REFUSED (assertMarketingPostalAddress throws). The
+ * historical fail-open behavior (send without the postal line + warn once)
+ * was a CAN-SPAM §5(d) violation and is gone; warnIfPostalAddressMissing()
+ * survives only as a defense-in-depth log for paths that somehow reach the
+ * footer builder without passing the assert.
  */
 export function getMarketingPostalAddress(): string | null {
   const raw = process.env.MARKETING_POSTAL_ADDRESS;
@@ -41,14 +43,44 @@ export function getMarketingPostalAddress(): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/**
+ * STRICT-RECHECK ITEM 19 — marketing compliance is FAIL-CLOSED: when
+ * MARKETING_POSTAL_ADDRESS is not configured, marketing mail (broadcasts +
+ * marketing-class transactional/automation sends) is REFUSED with a clear
+ * error. Previously marketing mail was sent WITHOUT the required physical
+ * postal address footer (fail-open) — a CAN-SPAM §5(d) violation.
+ */
+export class MarketingPostalAddressMissingError extends Error {
+  constructor() {
+    super(
+      "MARKETING_POSTAL_ADDRESS is not configured — marketing mail is refused. " +
+        "Set the physical postal address in the deployment environment to enable marketing sends.",
+    );
+    this.name = "MarketingPostalAddressMissingError";
+  }
+}
+
+/** Throw when the operator has not configured a physical postal address.
+ *  Every marketing send path (broadcast launch/dispatch, marketing-class
+ *  messaging, automation) calls this BEFORE any recipient is contacted. */
+export function assertMarketingPostalAddress(): void {
+  if (!getMarketingPostalAddress()) {
+    throw new MarketingPostalAddressMissingError();
+  }
+}
+
 let postalWarned = false;
-/** Log a single structured warning per process when marketing mail is sent
- *  without a configured postal address (compliance gap — operator action). */
+/** Log a single structured warning per process when marketing mail somehow
+ *  reaches the footer builder without a configured postal address.
+ *  UNREACHABLE on the fixed paths (launchBroadcast, dispatch, and the
+ *  marketing messaging class all call assertMarketingPostalAddress first) —
+ *  this is a defense-in-depth tripwire for future send paths, not a license
+ *  to send non-compliant mail. */
 export function warnIfPostalAddressMissing(): void {
   if (!postalWarned && !getMarketingPostalAddress()) {
     postalWarned = true;
     console.warn(
-      "[marketing] MARKETING_POSTAL_ADDRESS is not set — marketing/broadcast/automation mail is being sent WITHOUT the required physical postal address footer. Set it in the deployment environment.",
+      "[marketing] MARKETING_POSTAL_ADDRESS is not set — a marketing footer was built WITHOUT the physical postal address. The marketing send gates should have refused this send (strict-recheck item 19); investigate the path that reached the footer builder.",
     );
   }
 }

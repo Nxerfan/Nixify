@@ -153,18 +153,29 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // The unsubscribe URL build is best-effort with a safe fallback — if the
     // app origin is not configured the send still goes out (postal footer
     // still appended) and a structured warning is logged.
+    // STRICT-RECHECK ITEM 19 — the unsubscribe token is REQUIRED for a
+    // marketing send (RFC 8058 one-click header + footer link): a marketing
+    // email without a working unsubscribe mechanism must never be sent.
     let marketingUnsubscribeUrl: string | null = null;
+    let marketingUnsubscribeToken: string | null = null;
     try {
       const token = await mintUnsubscribeToken({
         userId,
         contactId: contactResult.contact.id,
         email: contactResult.contact.email,
       });
+      marketingUnsubscribeToken = token;
       marketingUnsubscribeUrl = buildUnsubscribeUrl(token);
     } catch {
       console.error("[automation] safe_error_code: unsubscribe_url_build_failed", {
         jobId: job.jobId,
       });
+      await failJob(
+        job.jobId,
+        "validation_error [unsubscribe_url_build_failed]",
+        job.lockedBy,
+      );
+      return;
     }
 
     // Reuse Phase 4's sendTransactionalEmail — it handles template/version
@@ -182,24 +193,41 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
         environment: environment ?? undefined,
         mailClass: "marketing",
         marketingUnsubscribeUrl,
+        marketingUnsubscribeToken,
       },
       getEmailProviderForService("transactional"),
     );
 
-    // The send either succeeded, was a replay (idempotent — no double send),
-    // or failed (status=failed/rejected). In all cases, the job completes —
-    // Phase 4 messaging idempotency handles retries at the message level.
-    if (sendResult.status === "sent" || sendResult.replay) {
+    // The send succeeded (fresh send, OR an idempotent replay of an ALREADY
+    // SENT message), or another worker owns the in-flight row (replay of a
+    // pending claim — the row, not this job, owns the outcome). Complete.
+    //
+    // STRICT-RECHECK ITEM 21 — a replay of a FAILED outcome must NOT complete
+    // the job. Previously ANY replay (including a replay of a transiently
+    // failed send) completed the job, so the welcome email was silently lost:
+    // the job "retried" but the messaging layer replayed the failure and the
+    // processor treated that as success. Now a failed outcome (replayed or
+    // fresh) drives retry/fail below — and with the messaging re-claim
+    // (bounded, single-flight), a retried job GENUINELY re-sends.
+    if (
+      sendResult.status === "sent" ||
+      (sendResult.replay && sendResult.status === "pending")
+    ) {
       await completeJob(job.jobId, job.lockedBy);
       return;
     }
 
-    // Send failed — classify the error using safe classifications.
+    // Send failed (fresh or replayed) — classify the error using safe
+    // classifications. Re-attemptable codes → job retry (the job's own
+    // maxAttempts=5 bounds this; the messaging row's attempts cap bounds the
+    // actual re-sends — a job retry against an attempts-exhausted row
+    // replays the failure and eventually fails the job, no infinite loop).
     const errorCode = sendResult.errorCode ?? "provider_error";
     const safeError = safeErrorForPersistence(new Error(errorCode), `messaging ${errorCode}`);
 
     // Permanent failures (configuration) → fail the job immediately.
-    // Transient failures (provider errors) → retry with backoff.
+    // Transient failures (provably-not-sent provider errors, soft bounces,
+    // quota/rate limits) → retry with backoff.
     if (isTransientMessagingError(errorCode)) {
       await retryJob(job.jobId, safeError, job.lockedBy);
     } else {
@@ -365,7 +393,13 @@ async function getTemplateSlug(userId: number, templateId: number): Promise<stri
 
 /** Classify a messaging error code as transient or permanent. */
 function isTransientMessagingError(errorCode: string): boolean {
-  if (errorCode === "provider_error") return true;
+  // STRICT-RECHECK ITEM 21/22 — provably-not-sent provider failures and soft
+  // bounces are re-attemptable (the messaging layer re-claims the failed row,
+  // bounded by MAX_SEND_ATTEMPTS); quota/rate limits reset over time.
+  if (errorCode === "provider_retryable") return true;
+  if (errorCode === "provider_error") return false; // ambiguous mid-session failure — NEVER auto-re-sent
+  if (errorCode === "bounce_soft") return true;
+  if (errorCode === "bounce_hard") return false;
   if (errorCode === "quota_exhausted") return true;
   if (errorCode === "rate_limited") return true;
   return false;

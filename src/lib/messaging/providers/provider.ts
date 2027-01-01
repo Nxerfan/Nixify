@@ -134,16 +134,44 @@ export class ProviderError extends Error {
    * hard/soft bucket is carried; the raw SMTP response text never leaks.
    */
   smtpBounceType?: "hard" | "soft";
+  /**
+   * STRICT-RECHECK ITEMS 20 + 22 — PROVABLY NOT SENT. True only when the
+   * error guarantees the message never left this process toward the
+   * recipient's mail server:
+   *   - the connection was never established (ECONNREFUSED / ENOTFOUND /
+   *     ECONNTIMEOUT connect+greeting phases, auth failures) — nothing was
+   *     transmitted;
+   *   - the server rejected the ENVELOPE (EENVELOPE: MAIL FROM / RCPT TO
+   *     refused) — no DATA was accepted;
+   *   - the server rejected the MESSAGE (EMESSAGE: DATA rejected) — the
+   *     server explicitly refused delivery;
+   *   - a 4xx soft reject (smtpBounceType "soft") — the server explicitly
+   *     refused the message.
+   *
+   * FALSE for ambiguous outcomes (mid-session socket death ECONNECTION,
+   * socket timeout ETIMEDOUT after DATA may have been transmitted) — those
+   * can NEVER be re-sent automatically (double-send risk) and NEVER get a
+   * quota refund.
+   *
+   * Only errors with retryable=true (and a non-hard smtpBounceType) are
+   * eligible for bounded re-attempt and for refunding the consumed quota
+   * unit in the messaging/broadcast pipelines.
+   */
+  retryable?: boolean;
   constructor(
     classification: "provider_error" | "configuration_error",
     message: string,
     smtpBounceType?: "hard" | "soft",
+    retryable?: boolean,
   ) {
     super(message);
     this.name = "ProviderError";
     this.classification = classification;
     if (smtpBounceType) {
       this.smtpBounceType = smtpBounceType;
+    }
+    if (retryable !== undefined) {
+      this.retryable = retryable;
     }
   }
 }

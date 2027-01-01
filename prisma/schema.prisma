@@ -640,7 +640,15 @@ model EmailMessage {
   requestFingerprint String?
   errorCode          String?
   errorMessage       String?
-  createdAt          DateTime  @default(now())
+  /**
+   * STRICT-RECHECK ITEM 22 — bounded single-flight retry attempts. Counts
+   * provider send attempts on this message row (first attempt + bounded
+   * re-attempts after provably-not-sent failures; the cap is
+   * MAX_SEND_ATTEMPTS in the messaging service). Sent/rejected/ambiguous
+   * failures never re-attempt.
+   */
+  attempts           Int       @default(0)
+  createdAt           DateTime  @default(now())
   // Auto-managed mutation timestamp. Doubles as the pending-takeover
   // heartbeat: a pending claim row older than PENDING_TAKEOVER_MS (see the
   // messaging service) can be adopted by a replaying request, which refreshes
@@ -1166,6 +1174,14 @@ model BroadcastRecipient {
   sentAt             DateTime?
   failedAt           DateTime?
   errorCode          String?
+  /**
+   * STRICT-RECHECK ITEM 20 — bounded retry attempts. A recipient that fails
+   * with a provably-not-sent error (connection never established / envelope
+   * rejected / 4xx soft reject) is re-queued (dispatching → pending) up to
+   * MAX_RECIPIENT_ATTEMPTS times; ambiguous failures (mid-session socket
+   * death) and hard bounces stay terminal — they are never re-sent.
+   */
+  attempts           Int       @default(0)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 

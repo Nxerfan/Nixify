@@ -470,7 +470,15 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
 
   // ---- Send returned status=failed (classification via errorCode) --------
 
-  it("send returns failed + provider_error → retryJob (transient)", async () => {
+  it("STRICT-RECHECK ITEM 21: send returns failed + provider_error → failJob (ambiguous — the old retry was a fake)", async () => {
+    // CORRECTED TEST (assertion changed because the OLD contract was the
+    // defect): provider_error is the AMBIGUOUS bucket (mid-session socket
+    // death — the mail may have been delivered). The old code retried the
+    // job, but the retry hit the messaging idempotency row and REPLAYED the
+    // failure without ever re-sending — a fake retry loop that silently
+    // dropped the welcome email. The messaging layer now never re-sends an
+    // ambiguous failure, so the job fails fast instead. Provably-not-sent
+    // failures come back as provider_retryable (retried — see below).
     mockedSend.mockResolvedValue({
       messageId: "msg_fail",
       status: "failed",
@@ -478,6 +486,40 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
       created: true,
       errorCode: "provider_error",
       errorMessage: "SMTP timeout",
+    } as any);
+
+    await processOtpVerifiedJob(makeJob());
+
+    expect(mockedFail).toHaveBeenCalledTimes(1);
+    expect(mockedRetry).not.toHaveBeenCalled();
+    expect(mockedComplete).not.toHaveBeenCalled();
+  });
+
+  it("STRICT-RECHECK ITEM 21: send returns failed + provider_retryable → retryJob (provably not sent — genuinely re-sent)", async () => {
+    mockedSend.mockResolvedValue({
+      messageId: "msg_fail2",
+      status: "failed",
+      replay: false,
+      created: true,
+      errorCode: "provider_retryable",
+      errorMessage: "SMTP configuration error",
+    } as any);
+
+    await processOtpVerifiedJob(makeJob());
+
+    expect(mockedRetry).toHaveBeenCalledTimes(1);
+    expect(mockedFail).not.toHaveBeenCalled();
+    expect(mockedComplete).not.toHaveBeenCalled();
+  });
+
+  it("STRICT-RECHECK ITEM 21: send returns failed + bounce_soft → retryJob (4xx greylisting is transient)", async () => {
+    mockedSend.mockResolvedValue({
+      messageId: "msg_fail3",
+      status: "failed",
+      replay: false,
+      created: true,
+      errorCode: "bounce_soft",
+      errorMessage: "Recipient mail server temporarily rejected the message (soft bounce).",
     } as any);
 
     await processOtpVerifiedJob(makeJob());

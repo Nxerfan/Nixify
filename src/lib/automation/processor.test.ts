@@ -740,7 +740,15 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
 
   // ---- Messaging failure handling ---------------------------------------
 
-  it("messaging failure (status=failed, errorCode=provider_error) → job RETRIED (transient)", async () => {
+  it("STRICT-RECHECK ITEM 21: ambiguous provider_error (mid-session failure) → job FAILED (the old retry was a fake)", async () => {
+    // CORRECTED TEST (the assertion changed because the OLD contract was the
+    // defect): provider_error is the AMBIGUOUS bucket (mid-session socket
+    // death — the mail may have been delivered). The old code retried the
+    // job, but the job retry hit the messaging idempotency row and REPLAYED
+    // the failure without ever re-sending — a fake retry loop that burned
+    // job attempts while silently dropping the welcome email. Now: the
+    // messaging layer never re-sends an ambiguous failure, so the job fails
+    // fast with the safe classification.
     const tmpl = await createCompatibleTemplate({
       slug: "provider-fail-" + randomUUID().slice(0, 8),
     });
@@ -764,12 +772,99 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     await processOtpVerifiedJob(queuedJob);
 
     const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("failed"); // ambiguous — never auto re-sent
+    expect(fresh!.lastError).toContain("provider_error");
+  });
+
+  it("STRICT-RECHECK ITEM 21: provably-not-sent provider_retryable → job RETRIED (and the messaging layer genuinely re-sends)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "retryable-fail-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, {
+      enabled: true,
+      templateId: tmpl.id,
+    });
+
+    vi.mocked(sendTransactionalEmail).mockResolvedValue({
+      messageId: "msg-fail-retryable",
+      status: "failed",
+      replay: false,
+      created: true,
+      errorCode: "provider_retryable",
+      errorMessage: "Email provider delivery failed.",
+    });
+
+    const payload = buildPayload({ email: "retryablefail@example.com" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
     expect(fresh!.status).toBe("pending"); // retried with backoff
     expect(fresh!.availableAt.getTime()).toBeGreaterThan(Date.now()); // backoff applied
     expect(fresh!.lockedAt).toBeNull();
     expect(fresh!.lockedBy).toBeNull();
-    expect(fresh!.lastError).toContain("provider_error");
+    expect(fresh!.lastError).toContain("provider_retryable");
     expect(fresh!.failedAt).toBeNull();
+  });
+
+  it("STRICT-RECHECK ITEM 21: a REPLAY of a FAILED outcome must NOT complete the job (the old code did — welcome silently lost)", async () => {
+    // This is the core welcome-re-send defect: messaging returned
+    // {status:"failed", replay:true} (e.g. attempts exhausted, or a concurrent
+    // retryer won the re-claim) and the old processor treated ANY replay as
+    // success → completeJob → the welcome email was silently dropped. Now a
+    // failed outcome drives retry/fail regardless of the replay flag.
+    const tmpl = await createCompatibleTemplate({
+      slug: "replay-fail-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, {
+      enabled: true,
+      templateId: tmpl.id,
+    });
+
+    vi.mocked(sendTransactionalEmail).mockResolvedValue({
+      messageId: "msg-replay-fail",
+      status: "failed",
+      replay: true,
+      created: false,
+      errorCode: "provider_retryable",
+      errorMessage: "Email provider delivery failed.",
+    });
+
+    const payload = buildPayload({ email: "replayfail@example.com" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("pending"); // NOT completed — retry/fail path
+    expect(fresh!.failedAt).toBeNull();
+    // replay+pending (owned elsewhere) still completes — same file, new test:
+  });
+
+  it("STRICT-RECHECK ITEM 21: a REPLAY of a PENDING claim still completes the job (the row owns the outcome)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "replay-pending-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, {
+      enabled: true,
+      templateId: tmpl.id,
+    });
+
+    vi.mocked(sendTransactionalEmail).mockResolvedValue({
+      messageId: "msg-replay-pending",
+      status: "pending",
+      replay: true,
+      created: false,
+    } as any);
+
+    const payload = buildPayload({ email: "replaypending@example.com" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed");
   });
 
   it("messaging failure (status=failed, errorCode=configuration_error) → job FAILED permanently", async () => {

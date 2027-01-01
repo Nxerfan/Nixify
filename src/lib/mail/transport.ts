@@ -78,21 +78,39 @@ export class SmtpMailTransport implements MailTransport, MailSender {
     // If no explicit config is provided, resolve through the canonical
     // service-aware loader (which reads the same legacy SMTP_* env vars).
     this.config = config ?? loadSmtpConfig("transactional");
-    this.transporter = nodemailer.createTransport({
+    // BOUNDED TIMEOUTS (audited fix): previously the transport had NO
+    // connection/greeting/socket timeouts — a stalled SMTP relay could hang
+    // a serverless invocation until the platform's own timeout killed it.
+    // Defaults: 20s connect, 20s greeting, 60s socket (our mail is small;
+    // large-attachment senders can raise SMTP_SOCKET_TIMEOUT_MS).
+    const baseOptions = {
       host: this.config.host,
       port: this.config.port,
       secure: this.config.port === 465,
       auth: { user: this.config.user, pass: this.config.pass },
       requireTLS: true,
-      // BOUNDED TIMEOUTS (audited fix): previously the transport had NO
-      // connection/greeting/socket timeouts — a stalled SMTP relay could hang
-      // a serverless invocation until the platform's own timeout killed it.
-      // Defaults: 20s connect, 20s greeting, 60s socket (our mail is small;
-      // large-attachment senders can raise SMTP_SOCKET_TIMEOUT_MS).
       connectionTimeout: smtpTimeoutMs("SMTP_CONNECTION_TIMEOUT_MS", 20_000),
       greetingTimeout: smtpTimeoutMs("SMTP_GREETING_TIMEOUT_MS", 20_000),
       socketTimeout: smtpTimeoutMs("SMTP_SOCKET_TIMEOUT_MS", 60_000),
-    });
+    };
+    // STRICT-RECHECK ITEM 23 — CONNECTION POOLING (was: a brand-new TCP+TLS
+    // +AUTH handshake for EVERY message — a broadcast batch of 25 paid the
+    // full handshake 25 times, throttling throughput and hammering the
+    // relay). Pooled connections are reused up to SMTP_POOL_MAX_MESSAGES
+    // messages before recycling; SMTP_POOL=false is an explicit escape
+    // hatch (one fresh connection per message, the old behavior). Bounded
+    // by SMTP_POOL_MAX_CONNECTIONS (default 3). The two createTransport
+    // branches mirror nodemailer's pooled vs plain transport types.
+    if (smtpPoolEnabled()) {
+      this.transporter = nodemailer.createTransport({
+        ...baseOptions,
+        pool: true,
+        maxConnections: smtpPoolBoundedInt("SMTP_POOL_MAX_CONNECTIONS", 3, 1, 10),
+        maxMessages: smtpPoolBoundedInt("SMTP_POOL_MAX_MESSAGES", 100, 1, 1000),
+      });
+    } else {
+      this.transporter = nodemailer.createTransport({ ...baseOptions });
+    }
   }
 
   async send(arg: MailMessage | string, subject?: string, text?: string, html?: string) {
@@ -163,7 +181,16 @@ export const GmailSmtpTransport = SmtpMailTransport;
 
 // ---- Service-aware transport cache ----------------------------------------
 
-const transportCache = new Map<EmailService, MailTransport>();
+/**
+ * STRICT-RECHECK ITEM 23 — CACHE INVALIDATION. The cache was previously keyed
+ * by service ONLY and checked BEFORE reading MAIL_TRANSPORT, so a selector
+ * change (tests, future runtime reconfiguration) kept serving the stale
+ * transport forever — the module docs even CLAIMED "configuration is read at
+ * call time". Now the cache key includes the selector VALUE: same selector
+ * → cached instance reused (pooling preserved); changed selector → the new
+ * transport is built and cached. No test hook required for correctness.
+ */
+const transportCache = new Map<string, MailTransport>();
 
 /**
  * Valid MAIL_TRANSPORT values. Anything else fails closed.
@@ -186,15 +213,16 @@ const VALID_MAIL_TRANSPORTS = new Set(["smtp", "gmail", "console"]);
  * preserve the isolation boundary.
  */
 export function createMailTransportForService(service: EmailService): MailTransport {
-  const cached = transportCache.get(service);
-  if (cached) return cached;
-
   const choice = (process.env.MAIL_TRANSPORT ?? "smtp").toLowerCase();
   if (!VALID_MAIL_TRANSPORTS.has(choice)) {
     throw new Error(
       `Unknown MAIL_TRANSPORT='${choice}'. Supported: smtp, gmail, console.`,
     );
   }
+  // Cache keyed by (service, selector) — see the cache invalidation note.
+  const cacheKey = `${service}|${choice}`;
+  const cached = transportCache.get(cacheKey);
+  if (cached) return cached;
 
   let transport: MailTransport;
   if (choice === "console") {
@@ -211,7 +239,7 @@ export function createMailTransportForService(service: EmailService): MailTransp
     transport = new SmtpMailTransport(config);
   }
 
-  transportCache.set(service, transport);
+  transportCache.set(cacheKey, transport);
   return transport;
 }
 
@@ -256,4 +284,28 @@ export function smtpTimeoutMs(envName: string, defaultMs: number): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 1000) return defaultMs;
   return Math.min(parsed, 10 * 60 * 1000); // capped at 10 minutes
+}
+
+/**
+ * STRICT-RECHECK ITEM 23 — pooling master switch. Pooling is ON by default
+ * (the defect was its absence); SMTP_POOL=false (any case) is the explicit
+ * operator escape hatch. Any other value keeps pooling enabled.
+ */
+export function smtpPoolEnabled(): boolean {
+  const raw = (process.env.SMTP_POOL ?? "").trim().toLowerCase();
+  return raw !== "false";
+}
+
+/**
+ * STRICT-RECHECK ITEM 23 — bounded pooling knob (SMTP_POOL_MAX_CONNECTIONS /
+ * SMTP_POOL_MAX_MESSAGES). Invalid, non-numeric, or out-of-range values fall
+ * back to the default — a misconfigured knob can never disable the bound or
+ * open an unbounded pool.
+ */
+export function smtpPoolBoundedInt(envName: string, defaultVal: number, min: number, max: number): number {
+  const raw = process.env[envName];
+  if (!raw) return defaultVal;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return defaultVal;
+  return parsed;
 }

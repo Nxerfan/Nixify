@@ -13,6 +13,9 @@ import {
   assertDkimAlignment,
   loadSmtpConfig,
 } from "@/lib/messaging/providers/service-types";
+// STRICT-RECHECK ITEM 23 — DKIM keys are parse-validated at config load now,
+// so tests that enable DKIM must use a REAL PEM (not a dummy string).
+import { testDkimPrivateKeyPem } from "@/lib/messaging/providers/test-dkim-key";
 
 describe("extractFromDomain", () => {
   it("parses Name <user@domain>", () => {
@@ -110,14 +113,24 @@ describe("loadSmtpConfig enforces alignment (legacy + service-specific)", () => 
   it("legacy misaligned DKIM fails closed", () => {
     process.env.DKIM_DOMAIN = "other-domain.com";
     process.env.DKIM_SELECTOR = "s";
-    process.env.DKIM_PRIVATE_KEY = "k";
+    process.env.DKIM_PRIVATE_KEY = testDkimPrivateKeyPem();
     expect(() => loadSmtpConfig("otp")).toThrow(/misalignment/i);
   });
 
   it("legacy aligned DKIM resolves", () => {
     process.env.DKIM_DOMAIN = "from.com";
     process.env.DKIM_SELECTOR = "s";
-    process.env.DKIM_PRIVATE_KEY = "k";
+    process.env.DKIM_PRIVATE_KEY = testDkimPrivateKeyPem();
     expect(() => loadSmtpConfig("otp")).not.toThrow();
+  });
+
+  it("STRICT-RECHECK ITEM 23: an unparseable DKIM key fails at CONFIG time (key error, not misalignment)", () => {
+    // Key-parse validation runs inside resolveLegacyDkim BEFORE the
+    // alignment check — a broken key must fail loudly with the KEY error,
+    // not the (misleading) alignment error, and never reach a send.
+    process.env.DKIM_DOMAIN = "other-domain.com";
+    process.env.DKIM_SELECTOR = "s";
+    process.env.DKIM_PRIVATE_KEY = "k"; // dummy — not a PEM
+    expect(() => loadSmtpConfig("otp")).toThrow(/not a parseable private key/i);
   });
 });

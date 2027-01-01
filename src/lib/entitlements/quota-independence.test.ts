@@ -149,4 +149,61 @@ describe.skipIf(SKIP)("Quota Independence Tests", () => {
     expect(afterCount).toBe(beforeCount);
     expect(afterCount).toBe(0); // No rows at all for access-only keys
   });
+
+  // ─── STRICT-RECHECK ITEM 22 — refundUsage (precise deduct-refund) ────────
+
+  it("refundUsage returns exactly one consumed unit", async () => {
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const before = await peekUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+
+    const consumed = await checkUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(consumed.allowed).toBe(true);
+    const mid = await peekUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(mid.used).toBe(before.used + 1);
+
+    const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(refunded).toBe(true);
+    const after = await peekUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(after.used).toBe(before.used); // exactly back to baseline
+  });
+
+  it("refundUsage can NEVER push the count negative (guarded floor)", async () => {
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    // Force the current-period row to 0 consumed, then attempt a refund.
+    const now = new Date();
+    const periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    await db.usageTracking.upsert({
+      where: { userId_featureKey_periodStart: { userId, featureKey: "otp_emails", periodStart } },
+      create: { userId, featureKey: "otp_emails", count: 0, periodStart, periodEnd: new Date(now.getFullYear(), now.getMonth() + 1, 1) },
+      update: { count: 0 },
+    });
+    const refunded = await refundUsage(userId, FEATURE_KEYS.OTP_EMAILS);
+    expect(refunded).toBe(false); // nothing consumed this period — no-op
+    const row = await db.usageTracking.findUnique({
+      where: { userId_featureKey_periodStart: { userId, featureKey: "otp_emails", periodStart } },
+    });
+    expect(row!.count).toBe(0); // floor held — no negative count
+  });
+
+  it("refundUsage only touches its own featureKey (refund isolation)", async () => {
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const otpBefore = await peekUsage(userId, FEATURE_KEYS.OTP_EMAILS);
+    const msgBefore = await peekUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+
+    // Consume + refund OTP_EMAILS; MESSAGING_EMAILS must be untouched.
+    await checkUsage(userId, FEATURE_KEYS.OTP_EMAILS);
+    await refundUsage(userId, FEATURE_KEYS.OTP_EMAILS);
+
+    const otpAfter = await peekUsage(userId, FEATURE_KEYS.OTP_EMAILS);
+    const msgAfter = await peekUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(otpAfter.used).toBe(otpBefore.used);
+    expect(msgAfter.used).toBe(msgBefore.used);
+  });
+
+  it("refundUsage for a feature with NO usage row is a safe no-op", async () => {
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    // Broadcast emails: nothing consumed in this suite — no row exists.
+    const refunded = await refundUsage(userId, FEATURE_KEYS.BROADCAST_EMAILS);
+    expect(refunded).toBe(false);
+  });
 });

@@ -28,6 +28,10 @@ vi.mock("@/lib/db", () => ({
       findFirst: vi.fn().mockResolvedValue(null), // no lockout
       deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
+    // STRICT-RECHECK ITEM 22 — issueOtp's complaint lookup (no active complaint).
+    suppressionEntry: {
+      findFirst: vi.fn().mockResolvedValue(null),
+    },
     emailTheme: {
       findFirst: vi.fn().mockResolvedValue(null), // no custom theme → system fallback
     },
@@ -54,6 +58,19 @@ vi.mock("@/lib/analytics", () => ({
 
 vi.mock("@/lib/automation", () => ({
   enqueueOtpVerifiedJob: vi.fn().mockResolvedValue(undefined),
+}));
+
+// STRICT-RECHECK ITEM 22 — the entitlements engine is dynamically imported by
+// issueOtp; vi.mock intercepts dynamic imports too. checkUsage returns allowed
+// (quota consumed); refundUsage is the unit under test.
+vi.mock("@/lib/entitlements/engine", () => ({
+  checkUsage: vi.fn().mockResolvedValue({
+    allowed: true,
+    remaining: 99,
+    resetAt: new Date(Date.now() + 3_600_000),
+    plan: "PRO",
+  }),
+  refundUsage: vi.fn().mockResolvedValue(true),
 }));
 
 vi.mock("@/lib/otp/email-renderer", () => ({
@@ -140,5 +157,82 @@ describe("injected transport bypasses SMTP configuration (behavioral)", () => {
         locale: "en",
       } as any),
     ).rejects.toThrow(/SMTP_HOST/);
+  });
+
+  // ─── STRICT-RECHECK ITEM 22 — precise OTP quota deduct-refund ────────────
+
+  it("send failure → the consumed OTP_EMAILS unit is REFUNDED (best-effort, never masks the error)", async () => {
+    const { issueOtp } = await import("@/lib/otp/verifier");
+    const { checkUsage, refundUsage } = await import("@/lib/entitlements/engine");
+
+    const failingTransport = {
+      async send() {
+        throw new Error("ECONNECTION socket hang up");
+      },
+    };
+
+    // The send fails → issueOtp rejects with the transport error (behavior
+    // unchanged), AND the quota unit consumed at the top of issueOtp is given
+    // back — previously every failed OTP send permanently burned quota.
+    await expect(
+      issueOtp({
+        email: "refund-fail@example.com",
+        purpose: "signup",
+        userId: 42,
+        transport: failingTransport as any,
+        locale: "en",
+      }),
+    ).rejects.toThrow();
+
+    expect(vi.mocked(checkUsage)).toHaveBeenCalledWith(42, "otp_emails");
+    expect(vi.mocked(refundUsage)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(refundUsage)).toHaveBeenCalledWith(42, "otp_emails");
+  });
+
+  it("successful send → NO refund (the unit was earned)", async () => {
+    const { issueOtp } = await import("@/lib/otp/verifier");
+    const { checkUsage, refundUsage } = await import("@/lib/entitlements/engine");
+
+    const okTransport = {
+      async send() {
+        return { messageId: "ok-1" };
+      },
+    };
+
+    const result = await issueOtp({
+      email: "refund-ok@example.com",
+      purpose: "signup",
+      userId: 42,
+      transport: okTransport as any,
+      locale: "en",
+    });
+    expect(result.requestId).toBe("test-req-1");
+
+    expect(vi.mocked(checkUsage)).toHaveBeenCalledWith(42, "otp_emails");
+    expect(vi.mocked(refundUsage)).not.toHaveBeenCalled();
+  });
+
+  it("account_deletion never consumes quota — and never refunds on failure either", async () => {
+    const { issueOtp } = await import("@/lib/otp/verifier");
+    const { checkUsage, refundUsage } = await import("@/lib/entitlements/engine");
+
+    const failingTransport = {
+      async send() {
+        throw new Error("ECONNECTION socket hang up");
+      },
+    };
+
+    await expect(
+      issueOtp({
+        email: "delete-refund@example.com",
+        purpose: "account_deletion",
+        userId: 42,
+        transport: failingTransport as any,
+        locale: "en",
+      }),
+    ).rejects.toThrow();
+
+    expect(vi.mocked(checkUsage)).not.toHaveBeenCalled(); // exempt from commercial quota
+    expect(vi.mocked(refundUsage)).not.toHaveBeenCalled(); // nothing consumed → nothing to refund
   });
 });

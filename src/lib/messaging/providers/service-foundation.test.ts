@@ -122,15 +122,20 @@ describe("invalid SMTP configuration fails closed", () => {
 // ---- Service-aware cache isolation ------------------------------------------
 
 describe("service-aware cache isolation", () => {
-  it("transport cache is per-service (Map<EmailService>, not string or global singleton)", () => {
+  it("transport cache is per-(service, selector) — STRICT-RECHECK ITEM 23 cache invalidation", () => {
     const src = read("src/lib/mail/transport.ts");
-    expect(src).toMatch(/Map<EmailService, MailTransport>/);
+    // The cache key includes BOTH the service and the selector value, so a
+    // changed MAIL_TRANSPORT can never be served a stale cached instance (the
+    // old service-only key was checked before reading the selector).
+    expect(src).toMatch(/Map<string, MailTransport>/);
+    expect(src).toMatch(/`\$\{service\}\|\$\{choice\}`/);
     expect(src).toMatch(/createMailTransportForService/);
   });
 
-  it("provider cache is per-service (Map, not global singleton)", () => {
+  it("provider cache is per-(service, selector) — STRICT-RECHECK ITEM 23 cache invalidation", () => {
     const src = read("src/lib/messaging/providers/factory.ts");
-    expect(src).toMatch(/Map<EmailService, EmailProvider>/);
+    expect(src).toMatch(/Map<string, EmailProvider>/);
+    expect(src).toMatch(/`\$\{service\}\|\$\{providerName\}`/);
     expect(src).toMatch(/getEmailProviderForService/);
   });
 

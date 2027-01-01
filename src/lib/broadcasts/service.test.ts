@@ -34,7 +34,9 @@ import {
   BROADCAST_STALE_LOCK_TIMEOUT_MS,
   BROADCAST_DISPATCH_TIMEOUT_MS,
   SEND_ERROR_CODES,
+  MAX_RECIPIENT_ATTEMPTS,
 } from "@/lib/broadcasts/constants";
+import { ProviderError } from "@/lib/messaging/providers/provider";
 import {
   validateBroadcastContent,
   validateFullDraft,
@@ -62,6 +64,12 @@ const RUN = process.env.RUN_BROADCASTS_INTEGRATION === "1";
 // Tests read it via getAppOrigin().
 if (RUN && !process.env.NEXT_PUBLIC_APP_URL) {
   process.env.NEXT_PUBLIC_APP_URL = "https://test.example.com";
+}
+// STRICT-RECHECK ITEM 19 — broadcast launch/dispatch now REFUSES to send
+// marketing mail without a configured physical postal address. The gated
+// suite exercises real launches, so it must configure one.
+if (RUN && !process.env.MARKETING_POSTAL_ADDRESS) {
+  process.env.MARKETING_POSTAL_ADDRESS = "Nixify Test HQ, 123 Test St, Tehran, Iran";
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1304,7 +1312,217 @@ describe.skipIf(!RUN)("Broadcast — DB integration", () => {
     expect(terminalResult.count).toBe(0); // CAS failed — already sent
     // The production code would NOT increment result.sent here.
   });
+
+  // ─── STRICT-RECHECK ITEM 19 — dispatch-time postal gate (belt-and-braces) ──
+
+  it("launch REFUSES without MARKETING_POSTAL_ADDRESS (fail-closed, no state transition)", async () => {
+    const saved = process.env.MARKETING_POSTAL_ADDRESS;
+    delete process.env.MARKETING_POSTAL_ADDRESS;
+    try {
+      const e1 = uniqueEmail("postal-launch");
+      await upsertContact(userA, { email: e1, source: "api" });
+      const b = await createBroadcast({ userId: userA, name: "PostalGate", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+      await expect(launchBroadcast(userA, b.broadcastId, {})).rejects.toThrow(/MARKETING_POSTAL_ADDRESS/);
+      // No state transition — the broadcast stays a draft (nothing launched).
+      const after = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { status: true } });
+      expect(after!.status).toBe(BROADCAST_STATUSES.DRAFT);
+      expect(await db.broadcastRecipient.count({ where: { userId: userA } })).toBe(0);
+    } finally {
+      if (saved !== undefined) process.env.MARKETING_POSTAL_ADDRESS = saved;
+    }
+  });
+
+  it("dispatch REFUSES without MARKETING_POSTAL_ADDRESS even when the launch gate passed earlier", async () => {
+    const saved = process.env.MARKETING_POSTAL_ADDRESS;
+    // Launch WITH the address (gate passes).
+    const e1 = uniqueEmail("postal-dispatch");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "postal-d-1", requestPayload: { reason: null } });
+    const b = await createBroadcast({ userId: userA, name: "PostalDispatch", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+
+    // The operator unsets the address mid-campaign (env change / misconfig).
+    delete process.env.MARKETING_POSTAL_ADDRESS;
+    const fakeProvider = new FakeEmailProvider();
+    try {
+      // processBroadcast throws (fail-closed) — and the throw happens BEFORE any
+      // recipient is dispatched.
+      await expect(processBroadcast(broadcast!.id, fakeProvider as any)).rejects.toThrow(/MARKETING_POSTAL_ADDRESS/);
+      expect(fakeProvider.sendCalls).toBe(0);
+    } finally {
+      if (saved !== undefined) process.env.MARKETING_POSTAL_ADDRESS = saved;
+    }
+  });
+
+  // ─── STRICT-RECHECK ITEM 20 — bounded retry + quota refund + error isolation ───
+
+  it("retryable (provably-not-sent) provider failure → recipient RE-QUEUED, quota REFUNDED, next tick re-sends successfully", async () => {
+    const e1 = uniqueEmail("bc-retry");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "retry-1", requestPayload: { reason: null } });
+    const b = await createBroadcast({ userId: userA, name: "Retry", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+
+    // First dispatch: provably-not-sent failure (connection never established).
+    const failing = new FailingEmailProvider([
+      () => Promise.reject(new ProviderError("configuration_error", "SMTP configuration error", undefined, true)),
+    ]);
+    const r1 = await processBroadcast(broadcast!.id, failing as any);
+    expect(r1.failed).toBe(0); // NOT terminal-failed — re-queued
+    expect(failing.sendCalls).toBe(1);
+
+    const recipient = await db.broadcastRecipient.findFirstOrThrow({ where: { broadcastId: broadcast!.id } });
+    expect(recipient.status).toBe(RECIPIENT_STATUSES.PENDING); // re-queued
+    expect(recipient.attempts).toBe(1); // one real provider attempt
+    expect(recipient.errorCode).toBe(SEND_ERROR_CODES.PROVIDER_RETRYABLE);
+
+    // QUOTA REFUND: the failed attempt consumed one BROADCAST_EMAILS unit and
+    // gave it back — net zero for the failed attempt.
+    const usage = await db.usageTracking.findFirst({ where: { userId: userA, featureKey: "broadcast_emails" } });
+    expect(usage?.count ?? 0).toBe(0);
+
+    // Second tick: a healthy provider re-dispatches the SAME recipient — sent.
+    const ok = new FakeEmailProvider();
+    const r2 = await processBroadcast(broadcast!.id, ok as any);
+    expect(r2.sent).toBe(1);
+    expect(ok.sendCalls).toBe(1);
+    const finalRecipient = await db.broadcastRecipient.findFirstOrThrow({ where: { broadcastId: broadcast!.id } });
+    expect(finalRecipient.status).toBe(RECIPIENT_STATUSES.SENT);
+    expect(finalRecipient.attempts).toBe(2);
+    const usageAfter = await db.usageTracking.findFirst({ where: { userId: userA, featureKey: "broadcast_emails" } });
+    expect(usageAfter?.count ?? 0).toBe(1); // exactly one unit for one delivered email
+  });
+
+  it("attempts cap: MAX_RECIPIENT_ATTEMPTS dispatch attempts → TERMINAL failed, never re-queued again", async () => {
+    const e1 = uniqueEmail("bc-cap");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "cap-1", requestPayload: { reason: null } });
+    const b = await createBroadcast({ userId: userA, name: "Cap", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+
+    // Dispatch MAX_RECIPIENT_ATTEMPTS times, each failing provably-not-sent.
+    // Attempts 1..MAX-1 re-queue; attempt MAX hits the cap → terminal failed.
+    for (let i = 0; i < MAX_RECIPIENT_ATTEMPTS; i++) {
+      const failing = new FailingEmailProvider([
+        () => Promise.reject(new ProviderError("configuration_error", "SMTP configuration error", undefined, true)),
+      ]);
+      await processBroadcast(broadcast!.id, failing as any);
+    }
+    const recipient = await db.broadcastRecipient.findFirstOrThrow({ where: { broadcastId: broadcast!.id } });
+    expect(recipient.status).toBe(RECIPIENT_STATUSES.FAILED); // terminal at the cap
+    expect(recipient.attempts).toBe(MAX_RECIPIENT_ATTEMPTS);
+    expect(recipient.errorCode).toBe(SEND_ERROR_CODES.PROVIDER_RETRYABLE);
+
+    // Terminal + provably-not-sent → the LAST attempt's unit was refunded too:
+    // net zero (all attempts failed before anything left this process).
+    const usage = await db.usageTracking.findFirst({ where: { userId: userA, featureKey: "broadcast_emails" } });
+    expect(usage?.count ?? 0).toBe(0);
+
+    // A further tick must NOT dispatch again (terminal).
+    const ok = new FakeEmailProvider();
+    const r = await processBroadcast(broadcast!.id, ok as any);
+    expect(ok.sendCalls).toBe(0);
+    expect(r.processed).toBe(0);
+  });
+
+  it("AMBIGUOUS provider failure (mid-session) → TERMINAL failed immediately, NOT re-queued, NOT refunded", async () => {
+    const e1 = uniqueEmail("bc-ambig");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "ambig-1", requestPayload: { reason: null } });
+    const b = await createBroadcast({ userId: userA, name: "Ambig", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+
+    // Mid-session socket death — ambiguous, not retryable.
+    const failing = new FailingEmailProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, false)),
+    ]);
+    const r = await processBroadcast(broadcast!.id, failing as any);
+    expect(r.failed).toBe(1); // terminal immediately
+
+    const recipient = await db.broadcastRecipient.findFirstOrThrow({ where: { broadcastId: broadcast!.id } });
+    expect(recipient.status).toBe(RECIPIENT_STATUSES.FAILED);
+    expect(recipient.errorCode).toBe(SEND_ERROR_CODES.PROVIDER_ERROR);
+
+    // NOT refunded — the mail may have been delivered before the socket died.
+    const usage = await db.usageTracking.findFirst({ where: { userId: userA, featureKey: "broadcast_emails" } });
+    expect(usage?.count ?? 0).toBe(1);
+
+    // Not re-queued: a further tick sends nothing.
+    const ok = new FakeEmailProvider();
+    await processBroadcast(broadcast!.id, ok as any);
+    expect(ok.sendCalls).toBe(0);
+  });
+
+  it("ERROR ISOLATION: a non-provider exception (JWE mint failure) is contained per recipient — the batch and tick survive", async () => {
+    const emails = [uniqueEmail("iso-1"), uniqueEmail("iso-2"), uniqueEmail("iso-3")];
+    for (const e of emails) {
+      const c = await upsertContact(userA, { email: e, source: "api" });
+      await subscribeContact({ userId: userA, contactId: c.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: `iso-${e}`, requestPayload: { reason: null } });
+    }
+    const b = await createBroadcast({ userId: userA, name: "Iso", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+
+    // mintUnsubscribeToken throws when JWT_SECRET is missing — a NON-provider
+    // exception inside processRecipient (outside the provider-catch scope).
+    // Previously this exception aborted the whole batch loop: the first
+    // recipient's throw skipped recipients 2 and 3 entirely (processed=1) and
+    // the exception propagated to the campaign loop. Now each recipient's
+    // failure is isolated — all three are attempted, claimed rows are left
+    // for the recovery machinery (recoverStaleRecipients), and
+    // processBroadcast RESOLVES instead of throwing.
+    const savedSecret = process.env.JWT_SECRET;
+    delete process.env.JWT_SECRET;
+    const fakeProvider = new FakeEmailProvider();
+    let r;
+    try {
+      r = await processBroadcast(broadcast!.id, fakeProvider as any);
+    } finally {
+      if (savedSecret !== undefined) process.env.JWT_SECRET = savedSecret;
+    }
+
+    expect(r.processed).toBe(3); // every recipient was attempted — none skipped
+    expect(r.sent).toBe(0);
+    expect(r.failed).toBe(0); // not terminal-failed — stuck claims, recovered later
+    expect(fakeProvider.sendCalls).toBe(0); // the provider was never reached
+
+    const rows = await db.broadcastRecipient.findMany({ where: { broadcastId: broadcast!.id }, orderBy: { id: "asc" } });
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      // Claimed (processing) — recoverStaleRecipients re-pends them after the
+      // stale-lock timeout, exactly like a worker crash.
+      expect(row.status).toBe(RECIPIENT_STATUSES.PROCESSING);
+      expect(row.lockedBy).toBeTruthy();
+    }
+  });
 });
+
+/** Fake provider whose first N calls throw the supplied error factories. */
+class FailingEmailProvider {
+  public sendCalls = 0;
+  readonly name = "fake-failing";
+  readonly capabilities = {
+    providerMessageId: true,
+    customHeaders: true,
+    deliveryWebhooks: false,
+    bounceEvents: false,
+    complaintEvents: false,
+  } as const;
+  private failures: Array<() => Promise<never>>;
+  constructor(failures: Array<() => Promise<never>>) {
+    this.failures = [...failures];
+  }
+  async send(input: { to: string }): Promise<{ provider: string; messageId: string; accepted: boolean; responseClassification: string }> {
+    this.sendCalls++;
+    const fail = this.failures.shift();
+    if (fail) return fail();
+    return { provider: this.name, messageId: `ok-${Date.now()}`, accepted: true, responseClassification: "accepted" };
+  }
+}
 
 // Local helper — mirrors the entitlements engine's billing period.
 function getBillingPeriod(): { periodStart: Date; periodEnd: Date } {

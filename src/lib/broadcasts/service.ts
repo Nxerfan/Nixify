@@ -51,6 +51,7 @@ import {
   SEND_ERROR_CODES,
   IDEMPOTENCY_KEY_MIN,
   IDEMPOTENCY_KEY_MAX,
+  MAX_RECIPIENT_ATTEMPTS,
   type BroadcastStatus,
   type AudienceType,
 } from "./constants";
@@ -61,12 +62,13 @@ import {
   buildUnsubscribeUrl,
   buildListUnsubscribeHeader,
 } from "./content";
-import { canAccess, checkUsage } from "@/lib/entitlements/engine";
+import { canAccess, checkUsage, refundUsage } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { getMarketingEligibility } from "@/lib/consent/service";
 import { mintUnsubscribeToken } from "@/lib/consent/token";
 import { getEmailProviderForService } from "@/lib/messaging/providers/factory";
 import type { EmailProvider } from "@/lib/messaging/providers/provider";
+import { ProviderError } from "@/lib/messaging/providers/provider";
 import {
   createDelivery,
   updateDeliveryAfterProviderSend,
@@ -78,6 +80,7 @@ import {
   type DeliveryTransitionResult,
 } from "@/lib/deliverability/service";
 import { __getDeliverabilityTestFault } from "@/lib/deliverability/test-fault";
+import { assertMarketingPostalAddress } from "@/lib/broadcasts/content";
 
 // ---- Types ----------------------------------------------------------------
 
@@ -499,6 +502,12 @@ export async function launchBroadcast(
   opts: { scheduledAt?: Date | null; idempotencyKey?: string } = {},
 ): Promise<LaunchResult> {
   await requireBroadcastAccess(userId);
+
+  // STRICT-RECHECK ITEM 19 — fail-closed compliance gate: a broadcast is
+  // MARKETING mail and must never launch without a configured physical
+  // postal address (CAN-SPAM §5(d)). Refuse BEFORE any state transition so
+  // no recipient is ever contacted non-compliantly.
+  assertMarketingPostalAddress();
 
   const idempotencyKey = validateIdempotencyKey(opts.idempotencyKey);
   const keyHash = idempotencyKey ? hashIdempotencyKey(userId, "launch", idempotencyKey) : null;
@@ -1156,9 +1165,33 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
 
   const emailProvider = provider ?? getEmailProviderForService("broadcast");
 
+  // STRICT-RECHECK ITEM 19 (belt-and-braces): launchBroadcast already refuses
+  // to launch without a configured physical postal address, but enforce again
+  // at DISPATCH time so a long-running campaign (or an operator unsetting the
+  // env after launch) can never emit a marketing email without the CAN-SPAM
+  // §5(d) footer. Fail-closed: this tick throws, the queue route isolates
+  // the failure per campaign, and the campaign resumes when the operator
+  // configures the address.
+  assertMarketingPostalAddress();
+
   for (const recipientId of recipientIds) {
     result.processed++;
-    await processRecipient(broadcast, recipientId, workerId, emailProvider, result);
+    // STRICT-RECHECK ITEM 20 — ERROR ISOLATION: one recipient's unexpected
+    // exception must NEVER abort the remaining batch (previously a single
+    // throw — e.g. a JWE mint failure or a DB write error — skipped every
+    // remaining recipient until the next cron tick and made the whole-tick
+    // handler fail). The thrown-for recipient stays in its claimed state:
+    // processing rows are re-pended by recoverStaleRecipients(); dispatching
+    // rows are terminal-failed by recoverAbandonedDispatches() — exactly the
+    // worker-crash semantics the recovery machinery already owns.
+    try {
+      await processRecipient(broadcast, recipientId, workerId, emailProvider, result);
+    } catch {
+      console.error("[broadcast] safe_error_code: recipient_processing_error", {
+        broadcastId: broadcast.id,
+        recipientId,
+      });
+    }
     // Quota exhausted mid-batch: STOP. The campaign is paused, every claimed
     // but unprocessed recipient has been safely re-pended by the pause path —
     // but the remaining claimed recipients in THIS batch must not each burn
@@ -1282,11 +1315,15 @@ async function processRecipient(
   // ONLY the worker that wins this CAS may call provider.send().
   // Refresh lockedAt so the dispatch timeout measures from dispatch start,
   // not from the earlier processing claim.
+  // STRICT-RECHECK ITEM 20 — attempts increments HERE (one per real provider
+  // dispatch), so the bounded re-queue below is capped by
+  // MAX_RECIPIENT_ATTEMPTS total provider attempts per recipient.
   const dispatchingCas = await db.broadcastRecipient.updateMany({
     where: { id: recipientId, status: RECIPIENT_STATUSES.PROCESSING, lockedBy: workerId },
     data: {
       status: RECIPIENT_STATUSES.DISPATCHING,
       lockedAt: new Date(),
+      attempts: { increment: 1 },
     },
   });
   if (dispatchingCas.count !== 1) {
@@ -1449,8 +1486,64 @@ async function processRecipient(
     if (smtpBounceRecorded.bounceType) {
       errorCode = smtpBounceRecorded.bounceType === "hard" ? "bounce_hard" : "bounce_soft";
     }
+    // STRICT-RECHECK ITEM 20 — BOUNDED RETRY + QUOTA REFUND. A provably-
+    // not-sent failure (provider_retryable: connection never established /
+    // envelope refused) re-queues the recipient (dispatching → pending CAS,
+    // attempts already incremented at the dispatching CAS, guarded by the
+    // MAX_RECIPIENT_ATTEMPTS cap) and refunds the consumed BROADCAST_EMAILS
+    // unit — the next tick re-claims it with a fresh quota unit. A 4xx soft
+    // bounce (greylisting) re-queues under the same cap but is NOT refunded
+    // (the recipient's server did real delivery work). Ambiguous mid-session
+    // failures (provider_error) and hard bounces stay TERMINAL failed — the
+    // mail may have been delivered; re-sending could duplicate it.
+    const requeueEligible =
+      errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE ||
+      errorCode === "bounce_soft";
+    if (requeueEligible) {
+      const requeued = await db.broadcastRecipient.updateMany({
+        where: {
+          id: recipientId,
+          status: RECIPIENT_STATUSES.DISPATCHING,
+          lockedBy: workerId,
+          attempts: { lt: MAX_RECIPIENT_ATTEMPTS },
+        },
+        data: {
+          status: RECIPIENT_STATUSES.PENDING,
+          errorCode,
+          attemptedAt: now,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      });
+      if (requeued.count === 1) {
+        if (errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE) {
+          const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+          if (!refunded) {
+            console.error("[broadcast] safe_error_code: quota_refund_failed", {
+              recipientId,
+              errorCode,
+            });
+          }
+        }
+        return;
+      }
+      // CAS lost or attempts cap reached — fall through to terminal failed.
+    }
     const failWon = await markRecipientFailedFromDispatching(recipientId, workerId, errorCode);
-    if (failWon) result.failed++;
+    if (failWon) {
+      result.failed++;
+      // Attempts cap reached on a provably-not-sent failure: the unit was
+      // consumed but nothing was sent and nothing will be — refund it.
+      if (errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE) {
+        const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+        if (!refunded) {
+          console.error("[broadcast] safe_error_code: quota_refund_failed", {
+            recipientId,
+            errorCode,
+          });
+        }
+      }
+    }
     return;
   }
 
@@ -1501,7 +1594,19 @@ async function processRecipient(
       workerId,
       SEND_ERROR_CODES.PROVIDER_REJECTED,
     );
-    if (rejectWon) result.failed++;
+    if (rejectWon) {
+      result.failed++;
+      // STRICT-RECHECK ITEM 20 — the provider explicitly refused: nothing was
+      // sent, so the consumed BROADCAST_EMAILS unit is refunded (best-effort,
+      // structured logging on failure — never masks the outcome).
+      const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+      if (!refunded) {
+        console.error("[broadcast] safe_error_code: quota_refund_failed", {
+          recipientId,
+          errorCode: SEND_ERROR_CODES.PROVIDER_REJECTED,
+        });
+      }
+    }
     return;
   }
 
@@ -1544,13 +1649,26 @@ async function processRecipient(
 }
 
 function classifySendError(err: any): string {
-  const msg = err?.message ?? "";
-  if (msg.includes("configuration") || msg.includes("EAUTH") || msg.includes("EENVELOPE")) {
-    return SEND_ERROR_CODES.CONFIGURATION_ERROR;
+  // STRICT-RECHECK ITEM 20 — classify from the provider's own classification,
+  // never from raw message text (which can contain host/credential fragments
+  // and is locale-dependent). Provably-not-sent failures (the provider's
+  // retryable flag — connection never established / envelope or message
+  // explicitly refused) get the dedicated provider_retryable code, eligible
+  // for the bounded re-queue and quota refund. Everything else keeps the
+  // ambiguous provider_error / configuration_error buckets: terminal, never
+  // re-sent (double-send risk), never refunded (except the explicit
+  // configuration_error-with-retryable case which maps to provider_retryable
+  // above — nothing was sent when our own SMTP setup failed).
+  if (err instanceof ProviderError) {
+    if (err.retryable === true && err.smtpBounceType !== "soft") {
+      return SEND_ERROR_CODES.PROVIDER_RETRYABLE;
+    }
+    return err.classification === "configuration_error"
+      ? SEND_ERROR_CODES.CONFIGURATION_ERROR
+      : SEND_ERROR_CODES.PROVIDER_ERROR;
   }
-  if (msg.includes("timeout") || msg.includes("ECONNECTION")) {
-    return SEND_ERROR_CODES.PROVIDER_ERROR;
-  }
+  // Non-ProviderError throws (unexpected internal errors): ambiguous by
+  // default — terminal failed, never auto-re-sent.
   return SEND_ERROR_CODES.PROVIDER_ERROR;
 }
 
