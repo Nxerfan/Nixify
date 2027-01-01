@@ -27,6 +27,7 @@ import {
   validateVariableValues,
   renderTransactionalTemplate,
   sanitizeTemplateHtml,
+  RenderedOutputTooLargeError,
   type TemplateDetail,
   type TemplateVersionRow,
 } from "@/lib/transactional-templates";
@@ -428,13 +429,26 @@ export async function sendTransactionalEmail(
   }
 
   // ---- 5. Render (Phase 3 renderer — HTML-escapes, structured missing-var) -
-  const rendered = renderTransactionalTemplate({
-    subject: versionRow.subject,
-    html: versionRow.html,
-    text: versionRow.text,
-    variables: versionRow.variables,
-    values: valuesResult.value,
-  });
+  let rendered;
+  try {
+    rendered = renderTransactionalTemplate({
+      subject: versionRow.subject,
+      html: versionRow.html,
+      text: versionRow.text,
+      variables: versionRow.variables,
+      values: valuesResult.value,
+    });
+  } catch (err) {
+    // deep-audit M-TCI-2 — bounded render output: an oversized render is a
+    // validation failure (400), never a 500 and never an unbounded payload.
+    if (err instanceof RenderedOutputTooLargeError) {
+      throw new MessagingValidationError(
+        "rendered_output_too_large",
+        err.message,
+      );
+    }
+    throw err;
+  }
   if (!rendered.ok) {
     throw new MessagingValidationError(
       "missing_template_variables",
