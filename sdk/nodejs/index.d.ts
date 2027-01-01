@@ -23,7 +23,11 @@ export interface NixifyErrorOptions {
 }
 
 export class NixifyError extends Error {
-  /** Machine-readable error code from the API (e.g. "unauthorized"). */
+  /**
+   * Machine-readable error code. API errors carry the server's code (e.g.
+   * "unauthorized"); local failures use "network_error", "timeout",
+   * "invalid_response" (2xx with a non-JSON body), or "invalid_base_url".
+   */
   readonly code: string;
   /** HTTP status code (0 for network/timeout errors). */
   readonly status: number;
@@ -40,9 +44,17 @@ export class NixifyError extends Error {
 export type OtpPurpose = "signup" | "login" | "reset";
 
 export interface NixifyOptions {
-  /** API base URL. Default: https://nixify.ir */
+  /**
+   * API base URL. Must be https:// — plain http:// is allowed only for
+   * localhost / 127.0.0.1 / [::1] (any port, local dev). Invalid base URLs
+   * throw a NixifyError with code "invalid_base_url" at construction time.
+   * Default: https://nixify.ir
+   */
   baseUrl?: string;
-  /** Per-request timeout in milliseconds. Default: 30000 */
+  /**
+   * Per-request timeout in milliseconds. Covers fetch AND body consumption
+   * (a server that stalls the body still hits the timeout). Default: 30000
+   */
   timeout?: number;
   /**
    * Number of retries on HTTP 429 only (honoring Retry-After). 5xx, network
@@ -136,7 +148,9 @@ export class Nixify {
    * implement server-side deduplication on /otp/send or /otp/resend, so
    * retries are conservative (429 only, honoring Retry-After). 5xx, network
    * errors, and timeouts are never retried automatically. Throws
-   * `NixifyError` on non-2xx.
+   * `NixifyError` on non-2xx, on network/timeout failures, and on a 2xx
+   * whose body is not valid JSON (code "invalid_response"). The timeout
+   * budget covers fetch AND body consumption.
    */
   request<T = unknown>(method: string, path: string, body?: unknown): Promise<T>;
 
