@@ -92,11 +92,13 @@ export function isProductionSeedContext(env: {
   NODE_ENV?: string;
   VERCEL_ENV?: string;
 }): boolean {
+  // VERCEL platform context wins FIRST: a preview/production deployment must
+  // never be seedable, even if its build ran with NODE_ENV unset/development.
+  const v = (env.VERCEL_ENV ?? "").trim().toLowerCase();
+  if (v === "production" || v === "preview") return true;
   const nodeEnv = (env.NODE_ENV ?? "").trim().toLowerCase();
   if (nodeEnv === "development" || nodeEnv === "test") return false;
   if (nodeEnv === "production") return true;
-  const v = (env.VERCEL_ENV ?? "").trim().toLowerCase();
-  if (v === "production" || v === "preview") return true;
   // Unknown/missing runtime context → assume production (fail closed).
   return true;
 }

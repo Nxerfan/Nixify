@@ -121,6 +121,9 @@ vi.mock("@/lib/entitlements/config", () => ({
 // return a valid allowed decision so the wrapper's `if (!ipDecision.allowed)`
 // check doesn't blow up.
 vi.mock("@/lib/security", () => ({
+  // M-Auth-4: getClientIpV1 delegates to the shared trusted-proxy-aware
+  // client-IP parser — deterministic test double.
+  getClientIp: vi.fn(() => "127.0.0.1"),
   isIpBlocked: vi.fn(() => Promise.resolve({ blocked: false })),
   enforceIpSendLimit: vi.fn(() => Promise.resolve({ allowed: true })),
   enforceIpVerifyLimit: vi.fn(() => Promise.resolve({ allowed: true })),
@@ -130,6 +133,10 @@ vi.mock("@/lib/security", () => ({
 // client (which would warn/error in the test env).
 vi.mock("@/lib/db", () => ({
   db: {
+    // M-Auth-5 (deep audit): system keys (userId=null) now consume a bounded
+    // per-key budget via the shared rate limiter (INSERT ... ON CONFLICT
+    // RETURNING). Deterministic allowed-row test double.
+    $queryRaw: vi.fn(async () => [{ count: 1, windowStart: new Date() }]),
     requestLog: { create: vi.fn(() => Promise.resolve()) },
   },
 }));
