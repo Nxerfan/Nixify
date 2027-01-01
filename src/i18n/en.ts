@@ -1099,6 +1099,10 @@ export const en = {
       },
       statusBar: {
         systemHealthy: "System healthy",
+        // deep-audit M-DUI-3 — real health states (polled from /api/health).
+        degraded: "System degraded",
+        down: "System down",
+        checking: "Checking system…",
         allServicesOperational: "All services operational",
         lastOtp: "Last OTP",
         justNow: "just now",

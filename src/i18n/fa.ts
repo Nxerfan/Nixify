@@ -1101,6 +1101,10 @@ export const fa: Dict = {
       },
       statusBar: {
         systemHealthy: "سیستم سالم است",
+        // deep-audit M-DUI-3 — real health states (polled from /api/health).
+        degraded: "سیستم دچار اختلال است",
+        down: "سیستم از دسترس خارج است",
+        checking: "در حال بررسی سیستم…",
         allServicesOperational: "همهٔ سرویس‌ها فعال هستند",
         lastOtp: "آخرین OTP",
         justNow: "همین حالا",
