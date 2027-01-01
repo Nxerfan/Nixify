@@ -17,11 +17,13 @@ import { useDashboardData } from "@/hooks/useDashboardData";
 
 const realFetch = globalThis.fetch;
 
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+function jsonResponse(body: unknown, status = 200): Promise<Response> {
+  return Promise.resolve(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
 }
 
 const OK_STATS = {
@@ -41,7 +43,7 @@ function mockAllFetch(
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     for (const [fragment, handler] of Object.entries(responses)) {
-      if (url.includes(fragment)) return handler();
+      if (url.includes(fragment) && handler) return handler();
     }
     return jsonResponse({});
   }) as unknown as typeof fetch;

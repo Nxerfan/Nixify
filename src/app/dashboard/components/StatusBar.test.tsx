@@ -22,8 +22,15 @@ import { StatusBar } from "./StatusBar";
 
 const realFetch = globalThis.fetch;
 
-function mockFetch(health: () => Promise<Response>) {
-  return vi.fn(async (input: RequestInfo | URL) => {
+interface FetchMock {
+  /** The vi.fn mock (for call assertions). */
+  mock: { calls: unknown[][] };
+  /** Assignable to globalThis.fetch. */
+  asFetch: typeof fetch;
+}
+
+function mockFetch(health: () => Promise<Response>): FetchMock {
+  const impl = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/api/health")) return health();
     if (url.includes("/api/dashboard/activity")) {
@@ -33,7 +40,11 @@ function mockFetch(health: () => Promise<Response>) {
       });
     }
     return new Response("{}", { status: 200 });
-  }) as unknown as typeof fetch;
+  });
+  return {
+    mock: impl.mock as unknown as { calls: unknown[][] },
+    asFetch: impl as unknown as typeof fetch,
+  };
 }
 
 const healthJson = (status: string, http = 200) =>
@@ -55,7 +66,7 @@ describe("StatusBar — real system health polling (deep-audit M-DUI-3)", () => 
     let resolveHealth!: (r: Response) => void;
     globalThis.fetch = mockFetch(
       () => new Promise<Response>((res) => (resolveHealth = res)),
-    );
+    ).asFetch;
     render(<StatusBar />);
     expect(screen.getByText("Checking system…")).toBeDefined();
     resolveHealth(await healthJson("operational"));
@@ -63,26 +74,26 @@ describe("StatusBar — real system health polling (deep-audit M-DUI-3)", () => 
   });
 
   it("data.status=degraded renders the degraded state (localized)", async () => {
-    globalThis.fetch = mockFetch(() => healthJson("degraded"));
+    globalThis.fetch = mockFetch(() => healthJson("degraded")).asFetch;
     render(<StatusBar />);
     await waitFor(() => expect(screen.getByText("System degraded")).toBeDefined());
     expect(screen.queryByText("System healthy")).toBeNull();
   });
 
   it("data.status=down renders the down state", async () => {
-    globalThis.fetch = mockFetch(() => healthJson("down"));
+    globalThis.fetch = mockFetch(() => healthJson("down")).asFetch;
     render(<StatusBar />);
     await waitFor(() => expect(screen.getByText("System down")).toBeDefined());
   });
 
   it("non-200 /api/health response (HTTP 503) renders the down state", async () => {
-    globalThis.fetch = mockFetch(() => healthJson("down", 503));
+    globalThis.fetch = mockFetch(() => healthJson("down", 503)).asFetch;
     render(<StatusBar />);
     await waitFor(() => expect(screen.getByText("System down")).toBeDefined());
   });
 
   it("fetch rejection renders the down state (no fake healthy)", async () => {
-    globalThis.fetch = mockFetch(() => Promise.reject(new Error("network down")));
+    globalThis.fetch = mockFetch(() => Promise.reject(new Error("network down"))).asFetch;
     render(<StatusBar />);
     await waitFor(() => expect(screen.getByText("System down")).toBeDefined());
   });
@@ -90,7 +101,7 @@ describe("StatusBar — real system health polling (deep-audit M-DUI-3)", () => 
   it("polls /api/health every 30s and STOPS after unmount (no further fetches)", async () => {
     vi.useFakeTimers();
     const fetchMock = mockFetch(() => healthJson("operational"));
-    globalThis.fetch = fetchMock;
+    globalThis.fetch = fetchMock.asFetch;
     render(<StatusBar />);
     // Flush the mount poll (microtask-resolved fetch).
     await vi.advanceTimersByTimeAsync(0);

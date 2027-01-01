@@ -968,58 +968,51 @@ export async function ingestProviderEvent(opts: IngestProviderEventInput): Promi
           where: { id: delivery.id },
           data: updateData,
         });
+      }
 
-        // 5. Apply suppression for hard bounce or complaint. Use
-        //    suppressEmailInTx so the suppression commits/rolls back with
-        //    the delivery event transaction (BLOCKER #1).
-        if (newStatus === DELIVERY_STATUSES.BOUNCED && opts.bounceType === BOUNCE_TYPES.HARD) {
-          const email = await lookupDeliveryEmail(tx, opts.userId, delivery.id);
-          if (email) {
-            // TEST-ONLY fault injection (see test-fault.ts). Fires AFTER the
-            // event is inserted + state is updated + the email is resolved,
-            // but BEFORE suppressEmailInTx runs. Proves the event + state
-            // roll back when the suppression step fails. Structurally
-            // unreachable in production (NODE_ENV guard).
-            const fault = __getDeliverabilityTestFault();
-            if (fault === "in-suppression-throw") {
-              throw new Error("test fault: in-suppression-throw");
-            }
-            await suppressEmailInTx(tx, {
-              userId: opts.userId,
-              email,
-              reason: SUPPRESSION_REASONS.HARD_BOUNCE,
-              source: CONSENT_SOURCES.SYSTEM,
-            });
-            suppressedEmail = email;
-            suppressionApplied = true;
-            // TEST-ONLY fault injection (see test-fault.ts). Fires AFTER
-            // suppressEmailInTx returns successfully but BEFORE the tx
-            // commits. Proves event + state + suppression ALL roll back.
-            if (fault === "post-suppression-throw") {
-              throw new Error("test fault: post-suppression-throw");
-            }
+      // 5. Apply suppression for hard bounce or complaint — H7 (deep audit):
+      //    for every NEWLY-RECORDED event (this code only runs when the
+      //    event row insert succeeded — the (provider, providerEventId)
+      //    unique already rejected true replays), REGARDLESS of whether the
+      //    delivery status transitions. The old `if (shouldTransition)`
+      //    gating meant a NEW bounce/complaint event for a delivery already
+      //    terminal (bounced/delivered/failed) silently skipped
+      //    suppression — a bounced row stored without a suppression entry
+      //    (legacy data, an earlier swallow, a delivered-then-complained
+      //    race) never repaired itself. suppressEmailInTx is idempotent and
+      //    rank-guarded (never downgrades), so applying it unconditionally
+      //    for fresh hard-bounce/complaint events is safe AND closes the
+      //    ordering/concurrency hole: the unique event insert serializes
+      //    concurrent different-ID events, and the tx commits atomically.
+      //    Use suppressEmailInTx so the suppression commits/rolls back with
+      //    the delivery event transaction (BLOCKER #1).
+      const isHardBounce = opts.type === PROVIDER_EVENT_TYPES.BOUNCED && opts.bounceType === BOUNCE_TYPES.HARD;
+      const isComplaint = opts.type === PROVIDER_EVENT_TYPES.COMPLAINED;
+      if (isHardBounce || isComplaint) {
+        const email = await lookupDeliveryEmail(tx, opts.userId, delivery.id);
+        if (email) {
+          // TEST-ONLY fault injection (see test-fault.ts). Fires AFTER the
+          // event is inserted + state is updated + the email is resolved,
+          // but BEFORE suppressEmailInTx runs. Proves the event + state
+          // roll back when the suppression step fails. Structurally
+          // unreachable in production (NODE_ENV guard).
+          const fault = __getDeliverabilityTestFault();
+          if (fault === "in-suppression-throw") {
+            throw new Error("test fault: in-suppression-throw");
           }
-        } else if (newStatus === DELIVERY_STATUSES.COMPLAINED) {
-          const email = await lookupDeliveryEmail(tx, opts.userId, delivery.id);
-          if (email) {
-            // TEST-ONLY fault injection (see test-fault.ts). Same semantics
-            // as the hard-bounce branch — fires before suppression.
-            const fault = __getDeliverabilityTestFault();
-            if (fault === "in-suppression-throw") {
-              throw new Error("test fault: in-suppression-throw");
-            }
-            await suppressEmailInTx(tx, {
-              userId: opts.userId,
-              email,
-              reason: SUPPRESSION_REASONS.COMPLAINT,
-              source: CONSENT_SOURCES.SYSTEM,
-            });
-            suppressedEmail = email;
-            suppressionApplied = true;
-            // TEST-ONLY fault injection — fires after suppression succeeds.
-            if (fault === "post-suppression-throw") {
-              throw new Error("test fault: post-suppression-throw");
-            }
+          await suppressEmailInTx(tx, {
+            userId: opts.userId,
+            email,
+            reason: isHardBounce ? SUPPRESSION_REASONS.HARD_BOUNCE : SUPPRESSION_REASONS.COMPLAINT,
+            source: CONSENT_SOURCES.SYSTEM,
+          });
+          suppressedEmail = email;
+          suppressionApplied = true;
+          // TEST-ONLY fault injection (see test-fault.ts). Fires AFTER
+          // suppressEmailInTx returns successfully but BEFORE the tx
+          // commits. Proves event + state + suppression ALL roll back.
+          if (fault === "post-suppression-throw") {
+            throw new Error("test fault: post-suppression-throw");
           }
         }
       }
@@ -1097,15 +1090,26 @@ export async function recordSynchronousSmtpBounce(
     return { recorded: false, bounceType: null };
   }
   try {
+    // H6 (deep audit): the attempt ordinal = prior bounce events on this
+    // delivery row + 1 (the row is re-armed on the SAME id for bounded
+    // re-attempts, so a row-scoped counter must come from the event
+    // history). The event id is ATTEMPT-SCOPED — the old
+    // per-row-deterministic id made the SECOND attempt's materially-new
+    // bounce (e.g. soft→hard) hit the (provider, providerEventId) dedupe as
+    // "duplicate": no transition, no suppression, delivery stranded.
+    const priorBounces = await db.emailDeliveryEvent.count({
+      where: { userId, deliveryId: delivery.id, type: PROVIDER_EVENT_TYPES.BOUNCED },
+    });
+    const attempt = priorBounces + 1;
     const result = await ingestProviderEvent({
       userId,
       provider: "smtp",
       deliveryId: delivery.deliveryId,
-      providerEventId: `smtp-reject:${delivery.deliveryId}`,
+      providerEventId: `smtp-reject:${delivery.deliveryId}#a${attempt}`,
       type: PROVIDER_EVENT_TYPES.BOUNCED,
       bounceType,
       occurredAt: new Date(),
-      safeMetadata: { source: "smtp_synchronous" },
+      safeMetadata: { source: "smtp_synchronous", attempt },
     });
     return {
       recorded: result.status === "applied" || result.status === "duplicate",

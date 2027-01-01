@@ -139,7 +139,7 @@ export const SUPPRESSION_REASON_RANK: Readonly<Record<string, number>> = {
 
 /** True when an ACTIVE entry with reason `active` must survive an incoming
  *  event with reason `incoming` (a downgrade or an equal-rank rewrite). */
-function isDowngradeBlocked(active: string, incoming: string): boolean {
+export function isDowngradeBlocked(active: string, incoming: string): boolean {
   const activeRank = SUPPRESSION_REASON_RANK[active] ?? 0;
   const incomingRank = SUPPRESSION_REASON_RANK[incoming] ?? 0;
   return activeRank > incomingRank;
@@ -515,7 +515,7 @@ export async function subscribeContact(opts: ConsentOperationOptions): Promise<C
   }
 
   const operation = CONSENT_OPERATIONS.SUBSCRIBE;
-  const idempotencyKeyHash = idempotencyKey ? hashIdempotencyKey(userId, operation, idempotencyKey) : null;
+  let idempotencyKeyHash = idempotencyKey ? hashIdempotencyKey(userId, operation, idempotencyKey) : null;
   const requestFingerprint = requestPayload !== undefined ? hashRequestFingerprint(requestPayload) : null;
 
   try {
@@ -797,7 +797,7 @@ export async function unsubscribeContact(opts: ConsentOperationOptions): Promise
   }
 
   const operation = CONSENT_OPERATIONS.UNSUBSCRIBE;
-  const idempotencyKeyHash = idempotencyKey ? hashIdempotencyKey(userId, operation, idempotencyKey) : null;
+  let idempotencyKeyHash = idempotencyKey ? hashIdempotencyKey(userId, operation, idempotencyKey) : null;
   const requestFingerprint = requestPayload !== undefined ? hashRequestFingerprint(requestPayload) : null;
 
   try {
@@ -848,13 +848,30 @@ export async function unsubscribeContact(opts: ConsentOperationOptions): Promise
             contactNotFound: false,
           };
         }
-        return {
-          status: "idempotent_replay" as const,
-          previousStatus,
-          newStatus: MARKETING_STATUSES.UNSUBSCRIBED,
-          eventId: existingIdem.resultEventId,
-          contactNotFound: false,
-        };
+        // H10 (deep audit) — TRUTHFUL token replay semantics:
+        // The OLD behavior hardcoded newStatus=UNSUBSCRIBED, so after a
+        // resubscribe the SAME old unsubscribe link reported a FALSE
+        // success while the user kept receiving marketing mail.
+        //   - If the contact is CURRENTLY unsubscribed → plain truthful
+        //     replay (no mutation).
+        //   - If the contact RESUBSCRIBED since the original operation, the
+        //     current state is NOT the original outcome — the click is
+        //     treated as a NEW unsubscribe intent: fall through to the
+        //     normal transition below (re-unsubscribe; a NEW consent event;
+        //     the duplicate idempotency record is NOT re-persisted).
+        if (previousStatus !== MARKETING_STATUSES.UNSUBSCRIBED) {
+          // Re-click after resubscribe: new intent. Skip the duplicate
+          // idempotency persist below via the shadowed key variable.
+          idempotencyKeyHash = null;
+        } else {
+          return {
+            status: "idempotent_replay" as const,
+            previousStatus,
+            newStatus: previousStatus, // truthful: CURRENT status
+            eventId: existingIdem.resultEventId,
+            contactNotFound: false,
+          };
+        }
       }
 
       // No-op: already unsubscribed → NO state mutation, NO fake transition.
@@ -890,6 +907,21 @@ export async function unsubscribeContact(opts: ConsentOperationOptions): Promise
       });
 
       // Upsert current-state suppression entry.
+      //
+      // H5 (deep audit): an unsubscribe click must NEVER downgrade an ACTIVE
+      // stronger suppression (complaint / hard_bounce) to the liftable
+      // "unsubscribe" reason — the provider-event path (suppressEmailInTx)
+      // already enforces isDowngradeBlocked; the contact-routed path must
+      // enforce the SAME invariant, or a bounced/complained contact could
+      // click ANY unsubscribe link and later resubscribe past the bounce.
+      const existingSuppression = await tx.suppressionEntry.findUnique({
+        where: { userId_email: { userId, email: contact.email } },
+        select: { id: true, reason: true, active: true, liftedAt: true },
+      });
+      const blockedDowngrade =
+        !!existingSuppression &&
+        existingSuppression.active &&
+        isDowngradeBlocked(existingSuppression.reason, SUPPRESSION_REASONS.UNSUBSCRIBE);
       const suppression = await tx.suppressionEntry.upsert({
         where: { userId_email: { userId, email: contact.email } },
         create: {
@@ -899,12 +931,20 @@ export async function unsubscribeContact(opts: ConsentOperationOptions): Promise
           source,
           active: true,
         },
-        update: {
-          reason: SUPPRESSION_REASONS.UNSUBSCRIBE,
-          source,
-          active: true,
-          liftedAt: null,
-        },
+        update: blockedDowngrade
+          ? {
+              // Stronger ACTIVE reason stays untouched — only the source
+              // bookkeeping is refreshed; reason/active/liftedAt are NOT
+              // downgraded. The unsubscribe is still recorded on the
+              // contact (marketingStatus) + the audit event below.
+              source,
+            }
+          : {
+              reason: SUPPRESSION_REASONS.UNSUBSCRIBE,
+              source,
+              active: true,
+              liftedAt: null,
+            },
         select: { id: true, suppressionId: true },
       });
 
@@ -1576,6 +1616,22 @@ export async function getMarketingEligibility(
     select: { active: true },
   });
   if (suppression?.active) {
+    return {
+      eligible: false,
+      reason: "suppressed",
+      contactId: contact.id,
+      email: contact.email,
+    };
+  }
+  // H8 (deep audit) — SHARED-SENDING-DOMAIN deliverability: a hard bounce
+  // or complaint recorded by ANY tenant on this shared platform is a
+  // cross-tenant deliverability suppression (same rationale as the
+  // messaging path, which already calls getCrossTenantDeliverabilitySuppression).
+  // Broadcast dispatch must honor it so tenant B cannot keep mailing an
+  // address that hard-bounced/complained against tenant A. No tenant data
+  // leaks — only the boolean decision.
+  const cross = await getCrossTenantDeliverabilitySuppression(contact.email);
+  if (cross) {
     return {
       eligible: false,
       reason: "suppressed",

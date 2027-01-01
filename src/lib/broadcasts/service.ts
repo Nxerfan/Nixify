@@ -462,14 +462,28 @@ export async function previewBroadcast(userId: number, broadcastId: string): Pro
   }
 
   // DB-side count of active suppressions joined to the audience.
+  // H8 (deep audit): the join is deliberately NOT tenant-scoped on the
+  // SuppressionEntry side for deliverability reasons — an active
+  // hard_bounce/complaint recorded by ANY tenant counts (shared sending
+  // domain: cross-tenant deliverability suppressions must exclude the
+  // recipient from THIS tenant's broadcast too). Same-tenant entries of ANY
+  // reason (unsubscribe etc.) still match via the tenant clause.
   const suppressionSql = broadcast.audienceType === AUDIENCE_TYPES.GROUP
-    ? `SELECT COUNT(DISTINCT se."email")::int AS cnt FROM "SuppressionEntry" se
-        INNER JOIN "Contact" c ON c."email" = se."email" AND c."userId" = se."userId"
+    ? `SELECT COUNT(DISTINCT c."email")::int AS cnt FROM "Contact" c
         INNER JOIN "ContactGroupMembership" m ON m."contactId" = c."id" AND m."userId" = c."userId"
-        WHERE c."userId" = $1 AND m."groupId" = $2 AND se."active" = true AND c."marketingStatus" = 'subscribed' `
-    : `SELECT COUNT(DISTINCT se."email")::int AS cnt FROM "SuppressionEntry" se
-        INNER JOIN "Contact" c ON c."email" = se."email" AND c."userId" = se."userId"
-        WHERE c."userId" = $1 AND se."active" = true AND c."marketingStatus" = 'subscribed' `;
+        WHERE c."userId" = $1 AND m."groupId" = $2 AND c."marketingStatus" = 'subscribed'
+          AND EXISTS (
+            SELECT 1 FROM "SuppressionEntry" se
+            WHERE se."email" = c."email" AND se."active" = true
+              AND (se."userId" = c."userId" OR se."reason" IN ('hard_bounce', 'complaint'))
+          ) `
+    : `SELECT COUNT(DISTINCT c."email")::int AS cnt FROM "Contact" c
+        WHERE c."userId" = $1 AND c."marketingStatus" = 'subscribed'
+          AND EXISTS (
+            SELECT 1 FROM "SuppressionEntry" se
+            WHERE se."email" = c."email" AND se."active" = true
+              AND (se."userId" = c."userId" OR se."reason" IN ('hard_bounce', 'complaint'))
+          ) `;
 
   const supRows: { cnt: number }[] = broadcast.audienceType === AUDIENCE_TYPES.GROUP
     ? await db.$queryRawUnsafe(suppressionSql, userId, broadcast.targetGroupId)
