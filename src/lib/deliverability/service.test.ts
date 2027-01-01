@@ -1154,6 +1154,18 @@ describe.skipIf(!RUN)("Deliverability — DB integration (Phase 11)", () => {
     expect(result.deliveries[0].currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED);
   });
 
+  // deep-audit M-DUI-7 — fractional pagination values are truncated before
+  // reaching Prisma (skip: 0.5 would be a query error → HTTP 500).
+  it("listDeliveries truncates fractional page/pageSize instead of crashing (M-DUI-7)", async () => {
+    await createDelivery({ userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL, provider: "smtp" });
+    const result = await listDeliveries(userA, { page: 1.5, pageSize: 10.9 });
+    // page 1.5 → 1, pageSize 10.9 → 10: a valid page is returned, not a 500.
+    expect(result.page).toBe(1);
+    expect(result.pageSize).toBe(10);
+    expect(Array.isArray(result.deliveries)).toBe(true);
+    expect(result.total).toBeGreaterThanOrEqual(1);
+  });
+
   it("listDeliveries filters by provider", async () => {
     await createDelivery({ userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL, provider: "smtp" });
     await createDelivery({ userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL, provider: "resend" });

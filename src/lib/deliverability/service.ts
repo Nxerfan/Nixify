@@ -1259,8 +1259,10 @@ export async function listDeliveries(
     provider?: string;
   } = {},
 ): Promise<{ deliveries: DeliveryListEntry[]; total: number; page: number; pageSize: number }> {
-  const page = Math.max(1, opts.page ?? 1);
-  const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 50));
+  // deep-audit M-DUI-7 — defense in depth: truncate fractional pagination
+  // values BEFORE they reach Prisma (skip/take with 0.5 is a query error).
+  const page = Math.max(1, Math.trunc(opts.page ?? 1));
+  const pageSize = Math.min(100, Math.max(1, Math.trunc(opts.pageSize ?? 50)));
 
   const where: Record<string, unknown> = { userId };
   if (opts.sourceType) where.sourceType = opts.sourceType;

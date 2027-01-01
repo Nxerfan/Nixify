@@ -40,15 +40,38 @@ export async function GET(req: NextRequest) {
   }
 
   const url = new URL(req.url);
-  const page = Number(url.searchParams.get("page") ?? "1");
-  const pageSize = Number(url.searchParams.get("pageSize") ?? "20");
+  // deep-audit M-DUI-7 — Number.isFinite happily passes 1.5 through to
+  // Prisma, where `skip: 0.5` is a query error (HTTP 500). Pagination params
+  // must be INTEGERS: fractional values are a client bug → 400
+  // invalid_parameter, never a 500.
+  const page = url.searchParams.get("page") === null ? 1 : Number(url.searchParams.get("page"));
+  const pageSize =
+    url.searchParams.get("pageSize") === null ? 20 : Number(url.searchParams.get("pageSize"));
   const sourceType = url.searchParams.get("sourceType") ?? undefined;
   const status = url.searchParams.get("status") ?? undefined;
   const provider = url.searchParams.get("provider") ?? undefined;
 
+  if (!Number.isFinite(page) || !Number.isInteger(page) || page < 1) {
+    return NextResponse.json(
+      { error: { code: "invalid_parameter", message: "page must be a positive integer." } },
+      { status: 400 },
+    );
+  }
+  if (
+    !Number.isFinite(pageSize) ||
+    !Number.isInteger(pageSize) ||
+    pageSize < 1 ||
+    pageSize > 100
+  ) {
+    return NextResponse.json(
+      { error: { code: "invalid_parameter", message: "pageSize must be an integer between 1 and 100." } },
+      { status: 400 },
+    );
+  }
+
   const result = await listDeliveries(user.id, {
-    page: Number.isFinite(page) ? page : 1,
-    pageSize: Number.isFinite(pageSize) ? pageSize : 20,
+    page,
+    pageSize,
     sourceType: sourceType || undefined,
     status: status || undefined,
     provider: provider || undefined,
