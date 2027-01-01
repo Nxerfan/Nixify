@@ -96,12 +96,29 @@ export async function registerLoginFailure(email: string): Promise<boolean> {
     // a parallel successful login resets failedLoginAttempts first and the
     // where-clause then no longer matches, so a legit login can never be
     // clobbered by a concurrent lock write.
+    //
+    // NO-DOWNGRADE GUARD (deep-audit H2): a brute-force lock must NEVER
+    // convert a PERMANENT admin lock (lockedReason="admin", lockedUntil=null)
+    // into a temporary brute-force lock — an unauthenticated attacker must
+    // not be able to burn 10 wrong passwords and thereby make an admin's
+    // permanent lock auto-expire after 15 minutes. The WHERE clause only
+    // matches rows that are NOT permanently admin-locked.
     await db.user.updateMany({
-      where: { email, failedLoginAttempts: { gte: LOGIN_FAILURE_LOCK_THRESHOLD } },
+      where: {
+        email,
+        failedLoginAttempts: { gte: LOGIN_FAILURE_LOCK_THRESHOLD },
+        OR: [
+          { lockedReason: { not: "admin" } },
+          { lockedUntil: { not: null } },
+        ],
+      },
       data: {
         lockedReason: "brute_force",
         lockedUntil: new Date(Date.now() + lockMs),
         lockedAt: new Date(),
+        // Revoke existing sessions on lock (canonical brute-force lock
+        // semantics — matches lockAccountForBruteForce).
+        sessionVersion: { increment: 1 },
       },
     });
     logger.warn("login_failure_lockout", {

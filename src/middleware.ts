@@ -1,3 +1,4 @@
+import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { verifySession, SESSION_COOKIE } from "@/lib/auth/jwt";
@@ -104,7 +105,7 @@ async function isAdminAuthed(req: NextRequest): Promise<boolean> {
 function setAdminFlowCookie(res: NextResponse, requestHeaders: Headers): NextResponse {
   res.cookies.set(ADMIN_FLOW_COOKIE, "1", {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure: !isLocalDevelopmentRuntime(), // FAIL-CLOSED (M-Auth-2): Secure unless explicit dev/test runtime
     sameSite: "lax",
     path: "/",
     maxAge: ADMIN_FLOW_TTL,
@@ -114,6 +115,43 @@ function setAdminFlowCookie(res: NextResponse, requestHeaders: Headers): NextRes
 
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+
+  // ─── CSRF: same-origin check for cookie-authenticated mutating API calls ──
+  // (deep-audit M-Auth-6 — previously the ONLY CSRF defense was
+  // SameSite=Lax cookies.)
+  //
+  // For state-changing methods on cookie-authenticated app APIs, an Origin
+  // (or Referer) header that names a DIFFERENT host is a cross-site request
+  // → 403. Applies only when the request carries a cookie (the forgeable
+  // credential surface): plain REST clients (SDK/CLI/curl) send no cookie
+  // and are unaffected. API-key (Authorization), signed internal/cron, and
+  // token-authenticated machine routes are excluded.
+  if (
+    (req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE") &&
+    isCsrfProtectedApiPath(pathname) &&
+    hasCookieHeader(req)
+  ) {
+    // Fail closed: a PRESENT Origin/Referer that is missing, opaque ("null",
+    // sandboxed iframe), or cross-site → deny. Only an ABSENT header falls
+    // through (legacy clients that send neither; SameSite=Lax remains the
+    // primary defense for those).
+    const requestHost = normalizeHost(req.headers.get("host")) || normalizeHost(req.nextUrl.host);
+    const origin = req.headers.get("origin");
+    if (origin !== null) {
+      const originHost = hostOfUrl(origin);
+      if (originHost === null || originHost !== requestHost) {
+        return csrfDenied(pathname);
+      }
+    } else {
+      const referer = req.headers.get("referer");
+      if (referer !== null) {
+        const refererHost = hostOfUrl(referer);
+        if (refererHost === null || refererHost !== requestHost) {
+          return csrfDenied(pathname);
+        }
+      }
+    }
+  }
 
   // ─── Legacy production host redirect ───────────────────────────────────
   // The canonical production origin is https://nixify.ir. Requests that
@@ -287,5 +325,63 @@ function isProtectedUserPath(pathname: string): boolean {
     pathname.startsWith("/profile/") ||
     pathname === "/dashboard" ||
     pathname.startsWith("/dashboard/")
+  );
+}
+
+// ─── CSRF helpers (deep-audit M-Auth-6) ─────────────────────────────────────
+
+/** Cookie-authenticated app API surfaces whose state-changing calls are
+ *  CSRF-checked (same-origin Origin/Referer + cookie presence). */
+const CSRF_PROTECTED_EXACT = new Set([
+  "/api/auth/logout",
+  "/api/auth/logout-all",
+]);
+const CSRF_PROTECTED_PREFIXES = [
+  "/api/dashboard/",
+  "/api/profile/",
+  "/api/settings/",
+  "/api/admin/",
+];
+/** Admin login is an UNAUTHENTICATED credential endpoint — excluded. */
+const CSRF_EXCLUDED_PREFIXES = ["/api/admin/login"];
+
+function isCsrfProtectedApiPath(pathname: string): boolean {
+  if (CSRF_EXCLUDED_PREFIXES.some((p) => pathname.startsWith(p))) return false;
+  if (CSRF_PROTECTED_EXACT.has(pathname)) return true;
+  return CSRF_PROTECTED_PREFIXES.some((p) => pathname.startsWith(p));
+}
+
+function hasCookieHeader(req: NextRequest): boolean {
+  const c = req.headers.get("cookie");
+  return c !== null && c.trim() !== "";
+}
+
+/** Normalize a Host header value (lowercase, strip default ports). */
+function normalizeHost(host: string | null): string {
+  if (!host) return "";
+  const h = host.trim().toLowerCase();
+  return h.replace(/:80$/, "").replace(/:443$/, "");
+}
+
+/** Extract + normalize the host[:port] of an absolute URL (Origin/Referer). */
+function hostOfUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null; // "null"/opaque origins
+    return normalizeHost(u.host);
+  } catch {
+    return null;
+  }
+}
+
+function csrfDenied(pathname: string): NextResponse {
+  return NextResponse.json(
+    {
+      error: {
+        code: "csrf_origin_mismatch",
+        message: "Cross-site requests are not allowed for this action.",
+      },
+    },
+    { status: 403, headers: { "Cache-Control": "no-store" } },
   );
 }

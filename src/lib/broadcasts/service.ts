@@ -81,6 +81,7 @@ import {
   type DeliveryTransitionResult,
 } from "@/lib/deliverability/service";
 import { __getDeliverabilityTestFault } from "@/lib/deliverability/test-fault";
+import { loadSmtpConfig } from "@/lib/messaging/providers/service-types";
 import { assertMarketingPostalAddress } from "@/lib/broadcasts/content";
 
 // ---- Types ----------------------------------------------------------------
@@ -120,6 +121,12 @@ export interface BroadcastSummary {
   sentCount: number;
   skippedCount: number;
   failedCount: number;
+  // H11 (deep audit): admin review preview signals — set ONLY by
+  // listPendingReviews (the admin review list). A bounded content excerpt +
+  // link inventory count so the reviewer gets a risk signal at list level;
+  // the FULL content lives in getBroadcastReviewDetail.
+  contentPreview?: string | null;
+  linkCount?: number;
 }
 
 export interface PreviewResult {
@@ -462,14 +469,28 @@ export async function previewBroadcast(userId: number, broadcastId: string): Pro
   }
 
   // DB-side count of active suppressions joined to the audience.
+  // H8 (deep audit): the join is deliberately NOT tenant-scoped on the
+  // SuppressionEntry side for deliverability reasons — an active
+  // hard_bounce/complaint recorded by ANY tenant counts (shared sending
+  // domain: cross-tenant deliverability suppressions must exclude the
+  // recipient from THIS tenant's broadcast too). Same-tenant entries of ANY
+  // reason (unsubscribe etc.) still match via the tenant clause.
   const suppressionSql = broadcast.audienceType === AUDIENCE_TYPES.GROUP
-    ? `SELECT COUNT(DISTINCT se."email")::int AS cnt FROM "SuppressionEntry" se
-        INNER JOIN "Contact" c ON c."email" = se."email" AND c."userId" = se."userId"
+    ? `SELECT COUNT(DISTINCT c."email")::int AS cnt FROM "Contact" c
         INNER JOIN "ContactGroupMembership" m ON m."contactId" = c."id" AND m."userId" = c."userId"
-        WHERE c."userId" = $1 AND m."groupId" = $2 AND se."active" = true AND c."marketingStatus" = 'subscribed' `
-    : `SELECT COUNT(DISTINCT se."email")::int AS cnt FROM "SuppressionEntry" se
-        INNER JOIN "Contact" c ON c."email" = se."email" AND c."userId" = se."userId"
-        WHERE c."userId" = $1 AND se."active" = true AND c."marketingStatus" = 'subscribed' `;
+        WHERE c."userId" = $1 AND m."groupId" = $2 AND c."marketingStatus" = 'subscribed'
+          AND EXISTS (
+            SELECT 1 FROM "SuppressionEntry" se
+            WHERE se."email" = c."email" AND se."active" = true
+              AND (se."userId" = c."userId" OR se."reason" IN ('hard_bounce', 'complaint'))
+          ) `
+    : `SELECT COUNT(DISTINCT c."email")::int AS cnt FROM "Contact" c
+        WHERE c."userId" = $1 AND c."marketingStatus" = 'subscribed'
+          AND EXISTS (
+            SELECT 1 FROM "SuppressionEntry" se
+            WHERE se."email" = c."email" AND se."active" = true
+              AND (se."userId" = c."userId" OR se."reason" IN ('hard_bounce', 'complaint'))
+          ) `;
 
   const supRows: { cnt: number }[] = broadcast.audienceType === AUDIENCE_TYPES.GROUP
     ? await db.$queryRawUnsafe(suppressionSql, userId, broadcast.targetGroupId)
@@ -1175,7 +1196,8 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
   // configures the address.
   assertMarketingPostalAddress();
 
-  for (const recipientId of recipientIds) {
+  for (let idx = 0; idx < recipientIds.length; idx++) {
+    const recipientId = recipientIds[idx];
     result.processed++;
     // STRICT-RECHECK ITEM 20 — ERROR ISOLATION: one recipient's unexpected
     // exception must NEVER abort the remaining batch (previously a single
@@ -1193,13 +1215,34 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
         recipientId,
       });
     }
-    // Quota exhausted mid-batch: STOP. The campaign is paused, every claimed
-    // but unprocessed recipient has been safely re-pended by the pause path —
-    // but the remaining claimed recipients in THIS batch must not each burn
-    // contact reads + eligibility + JWE mint + render + quota transactions
-    // just to be denied again. Break with a clear resume condition
-    // (quotaResumeAt) instead of churning through the rest of the batch.
-    if (result.quotaPaused) break;
+    // Quota exhausted mid-batch: STOP. The campaign is paused and the pause
+    // path has re-pended the triggering recipient — but the REMAINING
+    // claimed recipients of THIS batch are still `processing`/locked by this
+    // worker. They must be re-pended too (deep-audit M-BA-3: the old code
+    // left them claimed until the 10-minute stale-recovery sweep — invisible
+    // in-flight state during the pause; the campaign could never finalize
+    // cleanly after quota reset). Then break with a clear resume condition
+    // (quotaResumeAt) instead of churning the rest of the batch through
+    // contact reads + eligibility + mint + render + quota transactions just
+    // to be denied again.
+    if (result.quotaPaused) {
+      const remaining = recipientIds.slice(idx + 1);
+      if (remaining.length > 0) {
+        await db.broadcastRecipient.updateMany({
+          where: {
+            id: { in: remaining },
+            status: RECIPIENT_STATUSES.PROCESSING,
+            lockedBy: workerId,
+          },
+          data: {
+            status: RECIPIENT_STATUSES.PENDING,
+            lockedBy: null,
+            lockedAt: null,
+          },
+        });
+      }
+      break;
+    }
   }
 
   // Try to finalize after the batch.
@@ -1878,6 +1921,139 @@ export async function listRecipients(
 // ---- Admin review ---------------------------------------------------------
 
 /**
+ * H11 (deep audit) — bounded link extraction for the admin review payload.
+ * An admin must be able to SEE where a campaign's links point before
+ * approving it (phishing/redirect review signal). The list is bounded and
+ * de-duplicated; hrefs are returned verbatim (scheme and all) so the reviewer
+ * can spot javascript:/data: schemes too.
+ */
+function extractBroadcastLinks(html: string, max = 50): string[] {
+  const seen = new Set<string>();
+  const links: string[] = [];
+  for (const m of html.matchAll(/href\s*=\s*["']([^"' ]+)["']/gi)) {
+    const href = m[1];
+    if (href.startsWith("#") || href.toLowerCase().startsWith("mailto:")) continue;
+    if (seen.has(href)) continue;
+    seen.add(href);
+    links.push(href.slice(0, 500));
+    if (links.length >= max) break;
+  }
+  return links;
+}
+
+/** The canonical sender identity a broadcast dispatch will carry. */
+function resolveBroadcastSender(): { from: string | null; transport: string } {
+  const transport = (process.env.MAIL_TRANSPORT ?? "smtp").toLowerCase();
+  if (transport === "console") {
+    return { from: null, transport: "console" };
+  }
+  try {
+    // loadSmtpConfig IS the canonical resolution (service-specific
+    // broadcast lane when configured, legacy config otherwise) — the same
+    // resolution the real transport construction performs. Never expose
+    // credentials: only the From identity.
+    const config = loadSmtpConfig("broadcast");
+    return { from: config.from ?? null, transport };
+  } catch {
+    // Unresolved/misconfigured sender — the reviewer must see that too.
+    return { from: null, transport };
+  }
+}
+
+export interface BroadcastReviewDetail {
+  id: number;
+  broadcastId: string;
+  userId: number;
+  ownerEmail: string | null;
+  name: string;
+  subject: string;
+  // FULL content — the exact strings the dispatch will send.
+  htmlContent: string;
+  textContent: string | null;
+  htmlLength: number;
+  textLength: number;
+  // Risk signals for the reviewer.
+  links: string[];
+  linkCount: number;
+  // Sender + schedule + audience.
+  sender: { from: string | null; transport: string };
+  scheduledAt: string | null;
+  audienceType: string;
+  targetGroupId: number | null;
+  targetGroupName: string | null;
+  status: string;
+  reviewStatus: string;
+  createdAt: string;
+  // Recipient counts (materialized rows — 0 until approval materializes
+  // them) + the LIVE audience analysis (previewBroadcast) so the reviewer
+  // sees how many recipients the campaign WOULD reach right now.
+  totalRecipients: number;
+  pendingCount: number;
+  processingCount: number;
+  dispatchingCount: number;
+  sentCount: number;
+  skippedCount: number;
+  failedCount: number;
+  audience: { total: number; eligible: number; suppressed: number; unsubscribed: number; unknown: number };
+}
+
+/**
+ * H11 (deep audit) — admin review DETAIL. The old review flow exposed only
+ * name/subject/audience/counts: an admin approved or rejected campaigns they
+ * could not actually read. The reviewer now sees the FULL content (the exact
+ * html/text the dispatch will send), the resolved sender identity, the
+ * schedule, the audience (incl. the target group name), the owner tenant,
+ * and bounded risk signals (link inventory).
+ */
+export async function getBroadcastReviewDetail(broadcastId: string): Promise<BroadcastReviewDetail | null> {
+  const row = await db.broadcast.findUnique({
+    where: { broadcastId },
+  });
+  if (!row) return null;
+
+  const [counts, owner, group, audience] = await Promise.all([
+    deriveCounts(row.id),
+    db.user.findUnique({ where: { id: row.userId }, select: { email: true } }),
+    row.targetGroupId != null
+      ? db.group.findFirst({ where: { id: row.targetGroupId, userId: row.userId }, select: { name: true } })
+      : Promise.resolve(null),
+    previewBroadcast(row.userId, row.broadcastId),
+  ]);
+  const sender = resolveBroadcastSender();
+
+  return {
+    id: row.id,
+    broadcastId: row.broadcastId,
+    userId: row.userId,
+    ownerEmail: owner?.email ?? null,
+    name: row.name,
+    subject: row.subject,
+    htmlContent: row.htmlContent,
+    textContent: row.textContent,
+    htmlLength: row.htmlContent.length,
+    textLength: row.textContent?.length ?? 0,
+    links: extractBroadcastLinks(row.htmlContent),
+    linkCount: extractBroadcastLinks(row.htmlContent, Number.MAX_SAFE_INTEGER).length,
+    sender,
+    scheduledAt: row.scheduledAt?.toISOString() ?? null,
+    audienceType: row.audienceType,
+    targetGroupId: row.targetGroupId,
+    targetGroupName: group?.name ?? null,
+    status: row.status,
+    reviewStatus: row.reviewStatus,
+    createdAt: row.createdAt.toISOString(),
+    ...counts,
+    audience: {
+      total: audience?.total ?? 0,
+      eligible: audience?.eligible ?? 0,
+      suppressed: audience?.suppressed ?? 0,
+      unsubscribed: audience?.unsubscribed ?? 0,
+      unknown: audience?.unknown ?? 0,
+    },
+  };
+}
+
+/**
  * Admin: list broadcasts pending review.
  * Returns broadcasts with reviewStatus=pending across ALL tenants.
  */
@@ -1898,7 +2074,15 @@ export async function listPendingReviews(opts: { page?: number; pageSize?: numbe
 
   const summaries: BroadcastSummary[] = [];
   for (const row of rows) {
-    summaries.push(toSummary(row, await deriveCounts(row.id)));
+    const summary = toSummary(row, await deriveCounts(row.id));
+    // H11 (deep audit): the ADMIN review list carries a bounded content
+    // excerpt + link count — the old list exposed only name/subject/audience,
+    // so an admin queued approvals blind. (The tenant-facing dashboard list
+    // at listBroadcasts is untouched — this is the listPendingReviews loop.)
+    const textSource = row.textContent ?? row.htmlContent.replace(/<[^>]+>/g, " ");
+    summary.contentPreview = textSource.replace(/\s+/g, " ").trim().slice(0, 280) || null;
+    summary.linkCount = extractBroadcastLinks(row.htmlContent, Number.MAX_SAFE_INTEGER).length;
+    summaries.push(summary);
   }
   return { broadcasts: summaries, total, page, pageSize };
 }

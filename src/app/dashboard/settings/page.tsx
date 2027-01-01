@@ -48,6 +48,8 @@ interface ProfileData {
   lastName: string | null;
   phoneNumber: string | null;
   plan: string;
+  planStatus?: "free" | "active" | "expired";
+  planExpiresAt?: string | null;
 }
 
 export default function SettingsPage() {
@@ -741,11 +743,35 @@ function PlanSection() {
               <div>
                 <p className="text-xs text-muted-foreground">{t("dashboard.settings.currentPlan")}</p>
                 <p className="text-lg font-bold text-foreground">{planLabel(profile.plan)}</p>
+                {/* H16: the expiry is VISIBLE (the audit found it nowhere in
+                    the UI). Paid active → the term end; expired → the date it
+                    lapsed; FREE → no term. */}
+                {profile.planExpiresAt && (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {profile.planStatus === "expired"
+                      ? t("dashboard.settings.planExpiredOn")
+                      : t("dashboard.settings.planExpiresOn")}
+                    : {new Date(profile.planExpiresAt).toLocaleDateString()}
+                  </p>
+                )}
               </div>
-              <Badge variant="outline" className="gap-1 border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
-                <BadgeCheck className="h-3 w-3" />
-                {t("dashboard.settings.planStatusActive")}
-              </Badge>
+              {/* H16 (deep audit): the status badge is TRUTHFUL — the old UI
+                  hardcoded "Active" for every plan, so an EXPIRED paid term
+                  still displayed as active forever. */}
+              {profile.planStatus === "expired" ? (
+                <Badge variant="outline" className="gap-1 border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                  {t("dashboard.settings.planStatusExpired")}
+                </Badge>
+              ) : profile.plan === "FREE" ? (
+                <Badge variant="outline" className="gap-1 border-muted-foreground/30 text-muted-foreground">
+                  {t("dashboard.settings.planStatusFree")}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="gap-1 border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
+                  <BadgeCheck className="h-3 w-3" />
+                  {t("dashboard.settings.planStatusActive")}
+                </Badge>
+              )}
             </div>
 
             {/* Pricing link */}

@@ -43,6 +43,9 @@ vi.mock("@/lib/db", () => ({
   db: {
     user: {
       findUnique: vi.fn(async () => ({ ...userRow })),
+      // L12 (deep audit): getAuthenticatedUser's throttled lastActiveAt
+      // refresh writes through user.update — the mock must accept it.
+      update: vi.fn(async () => ({ id: 1 })),
       updateMany: vi.fn(async (args: Record<string, unknown>) => {
         updateManyCalls.push(args);
         return { count: 1 };

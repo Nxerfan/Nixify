@@ -498,3 +498,96 @@ describe("fingerprint environment scoping", () => {
     );
   });
 });
+
+// ---- deep-audit M-Messaging-5: mailClass + source scoping ------------------
+
+describe("M-Messaging-5 — fingerprint scoping by mailClass + source", () => {
+  const base = {
+    to: "user@example.com",
+    templateSlug: "welcome",
+    variables: { name: "Alice" },
+    environment: "production",
+  };
+
+  it("fingerprints DIFFER by mailClass — same key + vars but service vs marketing is NOT a silent replay", () => {
+    // deep-audit M-Messaging-5 — corrected contract. The fingerprint
+    // previously hashed only {to, slug, version, vars, environment}, so a
+    // service-class and a marketing-class request with the same key/body
+    // produced the SAME fingerprint (the second was silently replayed as the
+    // first — never sent, wrong footer/suppression semantics).
+    const serviceFp = computeRequestFingerprint({ ...base, mailClass: "service" });
+    const marketingFp = computeRequestFingerprint({ ...base, mailClass: "marketing" });
+    expect(serviceFp).not.toBe(marketingFp);
+    expect(serviceFp).toMatch(/^[0-9a-f]{64}$/);
+    expect(marketingFp).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("fingerprints DIFFER by source (api_v1 vs dashboard_test)", () => {
+    const apiFp = computeRequestFingerprint({ ...base, source: "api_v1" });
+    const dashFp = computeRequestFingerprint({ ...base, source: "dashboard_test" });
+    expect(apiFp).not.toBe(dashFp);
+  });
+
+  it("same mailClass + same source → same fingerprint (replay still works)", () => {
+    const a = computeRequestFingerprint({ ...base, mailClass: "marketing", source: "api_v1" });
+    const b = computeRequestFingerprint({
+      to: "  User@Example.com ",
+      templateSlug: "welcome",
+      variables: { name: "Alice" },
+      environment: "production",
+      mailClass: "marketing",
+      source: "api_v1",
+    });
+    expect(a).toBe(b);
+  });
+
+  it("omitted mailClass/source and explicit null canonicalize identically", () => {
+    // Mirrors the environment coercion: absent and explicit-null are the
+    // same canonical form (legacy pre-M-Messaging-5 requests that carried no
+    // mailClass field must not churn twice).
+    expect(canonicalizeRequest(base)).toBe(
+      canonicalizeRequest({ ...base, mailClass: null, source: null }),
+    );
+  });
+
+  it("the canonical form contains the mailClass and source fields", () => {
+    const c = canonicalizeRequest({
+      ...base,
+      mailClass: "marketing",
+      source: "api_v1",
+    });
+    const parsed = JSON.parse(c);
+    expect(parsed.mailClass).toBe("marketing");
+    expect(parsed.source).toBe("api_v1");
+  });
+
+  it("documents the ONE-TIME fingerprint migration: mailClass/source change ALL new fingerprints", () => {
+    // The old canonical form hashed {to, slug, version, vars, environment}
+    // only. Adding mailClass+source means every NEW request computes a
+    // different fingerprint than the same request did before the fix.
+    // Stored (old) fingerprints looked up with a new hash → miss → treated
+    // as a NEW send. That is the safe direction: a stored send is never
+    // replayed across a different mailClass/source, and conflicting reuse
+    // still fails safe via the existing 409 conflict path. No stored data is
+    // rewritten — this test pins that the OLD five-field canonical form no
+    // longer equals the NEW one for identical requests.
+    const legacyCanonical = JSON.stringify({
+      to: "user@example.com",
+      slug: "welcome",
+      version: null,
+      vars: { name: "Alice" },
+      environment: "production",
+    });
+    const newCanonical = canonicalizeRequest(base);
+    expect(newCanonical).not.toBe(legacyCanonical);
+    // The new form still contains every legacy field (a strict superset).
+    const parsed = JSON.parse(newCanonical);
+    expect(parsed).toMatchObject({
+      to: "user@example.com",
+      slug: "welcome",
+      version: null,
+      vars: { name: "Alice" },
+      environment: "production",
+    });
+  });
+});

@@ -9,7 +9,8 @@
  * ─── Fail-closed secret ─────────────────────────────────────────────────────
  *
  * Admin signing/verification MUST NEVER use a public fallback secret. If
- * `JWT_SECRET` is missing, empty, or a known placeholder value, `getAdminSecret()`
+ * `JWT_SECRET` is missing, empty, a known placeholder, or shorter than the
+ * canonical minimum (16 chars), `getAdminSecret()`
  * returns `null` — callers MUST treat this as "admin auth disabled" (fail
  * closed). Do NOT throw a secret-containing error to the client; do NOT log
  * the secret.
@@ -36,11 +37,15 @@ export const ADMIN_JWT_ALG = "HS256";
  * truth, shared with the user-session JWT secret and the OTP pepper) and is
  * re-exported here for backwards compatibility with existing imports/tests.
  */
-import { KNOWN_INSECURE_SECRETS } from "@/lib/security/secret-strength";
+import { KNOWN_INSECURE_SECRETS, MIN_SECRET_LENGTH } from "@/lib/security/secret-strength";
 
 /** True if the value is a known placeholder/insecure secret. */
 function isInsecureSecret(value: string): boolean {
-  return KNOWN_INSECURE_SECRETS.includes(value);
+  // M-Auth-1 (deep audit): the admin signing secret must meet the SAME
+  // strength bar as the user-session secret — a short non-placeholder
+  // JWT_SECRET (e.g. 8 random chars) must not quietly keep admin auth alive
+  // while user-session signing would have failed closed.
+  return KNOWN_INSECURE_SECRETS.includes(value) || value.length < MIN_SECRET_LENGTH;
 }
 
 /**

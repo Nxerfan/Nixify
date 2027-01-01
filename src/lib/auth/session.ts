@@ -1,3 +1,4 @@
+import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
 import { cookies } from "next/headers";
 import { db } from "@/lib/db";
 import { signSession, verifySession, getSessionVersion, SESSION_COOKIE, SESSION_MAX_AGE, type SessionPayload, type IssuancePayload } from "@/lib/auth/jwt";
@@ -33,9 +34,21 @@ import { signSession, verifySession, getSessionVersion, SESSION_COOKIE, SESSION_
  * server/API data paths (this function).
  */
 
+/**
+ * SESSION IDLE TIMEOUT (deep-audit L12) — a session whose owner has made NO
+ * authenticated request for this long is rejected, even though the JWT's
+ * 7-day absolute TTL has not elapsed. Env-tunable; default 12h.
+ */
+export const SESSION_IDLE_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.SESSION_IDLE_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 60_000 ? raw : 12 * 60 * 60 * 1000;
+})();
+/** lastActiveAt writes are throttled to at most once per this interval. */
+const LAST_ACTIVE_WRITE_INTERVAL_MS = 60_000;
+
 const COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production", // allow HTTP in dev for browser testing
+  secure: !isLocalDevelopmentRuntime(), // FAIL-CLOSED (M-Auth-2): Secure unless explicit dev/test runtime
   sameSite: "lax" as const,
   path: "/",
   maxAge: SESSION_MAX_AGE,
@@ -95,6 +108,7 @@ export async function getAuthenticatedUser() {
       lockedAt: true,
       preferredLocale: true,
       sessionVersion: true,
+      lastActiveAt: true,
     },
   });
 
@@ -139,6 +153,30 @@ export async function getAuthenticatedUser() {
     // clearing on next login/lock-check; we don't mutate state in this read
     // path.) Old sessions remain invalid because sessionVersion already
     // changed when the lock was applied.
+  }
+
+  // 4. SESSION IDLE TIMEOUT (deep-audit L12) — a 7-day JWT must not stay
+  //    valid for a user who has been inactive the whole time. `lastActiveAt`
+  //    is written (throttled) on every authenticated request; a session
+  //    whose owner has been idle longer than SESSION_IDLE_TIMEOUT_MS is
+  //    rejected. NULL (legacy rows / never-active users) is treated as
+  //    active until the first observed request writes the timestamp.
+  const now = Date.now();
+  if (
+    user.lastActiveAt &&
+    now - user.lastActiveAt.getTime() > SESSION_IDLE_TIMEOUT_MS
+  ) {
+    return null;
+  }
+  if (!user.lastActiveAt || now - user.lastActiveAt.getTime() > LAST_ACTIVE_WRITE_INTERVAL_MS) {
+    // Throttled best-effort refresh (at most one write per minute per user).
+    db.user
+      .update({
+        where: { id: user.id },
+        data: { lastActiveAt: new Date() },
+        select: { id: true },
+      })
+      .catch(() => {});
   }
 
   return user;

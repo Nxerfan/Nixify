@@ -290,6 +290,7 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
       requestId: opts.requestId ?? "req-test-1",
       source: opts.source ?? "api_v1",
       environment: opts.environment ?? "production",
+      mailClass: opts.mailClass,
     };
   }
 
@@ -364,6 +365,39 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
     expect(result.status).toBe("sent");
     const row = await db.emailMessage.findUnique({ where: { messageId: result.messageId } });
     expect(row!.templateVersion).toBe(1); // currentVersion is 1
+  });
+
+  it("M-Messaging-7 — the send path loads ONLY the latest version (no full version-history query)", async () => {
+    // deep-audit M-Messaging-7 — corrected contract: a send used to resolve
+    // the slug through getTemplate(), which loaded EVERY version row of the
+    // template on EVERY send. Now exactly the latest version row is fetched.
+    const tmpl = await createWelcomeTemplate({ slug: "latest-only" });
+    // Grow the history: 3 more versions.
+    for (let i = 2; i <= 4; i++) {
+      await updateTemplate(userA, tmpl.id, {
+        subject: `Hi {{name}}! v${i}`,
+        html: `<p>Welcome {{name}} — v${i}</p>`,
+      });
+    }
+
+    // Spy on the full-history query the old path used (getTemplate does
+    // findMany over ALL versions of the template).
+    const findManySpy = vi.spyOn(db.transactionalTemplateVersion, "findMany");
+
+    const result = await sendTransactionalEmail(buildSend({
+      templateSlug: tmpl.slug,
+    }), fakeProvider);
+
+    expect(result.status).toBe("sent");
+    // The send rendered the LATEST version (v4)...
+    const row = await db.emailMessage.findUnique({ where: { messageId: result.messageId } });
+    expect(row!.templateVersion).toBe(4);
+    expect(fakeProvider.calls[0].subject).toBe("Hi Alice! v4");
+    expect(fakeProvider.calls[0].html).toContain("Welcome Alice — v4");
+    // ...and NEVER queried the full version history (findMany count on
+    // transactionalTemplateVersion during the send = 0).
+    expect(findManySpy).not.toHaveBeenCalled();
+    findManySpy.mockRestore();
   });
 
   // ---- Explicit historical version send ----------------------------------
@@ -937,6 +971,11 @@ describe.skipIf(!RUN)("Messaging Service — DB integration", () => {
           templateSlug: tmpl.slug,
           variables: { name: "Alice" },
           environment: "production",
+          // deep-audit M-Messaging-5 — corrected contract: the fingerprint is
+          // now scoped by mailClass + source as well (buildSend defaults:
+          // mailClass undefined → null, source "api_v1").
+          mailClass: null,
+          source: "api_v1",
         }),
       },
     });

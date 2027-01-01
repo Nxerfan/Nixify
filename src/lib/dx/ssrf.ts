@@ -33,6 +33,7 @@
  *
  * This is a security boundary — never bypass it.
  */
+import { isProductionLikeRuntime } from "@/lib/dx/runtime";
 import { lookup as dnsLookup } from "dns/promises";
 import { isIP } from "net";
 import * as https from "https";
@@ -69,7 +70,10 @@ export async function validateWebhookDestination(
   // Protocol check
   const isHttps = parsed.protocol === "https:";
   if (!isHttps) {
-    if (process.env.NODE_ENV === "production") {
+    // FAIL-CLOSED (deep-audit M-Auth-2): non-HTTPS webhook destinations are
+    // allowed ONLY in an explicit development/test runtime. A self-hosted
+    // production server with NODE_ENV unset is production — HTTP is denied.
+    if (isProductionLikeRuntime()) {
       return { ok: false, code: "http_not_allowed", message: "HTTPS is required in production." };
     }
     // Dev only: allow HTTP for local testing

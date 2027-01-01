@@ -16,7 +16,11 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { generateSnippet, type Language } from "@/lib/dx/code-snippets";
+import {
+  generateSnippet,
+  MASKED_API_KEY_PLACEHOLDER,
+  type Language,
+} from "@/lib/dx/code-snippets";
 import {
   ArrowLeft, FlaskConical, Send, Copy, Clock, History, Loader2,
 } from "lucide-react";
@@ -136,6 +140,11 @@ export default function PlaygroundPage() {
   }
 
   async function sendRequest() {
+    // deep-audit M-DUI-8 — no REAL request without explicit confirmation:
+    // the send button performs a REAL API request that consumes plan quota.
+    if (!window.confirm(t("dashboard.playground.confirmRealRequest"))) {
+      return;
+    }
     setSending(true);
     const start = Date.now();
     let parsedBody: Record<string, unknown> | null = null;
@@ -202,9 +211,17 @@ export default function PlaygroundPage() {
   }
 
   /** Copy the snippet AND rotate its Idempotency-Key: the NEXT snippet shown
-   *  never reuses the key that was just handed out (strict recheck item 15). */
+   *  never reuses the key that was just handed out (strict recheck item 15).
+   *
+   *  deep-audit M-DUI-8 — the DISPLAYED snippet is masked (it contains
+   *  mg_live_YOUR_API_KEY, never the real key). Only the CLIPBOARD text gets
+   *  the real key substituted in, so the user can still copy a runnable
+   *  snippet without the key ever being rendered on screen. */
   async function copySnippet() {
-    await copy(snippet, t("dashboard.playground.snippetCopied").replace("{lang}", lang));
+    const clipboardText = apiKey
+      ? snippet.replaceAll(MASKED_API_KEY_PLACEHOLDER, apiKey)
+      : snippet;
+    await copy(clipboardText, t("dashboard.playground.snippetCopied").replace("{lang}", lang));
     if (endpoint.requiresIdempotencyKey) {
       setSnippetKey(
         typeof crypto !== "undefined" && crypto.randomUUID
@@ -221,6 +238,10 @@ export default function PlaygroundPage() {
       method: endpoint.method,
       path: endpoint.path,
       apiKey: apiKey || undefined,
+      // deep-audit M-DUI-8 — the DISPLAYED snippet never contains the real
+      // key: maskKey swaps it for the mg_live_YOUR_API_KEY placeholder (the
+      // real key is substituted into the clipboard text on copy only).
+      maskKey: true,
       body: parsed,
       language: lang,
       idempotencyKey: endpoint.requiresIdempotencyKey
@@ -354,7 +375,7 @@ export default function PlaygroundPage() {
             {LANGS.map((l) => (
               <TabsContent key={l.id} value={l.id}>
                 <div className="relative">
-                  <Button size="sm" variant="outline" className="absolute right-2 top-2 h-7" onClick={() => copySnippet()}>
+                  <Button size="sm" variant="outline" className="absolute end-2 top-2 h-7" onClick={() => copySnippet()}>
                     <Copy className="mr-1 h-3 w-3" /> {t("dashboard.playground.copy")}
                   </Button>
                   <pre dir="ltr" className="max-h-80 overflow-auto rounded border bg-muted/30 p-3 pr-24 text-xs">{snippet}</pre>
@@ -410,7 +431,7 @@ export default function PlaygroundPage() {
                     <th className="px-3 py-2 font-medium">{t("dashboard.playground.columnTime")}</th>
                     <th className="px-3 py-2 font-medium">{t("dashboard.playground.columnEndpoint")}</th>
                     <th className="px-3 py-2 font-medium">{t("dashboard.playground.columnStatus")}</th>
-                    <th className="px-3 py-2 font-medium text-right">{t("dashboard.playground.columnDuration")}</th>
+                    <th className="px-3 py-2 font-medium text-end">{t("dashboard.playground.columnDuration")}</th>
                     <th className="px-3 py-2 font-medium"></th>
                   </tr>
                 </thead>
@@ -422,8 +443,8 @@ export default function PlaygroundPage() {
                       <td className="px-3 py-2">
                         {h.status != null ? <Badge className={badgeClass(h.status)}>{h.status}</Badge> : <Badge variant="destructive">{t("dashboard.playground.err")}</Badge>}
                       </td>
-                      <td dir="ltr" className="px-3 py-2 text-right font-mono text-xs">{h.durationMs}ms</td>
-                      <td className="px-3 py-2 text-right">
+                      <td dir="ltr" className="px-3 py-2 text-end font-mono text-xs">{h.durationMs}ms</td>
+                      <td className="px-3 py-2 text-end">
                         <Button size="sm" variant="ghost" className="h-7"><History className="h-3.5 w-3.5" /></Button>
                       </td>
                     </tr>

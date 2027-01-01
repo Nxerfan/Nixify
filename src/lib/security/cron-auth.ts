@@ -41,14 +41,21 @@
  */
 
 import { NextResponse } from "next/server";
+import { getClientIp } from "./index";
+import { isProductionLikeRuntime } from "@/lib/dx/runtime";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/ratelimit";
 import { logger } from "@/lib/logger";
 
-/** Known placeholder/insecure CRON_SECRET values that MUST be rejected in production. */
+/**
+ * Known placeholder/insecure CRON_SECRET values that MUST be rejected in
+ * production. M-Auth-1 (deep audit): seeded from the CANONICAL
+ * secret-strength placeholder list (one source of truth) plus cron-specific
+ * placeholder spellings — no more private divergent copies.
+ */
+import { KNOWN_INSECURE_SECRETS as CANONICAL_PLACEHOLDERS } from "@/lib/security/secret-strength";
 const KNOWN_PLACEHOLDER_SECRETS: readonly string[] = [
-  "replace-with-32-char-hex-string",
-  "replace-with-different-32-char-hex-string",
+  ...CANONICAL_PLACEHOLDERS,
   "xxx",
   "change-me",
   "changeme",
@@ -65,9 +72,16 @@ export type CronAuthResult =
   | { ok: true }
   | { ok: false; response: NextResponse };
 
-/** True when the runtime context requires a fully-configured cron secret. */
+/**
+ * True when the runtime context requires a fully-configured cron secret.
+ *
+ * FAIL-CLOSED (deep-audit M-Auth-2): mirrors dx/runtime's classification —
+ * an explicit development/test runtime is the ONLY context that may keep the
+ * no-secret convenience; a self-hosted server with NODE_ENV unset is
+ * production and MUST have CRON_SECRET configured.
+ */
 function requiresConfiguredSecret(): boolean {
-  return process.env.NODE_ENV === "production";
+  return isProductionLikeRuntime();
 }
 
 /** True when a configured secret value is too weak for production use. */
@@ -80,11 +94,12 @@ export function isWeakCronSecret(value: string): boolean {
   return false;
 }
 
-/** Extract the client IP for rate limiting (best-effort, bounded). */
+/** Extract the client IP for rate limiting (best-effort, bounded).
+ *  TRUSTED-PROXY-AWARE (deep-audit M-Auth-4): delegates to the shared
+ *  right-most-non-private parser — a spoofed left-most XFF entry must not
+ *  mint fresh cron-auth rate-limit buckets. */
 function clientIpOf(req: Request): string {
-  const fwd = req.headers.get("x-forwarded-for");
-  if (fwd && fwd.trim() !== "") return fwd.split(",")[0].trim();
-  return req.headers.get("x-real-ip") ?? "unknown";
+  return getClientIp(req);
 }
 
 /** True when the caller's IP has exhausted its failed-auth budget. Read-only. */

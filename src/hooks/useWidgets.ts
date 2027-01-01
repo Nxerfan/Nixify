@@ -23,7 +23,7 @@ export interface WidgetConfig {
   order: number;
 }
 
-const DEFAULT_WIDGETS: WidgetConfig[] = [
+export const DEFAULT_WIDGETS: WidgetConfig[] = [
   { id: "usage-chart", name: "Usage Chart", description: "Your OTP volume over the last 7 days", icon: "BarChart3", enabled: true, order: 0 },
   { id: "quick-actions", name: "Quick Actions", description: "Common tasks and shortcuts", icon: "Zap", enabled: true, order: 1 },
   { id: "recent-activity", name: "Recent Activity", description: "Latest sign-ins and signups", icon: "Activity", enabled: true, order: 2 },
@@ -31,6 +31,27 @@ const DEFAULT_WIDGETS: WidgetConfig[] = [
 ];
 
 const STORAGE_KEY = "mg_dashboard_widgets";
+
+/**
+ * deep-audit M-DUI-1 — pure merge for widget reordering.
+ *
+ * The drag-and-drop grid only passes the ENABLED widgets it reorders, so
+ * replacing the whole state with that list permanently dropped every
+ * disabled widget (it could never be re-enabled from the widget library).
+ * This merge reorders the passed-in list (re-indexing `order` from 0) and
+ * then appends every widget from the previous state that is NOT in the new
+ * list — its `enabled:false` state and metadata preserved — so the full
+ * widget registry survives every reorder.
+ */
+export function mergeWidgetOrder(
+  previous: WidgetConfig[],
+  newOrder: WidgetConfig[],
+): WidgetConfig[] {
+  const reordered = newOrder.map((w, i) => ({ ...w, order: i }));
+  const includedIds = new Set(newOrder.map((w) => w.id));
+  const retained = previous.filter((w) => !includedIds.has(w.id));
+  return [...reordered, ...retained];
+}
 
 export function useWidgets() {
   // Lazy initializer: reads from localStorage on the client (SSR-safe).
@@ -58,7 +79,8 @@ export function useWidgets() {
   }, []);
 
   const reorderWidgets = useCallback((newOrder: WidgetConfig[]) => {
-    setWidgets(newOrder.map((w, i) => ({ ...w, order: i })));
+    // deep-audit M-DUI-1 — merge, never replace (see mergeWidgetOrder).
+    setWidgets((prev) => mergeWidgetOrder(prev, newOrder));
   }, []);
 
   const enabledWidgets = widgets.filter((w) => w.enabled).sort((a, b) => a.order - b.order);

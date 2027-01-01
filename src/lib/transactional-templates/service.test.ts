@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/password";
 import {
+  TEMPLATE_VERSIONS_PAGE_SIZE,
+  TEMPLATE_VERSION_RETENTION,
   createTemplate,
   listTemplates,
   getTemplate,
@@ -407,9 +409,14 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
     expect(result.current.text).toBe("Text");
 
     // Only 1 version row exists.
+    // deep-audit M-Messaging-7 — corrected contract: listVersions is
+    // paginated and returns { versions, total, page, pageSize }.
     const list = await listVersions(userA, created.template.id);
     expect(list).not.toBeNull();
-    expect(list!.length).toBe(1);
+    expect(list!.versions.length).toBe(1);
+    expect(list!.total).toBe(1);
+    expect(list!.page).toBe(1);
+    expect(list!.pageSize).toBe(20);
   });
 
   it("metadata-only edit (description) does NOT create a new version", async () => {
@@ -453,7 +460,8 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
     expect(result.current.version).toBe(1);
 
     const list = await listVersions(userA, created.template.id);
-    expect(list!.length).toBe(1); // still only v1
+    expect(list!.versions.length).toBe(1); // still only v1
+    expect(list!.total).toBe(1); // deep-audit M-Messaging-7 — paginated shape
   });
 
   it("whitespace-only content delta does NOT create a new version (trim normalization)", async () => {
@@ -521,16 +529,19 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
     expect(final!.currentVersion).toBe(1 + N);
 
     // All version rows (1..6) must exist with no gaps and no duplicates.
-    const versions = await listVersions(userA, created.template.id);
-    expect(versions).not.toBeNull();
-    expect(versions!.length).toBe(1 + N);
-    const versionNumbers = versions!.map((v) => v.version).sort((a, b) => a - b);
+    // deep-audit M-Messaging-7 — corrected contract: paginated result shape
+    // (page size 20 covers all 6 here).
+    const list = await listVersions(userA, created.template.id);
+    expect(list).not.toBeNull();
+    expect(list!.total).toBe(1 + N);
+    expect(list!.versions.length).toBe(1 + N);
+    const versionNumbers = list!.versions.map((v) => v.version).sort((a, b) => a - b);
     expect(versionNumbers).toEqual([1, 2, 3, 4, 5, 6]);
     expect(new Set(versionNumbers).size).toBe(1 + N); // no dups
 
     // listVersions returns newest first.
-    expect(versions![0].version).toBe(1 + N);
-    expect(versions![versions!.length - 1].version).toBe(1);
+    expect(list!.versions[0].version).toBe(1 + N);
+    expect(list!.versions[list!.versions.length - 1].version).toBe(1);
   });
 
   // ---- Variable extraction stored on version ----------------------------
@@ -570,10 +581,11 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
 
     const list = await listVersions(userA, created.template.id);
     expect(list).not.toBeNull();
-    expect(list!.length).toBe(3);
-    expect(list![0].version).toBe(3);
-    expect(list![1].version).toBe(2);
-    expect(list![2].version).toBe(1);
+    expect(list!.total).toBe(3);
+    expect(list!.versions.length).toBe(3);
+    expect(list!.versions[0].version).toBe(3);
+    expect(list!.versions[1].version).toBe(2);
+    expect(list!.versions[2].version).toBe(1);
 
     // Fetch historical versions by number — verify content matches.
     const v1 = await getVersion(userA, created.template.id, 1);
@@ -674,5 +686,97 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
 
     const list = await listVersions(userB, created.template.id);
     expect(list).toBeNull();
+  });
+
+  // ---- deep-audit M-Messaging-7: bounded version history + pagination ----
+
+  describe("M-Messaging-7 — version retention + paginated listVersions", () => {
+    /** Create a template, then perform n content edits (n new versions). */
+    async function createWithVersions(
+      slug: string,
+      edits: number,
+    ): Promise<{ id: number; slug: string }> {
+      const created = await createTemplate(userA, {
+        name: "Retention Test",
+        slug,
+        subject: "v1",
+        html: "<p>v1</p>",
+        text: "v1",
+      });
+      for (let i = 1; i <= edits; i++) {
+        await updateTemplate(userA, created.template.id, {
+          subject: `v${i + 1}`,
+          html: `<p>v${i + 1}</p>`,
+          text: `v${i + 1}`,
+        });
+      }
+      return { id: created.template.id, slug };
+    }
+
+    it("a template with exactly 50 versions prunes NOTHING (boundary — newest 50 kept)", async () => {
+      const { id } = await createWithVersions("retention-boundary", 49); // v1..v50
+      const list = await listVersions(userA, id);
+      expect(list!.total).toBe(50);
+      // The OLDEST version (1) is still present at the boundary.
+      const oldest = await getVersion(userA, id, 1);
+      expect(oldest).not.toBeNull();
+      expect(oldest!.subject).toBe("v1");
+    });
+
+    it("creating version 51 prunes the oldest — only the newest 50 versions are retained", async () => {
+      // 51 edits → versions 1..52 → retention keeps 3..52.
+      const { id } = await createWithVersions("retention-prune", 51);
+
+      const list = await listVersions(userA, id);
+      expect(list!.total).toBe(TEMPLATE_VERSION_RETENTION);
+      expect(list!.versions.length).toBe(TEMPLATE_VERSIONS_PAGE_SIZE); // page 1 only
+
+      // The pruned (oldest) versions are GONE...
+      expect(await getVersion(userA, id, 1)).toBeNull();
+      expect(await getVersion(userA, id, 2)).toBeNull();
+      // ...the retention boundary survives...
+      const v3 = await getVersion(userA, id, 3);
+      expect(v3).not.toBeNull();
+      expect(v3!.subject).toBe("v3");
+      // ...and the newest version is intact and current.
+      const v52 = await getVersion(userA, id, 52);
+      expect(v52).not.toBeNull();
+      expect(v52!.subject).toBe("v52");
+
+      const template = await getTemplate(userA, id);
+      expect(template!.currentVersion).toBe(52);
+      expect(template!.current.subject).toBe("v52");
+    });
+
+    it("listVersions paginates: page size 20, newest first, with total", async () => {
+      const { id } = await createWithVersions("pagination", 51); // keeps 3..52
+      const list = await listVersions(userA, id);
+      expect(list!.pageSize).toBe(TEMPLATE_VERSIONS_PAGE_SIZE);
+      expect(list!.page).toBe(1);
+      expect(list!.total).toBe(50);
+      expect(list!.versions[0].version).toBe(52);
+      expect(list!.versions[19].version).toBe(33);
+
+      const page2 = await listVersions(userA, id, { page: 2 });
+      expect(page2!.page).toBe(2);
+      expect(page2!.versions[0].version).toBe(32);
+      expect(page2!.versions[19].version).toBe(13);
+
+      const page3 = await listVersions(userA, id, { page: 3 });
+      expect(page3!.versions[0].version).toBe(12);
+      expect(page3!.versions.length).toBe(10); // 50 total − 40 on pages 1-2
+      expect(page3!.versions[9].version).toBe(3);
+    });
+
+    it("listVersions clamps page to [1, 50]", async () => {
+      const { id } = await createWithVersions("clamp", 2); // 3 versions
+      const pageZero = await listVersions(userA, id, { page: 0 });
+      expect(pageZero!.page).toBe(1);
+      expect(pageZero!.versions.length).toBe(3);
+      const pageBeyond = await listVersions(userA, id, { page: 99 });
+      expect(pageBeyond!.page).toBe(50);
+      expect(pageBeyond!.versions.length).toBe(0); // past the data — empty page
+      expect(pageBeyond!.total).toBe(3);
+    });
   });
 });

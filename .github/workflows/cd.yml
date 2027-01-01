@@ -62,30 +62,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      # STRICT-RECHECK ITEM 27 — the old job verified the DEPLOYMENT state
-      # (GitHub Deployment Ready) but never the RUNNING application. After
-      # readiness, the production /api/health endpoint must answer HTTP 200
-      # with a known overall status — a deployed-but-broken app (bad
-      # binding, crashed runtime, incompatible schema) now fails CD.
-      - name: Verify the production app is actually healthy (/api/health)
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 10); do
-            code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 30 "${PRODUCTION_ORIGIN}/api/health" || true)
-            if [ "$code" = "200" ]; then
-              status=$(jq -r '.data.status // "unknown"' /tmp/health.json)
-              if [ "$status" = "operational" ] || [ "$status" = "degraded" ]; then
-                echo "Production health: $status (HTTP 200)."
-                exit 0
-              fi
-              echo "::error::/api/health returned 200 but unknown status: $status"
-              exit 1
-            fi
-            echo "/api/health returned HTTP $code — retrying in 15s..."
-            sleep 15
-          done
-          echo "::error::Production /api/health did not return HTTP 200 after the deployment was Ready."
-          exit 1
+      # DEEP-AUDIT H17 — wait-for-Ready ORDERING: the deployment for the exact
+      # SHA must reach terminal READY BEFORE anything probes production.
+      # The previous order ran the /api/health probe FIRST — it verified the
+      # PREVIOUS deployment (false-pass: our broken deployment never went
+      # live while the old app stayed healthy) or false-failed while our
+      # build was still running. Verification order is now:
+      #   1. Wait for the exact-SHA deployment to become Ready.
+      #   2. THEN probe the running app (/api/health) — ITEM 27.
 
       - name: Wait for the Vercel production deployment to become Ready
         env:
@@ -173,3 +157,30 @@ jobs:
           fi
           echo "::error::Timed out waiting for a Production deployment of ${SHA:0:10}. Expected: the Vercel Git integration deploys every push to main. If it was intentionally paused, disable this workflow too."
           exit 1
+
+      # STRICT-RECHECK ITEM 27 — the old job verified the DEPLOYMENT state
+      # (GitHub Deployment Ready) but never the RUNNING application. AFTER
+      # readiness (H17 ordering above), the production /api/health endpoint
+      # must answer HTTP 200 with a known overall status — a deployed-but-
+      # broken app (bad binding, crashed runtime, incompatible schema) now
+      # fails CD.
+      - name: Verify the production app is actually healthy (/api/health)
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 10); do
+            code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 30 "${PRODUCTION_ORIGIN}/api/health" || true)
+            if [ "$code" = "200" ]; then
+              status=$(jq -r '.data.status // "unknown"' /tmp/health.json)
+              if [ "$status" = "operational" ] || [ "$status" = "degraded" ]; then
+                echo "Production health: $status (HTTP 200)."
+                exit 0
+              fi
+              echo "::error::/api/health returned 200 but unknown status: $status"
+              exit 1
+            fi
+            echo "/api/health returned HTTP $code — retrying in 15s..."
+            sleep 15
+          done
+          echo "::error::Production /api/health did not return HTTP 200 after the deployment was Ready."
+          exit 1
+

@@ -91,7 +91,20 @@ export const PLAN_INTERVAL_MS: Record<CardPaymentInterval, number> = {
  * error on misconfiguration. Split out of getBankMelliPrices so the feature
  * flag can verify the FULL configuration without swallowing errors.
  */
-function validatePrices(): Record<string, number> {
+export type BankMelliPriceTable = Record<string, Partial<Record<CardPaymentInterval, number>>>;
+
+/**
+ * H13 (deep audit) — per-INTERVAL price table. The flat legacy shape
+ * (`{"PRO": 200000}`) could only ever price the MONTHLY term, so a YEARLY
+ * request was charged the SAME amount as monthly while confirm applied 365
+ * days — a 12x undercharge. The canonical shape is nested:
+ *   {"PRO": {"monthly": 200000, "yearly": 2000000}}
+ * The flat legacy shape is still accepted (back-compat with an operator's
+ * existing table) but prices ONLY the monthly interval — a yearly request
+ * against a legacy table is refused (invalid_plan) instead of silently
+ * undercharging (fail closed).
+ */
+function validatePrices(): BankMelliPriceTable {
   const raw = process.env.BANK_MELLI_PRICES_MINOR;
   if (!raw) throw new Error("Missing required env var: BANK_MELLI_PRICES_MINOR");
   let parsed: unknown;
@@ -103,12 +116,34 @@ function validatePrices(): Record<string, number> {
   if (typeof parsed !== "object" || parsed === null) {
     throw new Error("BANK_MELLI_PRICES_MINOR must be a JSON object.");
   }
-  const out: Record<string, number> = {};
+  const out: BankMelliPriceTable = {};
+  const validPrice = (v: unknown): v is number =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= 1000 && v <= 2_000_000_000;
   for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1000 || v > 2_000_000_000) {
+    if (typeof v === "number") {
+      // Legacy flat shape → monthly-only.
+      if (!validPrice(v)) {
+        throw new Error("BANK_MELLI_PRICES_MINOR contains an invalid price.");
+      }
+      out[k] = { monthly: v };
+      continue;
+    }
+    if (typeof v !== "object" || v === null) {
       throw new Error("BANK_MELLI_PRICES_MINOR contains an invalid price.");
     }
-    out[k] = v;
+    const entry: Partial<Record<CardPaymentInterval, number>> = {};
+    for (const interval of ["monthly", "yearly"] as const) {
+      const iv = (v as Record<string, unknown>)[interval];
+      if (iv === undefined) continue;
+      if (!validPrice(iv)) {
+        throw new Error("BANK_MELLI_PRICES_MINOR contains an invalid price.");
+      }
+      entry[interval] = iv;
+    }
+    if (entry.monthly === undefined && entry.yearly === undefined) {
+      throw new Error("BANK_MELLI_PRICES_MINOR contains an invalid price.");
+    }
+    out[k] = entry;
   }
   return out;
 }
@@ -141,8 +176,17 @@ export function getBankMelliCardNumber(): string {
 }
 
 /** Prices (minor units, e.g. toman) per plan — operator-configured, validated. */
-export function getBankMelliPrices(): Record<string, number> {
+export function getBankMelliPrices(): BankMelliPriceTable {
   return validatePrices();
+}
+
+/**
+ * H13 (deep audit) — the price for a (plan, interval) pair, or undefined
+ * when the operator table does not price that pair (the caller refuses the
+ * request — never a silent monthly-for-yearly undercharge).
+ */
+export function getBankMelliPrice(plan: string, interval: CardPaymentInterval): number | undefined {
+  return validatePrices()[plan]?.[interval];
 }
 
 // ─── Request creation ───────────────────────────────────────────────────────
@@ -194,8 +238,9 @@ export async function createCardPaymentRequest(
     return { ok: false, error: "invalid_plan" };
   }
 
-  const prices = getBankMelliPrices();
-  const base = prices[plan];
+  // H13 (deep audit): the price is looked up for the REQUESTED INTERVAL —
+  // the old flat table charged the yearly term the monthly price.
+  const base = getBankMelliPrice(plan, intervalOk);
   if (typeof base !== "number") return { ok: false, error: "invalid_plan" };
 
   // Expire the user's stale pendings first.
@@ -482,11 +527,24 @@ export async function confirmCardPayment(
     if (!user) return { ok: false, error: "not_found" as const };
 
     // Extend/upgrade-only computation (never downgrade, never shorten).
+    //
+    // H14 (deep audit): the rank comparison must use the user's EFFECTIVE
+    // plan — a paid plan whose term has ALREADY EXPIRED is effectively FREE
+    // (the same lazy-expiry semantics engine.getUserPlan applies). The raw
+    // plan string let an EXPIRED MAX user confirm a cheaper PRO purchase and
+    // get appliedPlan=MAX again at max(now, expiredExpiry)+30d — the cheap
+    // purchase REVIVED the expired MAX plan (and under-delivered the paid
+    // term). With the effective plan: expired MAX + PRO confirm → PRO from
+    // now; an ACTIVE MAX user confirming PRO still keeps MAX and gets the
+    // term credited (no downgrade, no time lost — unchanged).
     const purchasedRank = PLAN_RANK[payment.plan] ?? 0;
-    const currentRank = PLAN_RANK[user.plan] ?? 0;
-    const appliedPlan = purchasedRank >= currentRank ? payment.plan : user.plan;
     const now = Date.now();
     const currentExpiryMs = user.planExpiresAt?.getTime() ?? 0;
+    const currentPlanEffective =
+      currentExpiryMs > now ? user.plan : "FREE";
+    const currentRank = PLAN_RANK[currentPlanEffective] ?? 0;
+    const appliedPlan =
+      purchasedRank >= currentRank ? payment.plan : currentPlanEffective;
     const baseExpiry = Math.max(now, currentExpiryMs);
     const appliedExpiry = new Date(baseExpiry + PLAN_INTERVAL_MS[interval]);
 

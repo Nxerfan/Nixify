@@ -11,6 +11,9 @@ import {
   processImports,
   getImport,
   getImportRows,
+  purgeStaleImportRows,
+  STALE_IMPORT_ROWS_MAX_AGE_DAYS,
+  TERMINAL_IMPORT_ROWS_RETENTION_DAYS,
   type CreateImportInput,
 } from "@/lib/imports/service";
 import { IMPORT_STALE_LOCK_TIMEOUT_MS, PROCESSOR_BATCH_SIZE } from "@/lib/imports/limits";
@@ -969,5 +972,123 @@ describe.skipIf(!RUN)("Import Service — DB integration", () => {
 
     // Both contacts created.
     expect(await db.contact.count({ where: { userId: userA } })).toBe(2);
+  });
+
+  // ===== deep-audit M-TCI-5: staged import PII expiration =================
+
+  describe("purgeStaleImportRows (M-TCI-5 — staged PII expiration)", () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    /** Look up the numeric DB id of an import by its public importId. */
+    async function numericId(importId: string): Promise<number> {
+      const imp = await db.contactImport.findUniqueOrThrow({
+        where: { importId },
+        select: { id: true },
+      });
+      return imp.id;
+    }
+
+    it("purges staged rows of a NON-TERMINAL import abandoned > 7 days and marks it failed (expired_stale)", async () => {
+      // Stage a normal preview_ready import with PII rows.
+      const parseResult = parseTxt([
+        "stale-pii-1@example.com",
+        "stale-pii-2@example.com",
+        "not-an-email",
+      ].join("\n"));
+      const summary = await createImport(buildImportInput(userA, parseResult));
+      const id = await numericId(summary.importId);
+      expect(await db.contactImportRow.count({ where: { importId: id } })).toBe(3);
+
+      // Backdate the import 8 days (no lockedAt — nothing is working on it).
+      await db.contactImport.update({
+        where: { id },
+        data: { createdAt: new Date(Date.now() - (STALE_IMPORT_ROWS_MAX_AGE_DAYS + 1) * DAY_MS) },
+      });
+
+      const result = await purgeStaleImportRows();
+
+      // The abandoned import's staged PII rows are GONE...
+      expect(await db.contactImportRow.count({ where: { importId: id } })).toBe(0);
+      // ...the import row itself survives as an audit record, marked failed
+      // with the expired_stale error code in lastError.
+      const imp = await db.contactImport.findUniqueOrThrow({ where: { id } });
+      expect(imp.status).toBe("failed");
+      expect(imp.lastError).toBe("expired_stale");
+      expect(imp.failedAt).not.toBeNull();
+      // The purge result reports the deletion.
+      expect(result.staleNonTerminalRows).toBeGreaterThanOrEqual(3);
+      expect(result.rowsDeleted).toBe(result.staleNonTerminalRows + result.terminalRows);
+      expect(result.importsExpired).toBeGreaterThanOrEqual(1);
+    });
+
+    it("KEEPS fresh staged rows (a brand-new import is never purged)", async () => {
+      const parseResult = parseTxt("fresh-pii@example.com");
+      const summary = await createImport(buildImportInput(userA, parseResult));
+      const id = await numericId(summary.importId);
+
+      const result = await purgeStaleImportRows();
+
+      expect(await db.contactImportRow.count({ where: { importId: id } })).toBe(1);
+      const imp = await db.contactImport.findUniqueOrThrow({ where: { id } });
+      expect(imp.status).toBe("preview_ready"); // untouched
+      expect(imp.lastError).toBeNull();
+      // This run expired no imports created by this test.
+      expect(result.importsExpired).toBe(0);
+    });
+
+    it("keeps a NON-TERMINAL import whose worker is STILL ACTIVE (fresh lockedAt)", async () => {
+      const parseResult = parseTxt("active-worker@example.com");
+      const summary = await createImport(buildImportInput(userA, parseResult));
+      const id = await numericId(summary.importId);
+
+      // Created 8 days ago BUT a worker holds a FRESH lock — not abandoned.
+      await db.contactImport.update({
+        where: { id },
+        data: {
+          createdAt: new Date(Date.now() - (STALE_IMPORT_ROWS_MAX_AGE_DAYS + 1) * DAY_MS),
+          status: "processing",
+          lockedAt: new Date(),
+          lockedBy: "live-worker",
+        },
+      });
+
+      await purgeStaleImportRows();
+
+      expect(await db.contactImportRow.count({ where: { importId: id } })).toBe(1);
+      const imp = await db.contactImport.findUniqueOrThrow({ where: { id } });
+      expect(imp.status).toBe("processing");
+      expect(imp.lastError).toBeNull();
+    });
+
+    it("keeps terminal-import rows younger than 30 days, purges them after 30 days", async () => {
+      // A fresh completed import — rows kept.
+      const parseResult = parseTxt(["terminal-recent@example.com"].join("\n"));
+      const summary = await createImport(buildImportInput(userA, parseResult));
+      await confirmImport(userA, summary.importId);
+      await processImports(); // no staged rows remain → import completed
+      const recentId = await numericId(summary.importId);
+      const recent = await db.contactImport.findUniqueOrThrow({ where: { id: recentId } });
+      expect(recent.status).toBe("completed");
+
+      // A completed import backdated 31 days — rows purged.
+      const oldParse = parseTxt(["terminal-old@example.com"].join("\n"));
+      const oldSummary = await createImport(buildImportInput(userA, oldParse));
+      await confirmImport(userA, oldSummary.importId);
+      await processImports();
+      const oldId = await numericId(oldSummary.importId);
+      await db.contactImport.update({
+        where: { id: oldId },
+        data: { completedAt: new Date(Date.now() - (TERMINAL_IMPORT_ROWS_RETENTION_DAYS + 1) * DAY_MS) },
+      });
+
+      const result = await purgeStaleImportRows();
+
+      expect(await db.contactImportRow.count({ where: { importId: recentId } })).toBe(1);
+      expect(await db.contactImportRow.count({ where: { importId: oldId } })).toBe(0);
+      // The ContactImport audit record itself survives both purges.
+      const oldImp = await db.contactImport.findUniqueOrThrow({ where: { id: oldId } });
+      expect(oldImp.status).toBe("completed");
+      expect(result.terminalRows).toBeGreaterThanOrEqual(1);
+    });
   });
 });

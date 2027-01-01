@@ -12,6 +12,7 @@
  */
 import { createHmac, randomBytes, randomUUID } from "crypto";
 import { db } from "@/lib/db";
+import { rateLimit } from "@/lib/ratelimit";
 import { validateWebhookDestination, pinnedWebhookFetch, type SsrfCheckResult } from "@/lib/dx/ssrf";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
@@ -257,6 +258,57 @@ export async function scheduleSystemWebhookDeliveries(
 }
 
 /**
+ * Rate + backlog limits for user-initiated webhook operations (test +
+ * replay) — deep-audit M-Auth-7. Previously these dashboard routes had NO
+ * rate limit: an authenticated user could enqueue unbounded pending
+ * deliveries to their own endpoints (queue/DB flood + outbound HTTP
+ * amplification). The worker already serializes per-batch; these caps
+ * bound the user's ability to create work at all.
+ *
+ * Throws Error("rate_limited") (with .retryAfterSeconds) or
+ * Error("pending_backlog") — routes map both to 429.
+ */
+export const WEBHOOK_TEST_PER_USER_PER_MIN = 30;
+export const WEBHOOK_REPLAY_PER_USER_PER_MIN = 20;
+export const WEBHOOK_OPS_PER_ENDPOINT_PER_MIN = 10;
+export const WEBHOOK_PENDING_BACKLOG_CAP = 100;
+
+async function enforceWebhookOperationLimits(params: {
+  userId: number;
+  endpointId?: number;
+  kind: "test" | "replay";
+}): Promise<void> {
+  const perUser = await rateLimit(
+    `wh_ops_${params.kind}:${params.userId}`,
+    params.kind === "test" ? WEBHOOK_TEST_PER_USER_PER_MIN : WEBHOOK_REPLAY_PER_USER_PER_MIN,
+    60_000,
+  );
+  if (!perUser.allowed) {
+    const err = new Error("rate_limited");
+    (err as any).retryAfter = perUser.retryAfterSeconds ?? 60;
+    throw err;
+  }
+  if (params.endpointId !== undefined) {
+    const perEndpoint = await rateLimit(
+      `wh_ops_ep:${params.endpointId}`,
+      WEBHOOK_OPS_PER_ENDPOINT_PER_MIN,
+      60_000,
+    );
+    if (!perEndpoint.allowed) {
+      const err = new Error("rate_limited");
+      (err as any).retryAfter = perEndpoint.retryAfterSeconds ?? 60;
+      throw err;
+    }
+    const pending = await db.webhookDelivery.count({
+      where: { endpointId: params.endpointId, status: "pending" },
+    });
+    if (pending >= WEBHOOK_PENDING_BACKLOG_CAP) {
+      throw new Error("pending_backlog");
+    }
+  }
+}
+
+/**
  * Schedule a test delivery to a specific endpoint (section 23).
  * Uses "nixify.webhook.test" event type, bypasses subscription matching.
  */
@@ -271,6 +323,9 @@ export async function scheduleTestDelivery(
     where: { id: endpointId, userId, isActive: true },
   });
   if (!ep) throw new Error("endpoint_missing");
+
+  // M-Auth-7: per-user/per-endpoint rate limit + pending backlog cap.
+  await enforceWebhookOperationLimits({ userId, endpointId: ep.id, kind: "test" });
 
   const event: WebhookEvent = {
     type: "nixify.webhook.test",
@@ -336,6 +391,9 @@ export async function scheduleReplayDelivery(
   // STRICT-RECHECK ITEM 24b — replays are refused for deactivated endpoints
   // (same guard the queue worker enforces at attempt time).
   if (!original.endpoint.isActive) throw new Error("endpoint_inactive");
+
+  // M-Auth-7: per-user/per-endpoint rate limit + pending backlog cap.
+  await enforceWebhookOperationLimits({ userId, endpointId: original.endpointId, kind: "replay" });
 
   // Re-sign with the CURRENT secret + fresh timestamp.
   const payload = original.payload; // same payload

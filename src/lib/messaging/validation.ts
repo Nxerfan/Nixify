@@ -7,8 +7,60 @@
  * `variables` (scalar values only — validated via the Phase 3 helper).
  */
 import { z } from "zod";
+import {
+  MAX_VARIABLE_KEYS,
+  MAX_VARIABLE_VALUE_LENGTH,
+  MAX_VARIABLES_TOTAL_BYTES,
+} from "@/lib/transactional-templates/validation";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// ---- Bounded variables map (deep-audit M-TCI-2) -----------------------------
+
+/**
+ * deep-audit M-TCI-2 — the `variables` object is BOUNDED at the schema layer.
+ * Previously `z.record(z.string(), z.unknown())` accepted an arbitrarily
+ * large map (millions of keys, multi-megabyte string values), which the
+ * service then hashed, copied and substituted. Bounds (identical to the
+ * shared validateVariableValues helper, so the route layer and the service
+ * layer enforce the same contract):
+ *   - at most MAX_VARIABLE_KEYS (100) keys
+ *   - each STRING value at most MAX_VARIABLE_VALUE_LENGTH (10,000) characters
+ *     (numbers/booleans/null are fine)
+ *   - the whole map at most MAX_VARIABLES_TOTAL_BYTES (200 KB) serialized
+ */
+const boundedVariablesSchema = z
+  .record(z.string(), z.unknown())
+  .superRefine((map, ctx) => {
+    const keys = Object.keys(map);
+    if (keys.length > MAX_VARIABLE_KEYS) {
+      ctx.addIssue({
+        code: "custom",
+        message: `variables must contain at most ${MAX_VARIABLE_KEYS} keys (got ${keys.length}).`,
+      });
+      return;
+    }
+    for (const [key, value] of Object.entries(map)) {
+      if (
+        typeof value === "string" &&
+        value.length > MAX_VARIABLE_VALUE_LENGTH
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Variable "${key}" exceeds ${MAX_VARIABLE_VALUE_LENGTH} characters.`,
+        });
+        return;
+      }
+    }
+    if (
+      Buffer.byteLength(JSON.stringify(map), "utf8") > MAX_VARIABLES_TOTAL_BYTES
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: `variables must be at most ${MAX_VARIABLES_TOTAL_BYTES} bytes when serialized.`,
+      });
+    }
+  });
 
 /** Public v1 send body (section 12). */
 export const sendV1Schema = z.object({
@@ -25,7 +77,8 @@ export const sendV1Schema = z.object({
     .min(1, "template_slug is required.")
     .max(80, "template_slug must be at most 80 characters."),
   template_version: z.number().int().positive().optional(),
-  variables: z.record(z.string(), z.unknown()).default({}),
+  // deep-audit M-TCI-2 — bounded variables map (see boundedVariablesSchema).
+  variables: boundedVariablesSchema.default({}),
 });
 
 /** Dashboard test-send body (section 20). */
@@ -37,7 +90,8 @@ export const dashboardTestSendSchema = z.object({
     .min(1, "Recipient email is required.")
     .max(254, "Recipient email must be at most 254 characters.")
     .refine((v) => EMAIL_RE.test(v), "Enter a valid email address."),
-  variables: z.record(z.string(), z.unknown()).default({}),
+  // deep-audit M-TCI-2 — bounded variables map (see boundedVariablesSchema).
+  variables: boundedVariablesSchema.default({}),
 });
 
 /** Normalize recipient: trim + lowercase (same rule as contacts). */

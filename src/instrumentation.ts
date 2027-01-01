@@ -20,6 +20,11 @@ export async function register() {
       // also REVOKE any pre-existing dev-key row that predates these gates
       // (stale seed, DB import, older deployment).
       await cleanupDevApiKey();
+      // Deep-audit M-Auth-3: a legacy default-credential admin (dev DB
+      // promoted to prod, pre-guard seed) is disabled on startup — its hash
+      // is replaced with a random unusable value.
+      const { disablePlaceholderAdminsIfPresent } = await import("@/lib/auth/admin");
+      await disablePlaceholderAdminsIfPresent();
       console.log("[instrumentation] Seeded admin + disposable blocklist; dev key cleanup ran (no dev key seeded)");
     } else {
       await seedDevApiKey();

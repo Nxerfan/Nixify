@@ -89,6 +89,31 @@ export class SmtpEmailProvider implements EmailProvider {
         // for marketing broadcasts). Default transport headers are merged.
         headers: input.headers,
       });
+      // M-SMTP-2 (deep audit): nodemailer can RESOLVE with per-recipient
+      // rejections (info.rejected / rejectedErrors — pooled sessions and
+      // some relays accept the envelope then reject individual RCPT TOs).
+      // A resolve is NOT full success: if OUR recipient was rejected, this
+      // is a real per-recipient failure — classify it through the SAME
+      // bounce machinery as a thrown reject so the delivery state machine
+      // and suppression apply. The raw response text is NEVER leaked
+      // verbatim into API responses.
+      const normalizedTo = input.to.trim().toLowerCase();
+      const rejectedForRecipient = (result.rejected ?? []).find(
+        (r) => r.recipient === normalizedTo,
+      );
+      if (rejectedForRecipient) {
+        const responseText = rejectedForRecipient.response ?? "";
+        const codeMatch = /\b([45]\d\d)\b/.exec(responseText);
+        const responseCode = codeMatch ? Number(codeMatch[1]) : undefined;
+        const err = new ProviderError(
+          "provider_error",
+          `Recipient rejected by relay: ${responseText.slice(0, 120) || "no reason given"}`,
+        ) as ProviderError & { code?: string; responseCode?: number };
+        // Envelope-stage rejection with a 5xx/4xx response code.
+        err.code = "EENVELOPE";
+        if (responseCode !== undefined) err.responseCode = responseCode;
+        throw err;
+      }
       return {
         provider: "smtp",
         messageId: result.messageId ?? null,
@@ -122,7 +147,6 @@ export class SmtpEmailProvider implements EmailProvider {
       // Ambiguous mid-session deaths (ECONNECTION, ETIMEDOUT after DATA may
       // have been transmitted) are NEVER retryable — re-sending could
       // duplicate the message.
-      const raw = err instanceof Error ? err.message : String(err);
       const code = (err as { code?: string } | null)?.code ?? "";
       const responseCode = (err as { responseCode?: number } | null)?.responseCode;
       const connectionNeverEstablished =
@@ -133,7 +157,15 @@ export class SmtpEmailProvider implements EmailProvider {
         code.startsWith("EGREETING");
       const envelopeOrMessageRejected =
         code.startsWith("EENVELOPE") || code.startsWith("EMESSAGE");
-      const authRejected = /auth|credential|login/i.test(raw);
+      // M-SMTP-1 (deep audit): authentication failures are classified by the
+      // nodemailer ERROR CODE (EAUTH*), NEVER by free-text matching the raw
+      // message — a recipient-stage 5xx reject whose text happens to contain
+      // "Authentication Required" (e.g. "550 5.7.1 Recipient address
+      // rejected: Authentication Required") was misclassified as a
+      // configuration error with NO bounce type: no hard-bounce event, no
+      // suppression. Post-connection stages (EENVELOPE/EMESSAGE) with a 5xx
+      // responseCode are ALWAYS delivery bounces regardless of message text.
+      const authRejected = code.startsWith("EAUTH");
       // Mid-session socket death / timeout AFTER the connection was
       // established: DATA may already have been transmitted — the outcome is
       // ambiguous and must never be auto-retried or refunded.

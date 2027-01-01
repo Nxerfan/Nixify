@@ -21,12 +21,12 @@
  */
 import { db } from "@/lib/db";
 import {
-  getTemplate,
   getVersion,
   TemplateNotFoundError,
   validateVariableValues,
   renderTransactionalTemplate,
   sanitizeTemplateHtml,
+  RenderedOutputTooLargeError,
   type TemplateDetail,
   type TemplateVersionRow,
 } from "@/lib/transactional-templates";
@@ -288,6 +288,12 @@ export async function sendTransactionalEmail(
       // Environment scoping: same key across dev/live keys is a CONFLICT,
       // never a silent cross-environment replay.
       environment: req.environment ?? null,
+      // deep-audit M-Messaging-5 — mailClass + source scoping: the same key
+      // used for a service-class and a marketing-class send (or an api_v1
+      // vs dashboard_test send) is a CONFLICT (409), never a silent replay
+      // of the first send for the materially different second request.
+      mailClass: req.mailClass ?? null,
+      source: req.source ?? null,
     });
 
     const existing = await db.emailMessage.findUnique({
@@ -428,13 +434,26 @@ export async function sendTransactionalEmail(
   }
 
   // ---- 5. Render (Phase 3 renderer — HTML-escapes, structured missing-var) -
-  const rendered = renderTransactionalTemplate({
-    subject: versionRow.subject,
-    html: versionRow.html,
-    text: versionRow.text,
-    variables: versionRow.variables,
-    values: valuesResult.value,
-  });
+  let rendered;
+  try {
+    rendered = renderTransactionalTemplate({
+      subject: versionRow.subject,
+      html: versionRow.html,
+      text: versionRow.text,
+      variables: versionRow.variables,
+      values: valuesResult.value,
+    });
+  } catch (err) {
+    // deep-audit M-TCI-2 — bounded render output: an oversized render is a
+    // validation failure (400), never a 500 and never an unbounded payload.
+    if (err instanceof RenderedOutputTooLargeError) {
+      throw new MessagingValidationError(
+        "rendered_output_too_large",
+        err.message,
+      );
+    }
+    throw err;
+  }
   if (!rendered.ok) {
     throw new MessagingValidationError(
       "missing_template_variables",
@@ -460,11 +479,23 @@ export async function sendTransactionalEmail(
     // postal address, marketing mail is REFUSED (never sent without the
     // CAN-SPAM §5(d) footer).
     assertMarketingPostalAddress();
+    // M-Messaging-3 (deep audit) — a working unsubscribe URL is equally
+    // mandatory: the footer builder used to silently OMIT the link when the
+    // caller supplied none, so a future caller could send marketing mail
+    // with a footer that has a postal address but NO way to unsubscribe.
+    // Fail closed at the service boundary (the sole current caller — the
+    // automation processor — already mints a per-recipient token).
+    if (!req.marketingUnsubscribeUrl || !req.marketingUnsubscribeToken) {
+      throw new MessagingValidationError(
+        "marketing_unsubscribe_required",
+        "Marketing mail requires a per-recipient unsubscribe URL and token (fail closed).",
+      );
+    }
     finalHtml = appendMarketingSystemFooter(finalHtml, {
-      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+      unsubscribeUrl: req.marketingUnsubscribeUrl,
     });
     finalText = appendMarketingSystemTextFooter(finalText, {
-      unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
+      unsubscribeUrl: req.marketingUnsubscribeUrl,
     });
   }
 
@@ -597,6 +628,71 @@ export async function sendTransactionalEmail(
     emailMessageId: messageRow.messageId,
     provider: provider.name,
   });
+
+  // M-Messaging-4 (deep audit) — suppression TOCTOU recheck. The step-3.5
+  // check ran BEFORE the idempotency claim, quota consumption, and delivery
+  // row creation; a complaint/hard-bounce webhook that committed in that
+  // window would be ignored for this send. Re-run the SAME suppression
+  // gate here (inside the message's claimed single-flight — no concurrent
+  // replay can slip past), shrinking the race to the provider call itself.
+  {
+    const recheck = await getActiveSuppressionByEmail(req.userId, toEmail);
+    const recheckReason = recheck.active && recheck.reason ? recheck.reason : null;
+    // Service mail: only the legal-stop deliverability reasons block.
+    // Marketing mail: EVERY active reason blocks (unsubscribe included).
+    const tenantBlocked =
+      recheckReason !== null &&
+      (mailClass === "marketing" ||
+        recheckReason === SUPPRESSION_REASONS.HARD_BOUNCE ||
+        recheckReason === SUPPRESSION_REASONS.COMPLAINT);
+    let crossReason: string | null = null;
+    if (mailClass === "marketing" && !tenantBlocked) {
+      const crossRecheck = await getCrossTenantDeliverabilitySuppression(toEmail);
+      if (crossRecheck) crossReason = crossRecheck;
+    }
+    if (tenantBlocked || crossReason) {
+      // Fail closed — and do NOT leak the claimed row: the EmailMessage was
+      // already created (pending), the quota unit consumed, and the delivery
+      // row queued. Finalize them EXACTLY like a pre-acceptance provider
+      // failure (failed row + delivery failed + quota refund) so a later
+      // re-claim can't resurrect a send the suppression forbids and the
+      // quota accounting stays precise. Best-effort bookkeeping — the
+      // MessagingValidationError below is the outcome callers rely on.
+      try {
+        await db.emailMessage.update({
+          where: { id: messageRow.id },
+          data: {
+            status: "failed",
+            failedAt: new Date(),
+            errorCode: "recipient_suppressed",
+            errorMessage: "Recipient is suppressed (post-claim recheck).",
+          },
+        });
+      } catch (e) {
+        console.error("[messaging] safe_error_code: suppressed_finalize_failed", {
+          messageId: messageRow.messageId,
+        });
+      }
+      try {
+        await markDeliveryFailed(req.userId, delivery.id, "recipient_suppressed");
+      } catch (e) {
+        console.error("[messaging] safe_error_code: suppressed_delivery_fail_failed", {
+          deliveryId: delivery.id,
+        });
+      }
+      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      if (!refunded) {
+        console.error("[messaging] safe_error_code: quota_refund_failed", {
+          messageId: messageRow.messageId,
+          errorCode: "recipient_suppressed",
+        });
+      }
+      throw new MessagingValidationError(
+        "recipient_suppressed",
+        "This recipient is suppressed and cannot receive this email.",
+      );
+    }
+  }
 
   // Phase A: Provider call (separate catch scope — BLOCKER #2).
   // Only actual provider/network errors reach this catch. Post-provider
@@ -878,18 +974,72 @@ export async function sendTransactionalEmail(
 /**
  * Find a template by slug for a specific user. Tenant-scoped — returns null
  * if the template belongs to another user (no existence leakage).
+ *
+ * deep-audit M-Messaging-7 — the SEND path consumes ONLY `current` (the
+ * latest version; the explicit-historical-version path resolves through
+ * getVersion separately). This previously delegated to getTemplate(), which
+ * loaded EVERY version row of the template on EVERY send. Now exactly ONE
+ * version row is fetched (orderBy version desc, take 1) — the send path's
+ * per-send template cost no longer grows with the template's edit history.
  */
 async function getTemplateBySlug(
   userId: number,
   slug: string,
 ): Promise<TemplateDetail | null> {
-  // getTemplate takes an id; we need a slug lookup. Use a direct query.
   const t = await db.transactionalTemplate.findUnique({
     where: { userId_slug: { userId, slug } },
   });
   if (!t) return null;
-  // Reuse getTemplate to fetch the full detail (current version + history).
-  return getTemplate(userId, t.id);
+
+  // Fetch exactly the current version row (single-row query).
+  let currentRow = await db.transactionalTemplateVersion.findUnique({
+    where: { templateId_version: { templateId: t.id, version: t.currentVersion } },
+  });
+  if (!currentRow) {
+    // Integrity fallback (mirrors getTemplate): if the currentVersion row is
+    // somehow missing, use the newest existing version.
+    currentRow = await db.transactionalTemplateVersion.findFirst({
+      where: { templateId: t.id },
+      orderBy: { version: "desc" },
+      take: 1,
+    });
+  }
+  if (!currentRow) return null;
+
+  const current: TemplateVersionRow = {
+    id: currentRow.id,
+    templateId: currentRow.templateId,
+    version: currentRow.version,
+    subject: currentRow.subject,
+    html: currentRow.html,
+    text: currentRow.text,
+    variables: Array.isArray(currentRow.variables)
+      ? currentRow.variables.filter((x): x is string => typeof x === "string")
+      : [],
+    createdAt: currentRow.createdAt,
+  };
+
+  return {
+    id: t.id,
+    userId: t.userId,
+    name: t.name,
+    slug: t.slug,
+    description: t.description,
+    currentVersion: t.currentVersion,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    current,
+    // The send path never reads the version history — only the current
+    // version is exposed here (see the deep-audit note above).
+    versions: [
+      {
+        version: current.version,
+        createdAt: current.createdAt,
+        subject: current.subject,
+        variables: current.variables,
+      },
+    ],
+  };
 }
 
 /**

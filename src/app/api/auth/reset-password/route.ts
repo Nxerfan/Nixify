@@ -6,6 +6,7 @@ import { consumeOtp } from "@/lib/otp/verifier";
 import { hashPassword } from "@/lib/auth/password";
 import { preflightOtpVerify } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
+import { revokeUserApiKeys } from "@/lib/security";
 import { clearSessionCookie } from "@/lib/auth/session";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
@@ -101,6 +102,11 @@ export async function POST(req: Request) {
     // log in again with the new password. All previously issued JWTs are now
     // invalid (sessionVersion mismatch).
     await clearSessionCookie();
+
+    // H3 (deep audit): a password reset assumes credential compromise —
+    // every API key the account owns is revoked as well (they are bearer
+    // credentials created under the old password's trust). Idempotent.
+    await revokeUserApiKeys(user.id, "password_reset");
 
     return apiOk({ message: "Your password has been updated. You can now log in." });
 

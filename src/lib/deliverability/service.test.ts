@@ -26,6 +26,7 @@ import { __resetMailTransportCacheForTests } from "@/lib/mail/transport";
 import type { EmailProvider, ProviderSendInput, ProviderSendResult } from "@/lib/messaging/providers/provider";
 import {
   createDelivery,
+  acquireDelivery,
   ingestProviderEvent,
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
@@ -38,6 +39,8 @@ import {
   DELIVERY_SOURCES,
   PROVIDER_EVENT_TYPES,
   BOUNCE_TYPES,
+  recoverStaleQueuedDeliveries,
+  RECOVER_QUEUED_AFTER_MS,
   type DeliveryTransitionResult,
 } from "@/lib/deliverability/service";
 import { recoverAbandonedDispatches } from "@/lib/broadcasts/service";
@@ -1152,6 +1155,18 @@ describe.skipIf(!RUN)("Deliverability — DB integration (Phase 11)", () => {
     const result = await listDeliveries(userA, { status: DELIVERY_STATUSES.PROVIDER_ACCEPTED });
     expect(result.deliveries.length).toBe(1);
     expect(result.deliveries[0].currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED);
+  });
+
+  // deep-audit M-DUI-7 — fractional pagination values are truncated before
+  // reaching Prisma (skip: 0.5 would be a query error → HTTP 500).
+  it("listDeliveries truncates fractional page/pageSize instead of crashing (M-DUI-7)", async () => {
+    await createDelivery({ userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL, provider: "smtp" });
+    const result = await listDeliveries(userA, { page: 1.5, pageSize: 10.9 });
+    // page 1.5 → 1, pageSize 10.9 → 10: a valid page is returned, not a 500.
+    expect(result.page).toBe(1);
+    expect(result.pageSize).toBe(10);
+    expect(Array.isArray(result.deliveries)).toBe(true);
+    expect(result.total).toBeGreaterThanOrEqual(1);
   });
 
   it("listDeliveries filters by provider", async () => {
@@ -2732,5 +2747,157 @@ describe.skipIf(!RUN)("Deliverability — DB integration (Phase 11)", () => {
 
     // Provider was STILL only called once — recovery never re-dispatches.
     expect(fakeProvider.sendCalls).toBe(1);
+  });
+
+  // ---- M-DOTP-1 (deep audit): re-arm must clear stale provider identity ----
+
+  it("M-DOTP-1: acquireDelivery re-arm clears the previous attempt's providerMessageId + event timestamps; a null-messageId accept writes NULL", async () => {
+    const emailMessageId = `dotp1-msg-${randomUUID()}`;
+    // The correlation key references a REAL EmailMessage row (composite FK).
+    await db.emailMessage.create({
+      data: { userId: userA, messageId: emailMessageId, toEmail: uniqueEmail("dotp1"), subject: "t", status: "pending", source: "api_v1" },
+    });
+    // Attempt 1: accepted with a provider id.
+    const d1 = await acquireDelivery({
+      userId: userA,
+      sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId,
+      provider: "smtp",
+    });
+    const providerId1 = `old-provider-id-${randomUUID()}`;
+    await updateDeliveryAfterProviderSend(userA, d1.id, {
+      accepted: true,
+      messageId: providerId1,
+      responseClassification: "accepted",
+    });
+    const after1 = await db.emailDelivery.findUnique({ where: { id: d1.id } });
+    expect(after1!.currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED);
+    expect(after1!.providerMessageId).toBe(providerId1);
+    expect(after1!.acceptedAt).not.toBeNull();
+
+    // The relay later reports a SOFT bounce (deferred — re-armable), exactly
+    // the realistic re-attempt path that leaves a stale identity behind.
+    await ingestProviderEvent({
+      userId: userA,
+      provider: "smtp",
+      deliveryId: d1.deliveryId,
+      providerEventId: `dotp1-event-${randomUUID()}`,
+      type: PROVIDER_EVENT_TYPES.BOUNCED,
+      bounceType: BOUNCE_TYPES.SOFT,
+      occurredAt: new Date(),
+    });
+    const deferred1 = await db.emailDelivery.findUnique({ where: { id: d1.id } });
+    expect(deferred1!.currentStatus).toBe(DELIVERY_STATUSES.DEFERRED);
+    expect(deferred1!.providerMessageId).toBe(providerId1);
+    // DEFERRED maps to the acceptedAt timestamp slot + lastProviderEventAt.
+    expect(deferred1!.acceptedAt).not.toBeNull();
+    expect(deferred1!.lastProviderEventAt).not.toBeNull();
+
+    // Attempt 2 re-acquires the SAME (userId, emailMessageId) row → re-arm.
+    const d2 = await acquireDelivery({
+      userId: userA,
+      sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId,
+      provider: "smtp",
+    });
+    expect(d2.id).toBe(d1.id);
+    const after2 = await db.emailDelivery.findUnique({ where: { id: d1.id } });
+    expect(after2!.currentStatus).toBe(DELIVERY_STATUSES.QUEUED);
+    // OLD code kept the previous attempt's identity: a webhook carrying the
+    // STALE providerMessageId would resolve to (and mutate) this row for the
+    // WRONG attempt, and a null-messageId attempt left the old id visible.
+    expect(after2!.providerMessageId).toBeNull();
+    expect(after2!.providerMessageId).not.toBe(providerId1);
+    expect(after2!.acceptedAt).toBeNull();
+    expect(after2!.deliveredAt).toBeNull();
+    expect(after2!.bouncedAt).toBeNull();
+    expect(after2!.failedAt).toBeNull();
+    expect(after2!.lastProviderEventAt).toBeNull();
+    expect(after2!.lastErrorCode).toBeNull();
+
+    // Attempt 2 is accepted WITHOUT a provider id → the column must be
+    // written NULL explicitly (old code wrote `undefined` = "leave stale").
+    await updateDeliveryAfterProviderSend(userA, d2.id, {
+      accepted: true,
+      messageId: null,
+      responseClassification: "accepted",
+    });
+    const after3 = await db.emailDelivery.findUnique({ where: { id: d1.id } });
+    expect(after3!.currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED);
+    expect(after3!.providerMessageId).toBeNull();
+    expect(after3!.acceptedAt).not.toBeNull();
+    expect(after3!.providerMessageId).not.toBe(providerId1);
+  });
+
+  // ---- M-DOTP-2 (deep audit): crashed queued deliveries recover durably ----
+
+  it("M-DOTP-2: recoverStaleQueuedDeliveries finalizes ONLY provably-stale queued rows (CAS on updatedAt) and unblocks later re-sends", async () => {
+    const staleKey = `dotp2-stale-${randomUUID()}`;
+    const freshKey = `dotp2-fresh-${randomUUID()}`;
+    const terminalKey = `dotp2-term-${randomUUID()}`;
+
+    // Correlation keys reference REAL EmailMessage rows (composite FK).
+    await db.emailMessage.create({
+      data: { userId: userA, messageId: staleKey, toEmail: uniqueEmail("dotp2a"), subject: "t", status: "pending", source: "api_v1" },
+    });
+    await db.emailMessage.create({
+      data: { userId: userA, messageId: freshKey, toEmail: uniqueEmail("dotp2b"), subject: "t", status: "pending", source: "api_v1" },
+    });
+    await db.emailMessage.create({
+      data: { userId: userA, messageId: terminalKey, toEmail: uniqueEmail("dotp2c"), subject: "t", status: "pending", source: "api_v1" },
+    });
+
+    const staleRow = await createDelivery({
+      userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId: staleKey, provider: "smtp",
+    });
+    const freshRow = await createDelivery({
+      userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId: freshKey, provider: "smtp",
+    });
+    const terminalRow = await createDelivery({
+      userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId: terminalKey, provider: "smtp",
+    });
+    await updateDeliveryAfterProviderSend(userA, terminalRow.id, {
+      accepted: true, messageId: `term-id-${randomUUID()}`, responseClassification: "accepted",
+    });
+
+    // Age the stale row past the 10-minute bound (raw SQL — @updatedAt would
+    // override an explicit timestamp through Prisma's update).
+    await db.$executeRaw`UPDATE "EmailDelivery" SET "updatedAt" = ${new Date(
+      Date.now() - RECOVER_QUEUED_AFTER_MS - 60_000,
+    )} WHERE id = ${staleRow.id}`;
+
+    const recovered = await recoverStaleQueuedDeliveries();
+    expect(recovered).toBeGreaterThanOrEqual(1);
+
+    // Stale queued → failed with the dedicated recovery code (truthful
+    // terminal state — NOT blindly re-queued).
+    const stale = await db.emailDelivery.findUnique({ where: { id: staleRow.id } });
+    expect(stale!.currentStatus).toBe(DELIVERY_STATUSES.FAILED);
+    expect(stale!.lastErrorCode).toBe("recovered_stale_queued");
+    expect(stale!.failedAt).not.toBeNull();
+
+    // Fresh queued row (in-flight candidate) is NEVER disturbed.
+    const fresh = await db.emailDelivery.findUnique({ where: { id: freshRow.id } });
+    expect(fresh!.currentStatus).toBe(DELIVERY_STATUSES.QUEUED);
+    expect(fresh!.lastErrorCode).toBeNull();
+    expect(fresh!.failedAt).toBeNull();
+
+    // Terminal provider_accepted row is NEVER disturbed.
+    const term = await db.emailDelivery.findUnique({ where: { id: terminalRow.id } });
+    expect(term!.currentStatus).toBe(DELIVERY_STATUSES.PROVIDER_ACCEPTED);
+
+    // The exact failure mode the recovery fixes: BEFORE it, the orphaned
+    // stuck-queued row made every legitimate later re-send of the same
+    // message crash into the P2002 rethrow — acquireDelivery for the same
+    // correlation key now RE-ARMS the recovered failed row.
+    const reSend = await acquireDelivery({
+      userId: userA, sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId: staleKey, provider: "smtp",
+    });
+    expect(reSend.id).toBe(staleRow.id);
+    expect(reSend.currentStatus).toBe(DELIVERY_STATUSES.QUEUED);
   });
 });

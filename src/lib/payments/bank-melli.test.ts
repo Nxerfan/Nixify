@@ -223,7 +223,11 @@ function enable() {
   process.env.BANK_MELLI_PAYMENTS_ENABLED = "true";
   process.env.BANK_MELLI_CARD_NUMBER = CARD;
   process.env.SMS_WEBHOOK_SECRET = SECRET;
-  process.env.BANK_MELLI_PRICES_MINOR = '{"PRO":200000,"MAX":1000000}';
+  // H13 (deep audit): the canonical price table is PER-INTERVAL. The legacy
+  // flat shape priced every interval at the monthly rate (a yearly request
+  // was charged the monthly price while confirm applied 365 days).
+  process.env.BANK_MELLI_PRICES_MINOR =
+    '{"PRO":{"monthly":200000,"yearly":2000000},"MAX":{"monthly":1000000,"yearly":10000000}}';
 }
 
 beforeEach(() => {
@@ -608,6 +612,109 @@ describe("manual receipt review — confirm / reject", () => {
     const { confirmCardPayment } = await import("@/lib/payments/bank-melli");
     const res = await confirmCardPayment(99999);
     expect(res.error).toBe("not_found");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// H13 (deep audit) — per-interval pricing
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("H13 — per-interval pricing", () => {
+  it("a YEARLY request is priced from the operator's YEARLY price (the old flat table charged the monthly price)", async () => {
+    enable();
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "yearly");
+    expect(req.ok).toBe(true);
+    expect(req.payment!.interval).toBe("yearly");
+    // Yearly base = 2,000,000 (+3-digit suffix) — NOT the monthly 200,000.
+    expect(req.payment!.totalAmountMinor).toBeGreaterThanOrEqual(2_000_100);
+    expect(req.payment!.totalAmountMinor).toBeLessThanOrEqual(2_000_999);
+  });
+
+  it("a MONTHLY request still prices from the monthly price", async () => {
+    enable();
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    expect(req.ok).toBe(true);
+    expect(req.payment!.totalAmountMinor).toBeGreaterThanOrEqual(200_100);
+    expect(req.payment!.totalAmountMinor).toBeLessThanOrEqual(200_999);
+  });
+
+  it("a YEARLY request against a LEGACY flat table is REFUSED (fail closed — never silently monthly-priced)", async () => {
+    enable();
+    process.env.BANK_MELLI_PRICES_MINOR = '{"PRO":200000,"MAX":1000000}';
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const yearly = await createCardPaymentRequest(1, "PRO", "yearly");
+    expect(yearly.ok).toBe(false);
+    expect(yearly.error).toBe("invalid_plan");
+    // Monthly still works against the legacy table.
+    const monthly = await createCardPaymentRequest(1, "PRO", "monthly");
+    expect(monthly.ok).toBe(true);
+  });
+
+  it("a MAX yearly request prices from the MAX yearly price (distinct from PRO)", async () => {
+    enable();
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "MAX", "yearly");
+    expect(req.ok).toBe(true);
+    expect(req.payment!.totalAmountMinor).toBeGreaterThanOrEqual(10_000_100);
+    expect(req.payment!.totalAmountMinor).toBeLessThanOrEqual(10_000_999);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// H14 (deep audit) — an expired stronger plan is NEVER revived by a cheaper
+// confirm (the rank comparison must use the EFFECTIVE plan)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("H14 — expired stronger plan is never revived by a cheaper confirm", () => {
+  it("an EXPIRED MAX user confirming a PRO purchase gets PRO from now (the old code revived MAX)", async () => {
+    enable();
+    userState.plan = "MAX";
+    userState.planExpiresAt = new Date(Date.now() - 24 * 60 * 60 * 1000); // expired yesterday
+    const { createCardPaymentRequest, processIncomingBankSms, confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    await processIncomingBankSms(req.payment!.totalAmountMinor, "R-H14");
+    const res = await confirmCardPayment(req.payment!.id, 7);
+    expect(res.ok).toBe(true);
+    // OLD behavior: appliedPlan = max-rank plan = MAX, expiry = now+30d — the
+    // cheaper PRO purchase REVIVED the expired MAX plan. Now: PRO from now.
+    expect(userUpdates[0].plan).toBe("PRO");
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(29 * 24 * 60 * 60 * 1000);
+    expect(term).toBeLessThan(31 * 24 * 60 * 60 * 1000);
+  });
+
+  it("an ACTIVE MAX user confirming a PRO purchase keeps MAX and gets the term credited (no downgrade, no time lost)", async () => {
+    enable();
+    userState.plan = "MAX";
+    const daysLeft = 200;
+    userState.planExpiresAt = new Date(Date.now() + daysLeft * 24 * 60 * 60 * 1000);
+    const { createCardPaymentRequest, processIncomingBankSms, confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "PRO", "monthly");
+    await processIncomingBankSms(req.payment!.totalAmountMinor, "R-H14b");
+    const res = await confirmCardPayment(req.payment!.id, 7);
+    expect(res.ok).toBe(true);
+    expect(userUpdates[0].plan).toBe("MAX");
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    // Extended from the CURRENT expiry, not from now.
+    expect(term).toBeGreaterThan((daysLeft + 29) * 24 * 60 * 60 * 1000);
+    expect(term).toBeLessThan((daysLeft + 31) * 24 * 60 * 60 * 1000);
+  });
+
+  it("an EXPIRED MAX user confirming a MAX purchase gets a fresh MAX term from now (not stacked on the stale expiry)", async () => {
+    enable();
+    userState.plan = "MAX";
+    userState.planExpiresAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    const { createCardPaymentRequest, processIncomingBankSms, confirmCardPayment } = await import("@/lib/payments/bank-melli");
+    const req = await createCardPaymentRequest(1, "MAX", "monthly");
+    await processIncomingBankSms(req.payment!.totalAmountMinor, "R-H14c");
+    const res = await confirmCardPayment(req.payment!.id, 7);
+    expect(res.ok).toBe(true);
+    expect(userUpdates[0].plan).toBe("MAX");
+    const term = userUpdates[0].planExpiresAt!.getTime() - Date.now();
+    expect(term).toBeGreaterThan(29 * 24 * 60 * 60 * 1000);
+    expect(term).toBeLessThan(31 * 24 * 60 * 60 * 1000);
   });
 });
 

@@ -282,6 +282,13 @@ export function CommentItem({
   const [showReplyForm, setShowReplyForm] = useState(false);
   const [showReplies, setShowReplies] = useState(false);
   const [replies, setReplies] = useState<CommentDTO[]>([]);
+  // deep-audit M-BI-2 — reply pagination state: the API caps each page at
+  // REPLIES_MAX_FETCH and reports {total, hasMore}; the load-more control
+  // fetches the next page instead of silently hiding the rest.
+  const [repliesTotal, setRepliesTotal] = useState(0);
+  const [repliesHasMore, setRepliesHasMore] = useState(false);
+  const [repliesPage, setRepliesPage] = useState(1);
+  const [loadingMoreReplies, setLoadingMoreReplies] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editBody, setEditBody] = useState(comment.body);
   const [saving, setSaving] = useState(false);
@@ -298,9 +305,32 @@ export function CommentItem({
       if (!res.ok) return;
       const data = await res.json();
       setReplies(data.replies || []);
+      setRepliesTotal(data.total ?? (data.replies || []).length);
+      setRepliesHasMore(Boolean(data.hasMore));
+      setRepliesPage(1);
       setShowReplies(true);
     } catch {
       // ignore
+    }
+  }
+
+  // deep-audit M-BI-2 — fetch the NEXT page of replies (load-more). The old
+  // silent 50-cap made every reply past the first page invisible forever.
+  async function loadMoreReplies() {
+    if (loadingMoreReplies) return;
+    setLoadingMoreReplies(true);
+    try {
+      const res = await fetch(`/api/blog/comments/${comment.id}/replies?page=${repliesPage + 1}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setReplies(prev => [...prev, ...(data.replies || [])]);
+      setRepliesTotal(data.total ?? replies.length);
+      setRepliesHasMore(Boolean(data.hasMore));
+      setRepliesPage(p => p + 1);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingMoreReplies(false);
     }
   }
 
@@ -438,6 +468,22 @@ export function CommentItem({
       {/* Replies (one level) */}
       {showReplies && replies.length > 0 && (
         <div className="mt-3 space-y-3 border-s-2 border-border/40 ps-4">
+          {/* deep-audit M-BI-2 — "+N more replies" load-more control. */}
+          {repliesHasMore && (
+            <button
+              type="button"
+              onClick={loadMoreReplies}
+              disabled={loadingMoreReplies}
+              className="text-xs text-muted-foreground hover:text-emerald-600 dark:hover:text-emerald-400 disabled:opacity-50"
+            >
+              {loadingMoreReplies
+                ? t("blog.comments.loadingMoreReplies")
+                : t("blog.comments.moreReplies").replace(
+                    "{count}",
+                    String(Math.max(0, repliesTotal - replies.length)),
+                  )}
+            </button>
+          )}
           {replies.map(r => (
             <div key={r.id} className="rounded-lg border border-border/40 bg-muted/10 p-3">
               <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground/60">

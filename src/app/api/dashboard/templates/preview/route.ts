@@ -10,6 +10,7 @@ import {
   extractVariables,
   getVersion,
   getTemplate,
+  RenderedOutputTooLargeError,
 } from "@/lib/transactional-templates";
 
 export const runtime = "nodejs";
@@ -119,13 +120,26 @@ export async function POST(req: NextRequest) {
   }
 
   // Render — this fails loudly on missing variables (section 12).
-  const rendered = renderTransactionalTemplate({
-    subject,
-    html,
-    text,
-    variables,
-    values: valuesResult.value,
-  });
+  // deep-audit M-TCI-2 — the renderer bounds its output (2 MB); an oversized
+  // render is a 400 validation failure, never a 500 / unbounded response.
+  let rendered;
+  try {
+    rendered = renderTransactionalTemplate({
+      subject,
+      html,
+      text,
+      variables,
+      values: valuesResult.value,
+    });
+  } catch (err) {
+    if (err instanceof RenderedOutputTooLargeError) {
+      return NextResponse.json(
+        { error: { code: "rendered_output_too_large", message: err.message } },
+        { status: 400 },
+      );
+    }
+    throw err;
+  }
 
   if (!rendered.ok) {
     return NextResponse.json(

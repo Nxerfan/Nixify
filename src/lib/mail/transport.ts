@@ -54,12 +54,27 @@ export interface MailMessage {
   headers?: Record<string, string>;
 }
 
+/**
+ * Transport send result — deep-audit M-SMTP-2: nodemailer can resolve with
+ * PER-RECIPIENT outcomes (info.accepted / info.rejected / info.rejectedErrors,
+ * e.g. when a pooled session partially accepts a multi-recipient envelope).
+ * Callers MUST honor these instead of treating any resolve as full success.
+ */
+export interface MailTransportResult {
+  messageId: string;
+  /** Recipients the relay accepted (normalized lowercase emails). */
+  accepted: string[];
+  /** Recipients the relay rejected, with the raw rejection reason. */
+  rejected: Array<{ recipient: string; response?: string }>;
+}
+
 export interface MailTransport {
-  send(message: MailMessage): Promise<{ messageId: string }>;
+  send(message: MailMessage): Promise<MailTransportResult>;
+  // (overload shape kept for callers using positional args)
 }
 
 export interface MailSender {
-  send(to: string, subject: string, text: string, html: string): Promise<{ messageId: string }>;
+  send(to: string, subject: string, text: string, html: string): Promise<MailTransportResult>;
 }
 
 /**
@@ -149,13 +164,45 @@ export class SmtpMailTransport implements MailTransport, MailSender {
     }
 
     const info = await this.transporter.sendMail(mailOptions);
-    return { messageId: info.messageId };
+    // M-SMTP-2: surface nodemailer's per-recipient outcomes. The values are
+    // arrays of addresses (sometimes "Name <addr>" for accepted) — normalize
+    // to bare lowercase emails.
+    const stripAddr = (v: unknown): string => {
+      const raw = typeof v === "string" ? v : String(v ?? "");
+      const m = /<([^>]+)>/.exec(raw);
+      return (m ? m[1] : raw).trim().toLowerCase();
+    };
+    const accepted: string[] = ((info as { accepted?: unknown[] }).accepted ?? [])
+      .map(stripAddr)
+      .filter(Boolean);
+    const rejectedRaw = (info as { rejected?: unknown[]; rejectedErrors?: unknown[] }).rejected ?? [];
+    const rejectedErrors = (info as { rejectedErrors?: unknown[] }).rejectedErrors ?? [];
+    const rejected: Array<{ recipient: string; response?: string }> = rejectedRaw
+      .map((r, i) => {
+        const err = rejectedErrors[i];
+        const response =
+          err && typeof err === "object" && "message" in err
+            ? String((err as { message?: unknown }).message).slice(0, 200)
+            : undefined;
+        return { recipient: stripAddr(r), response };
+      })
+      .filter((r) => r.recipient !== "");
+    return { messageId: info.messageId, accepted, rejected };
   }
 }
 
 /**
- * Development-only transport. Writes the full email to stdout.
- * NEVER selected in production.
+ * Development-only transport. Writes a BOUNDED SUMMARY of the message to
+ * stdout — NEVER the body. NEVER selected in production.
+ *
+ * deep-audit M-SMTP-3 — this transport used to print the FULL text/plain
+ * body to stdout. For OTP mail that body contains the one-time code itself,
+ * and dev-server stdout is captured by CI logs, terminal history and shared
+ * tooling with far weaker access control than the recipient's mailbox.
+ * Now only the envelope metadata is logged: to, subject, body LENGTHS and a
+ * messageId-ish token — the text and html bodies are never printed.
+ * (The production gate that refuses MAIL_TRANSPORT=console in production is
+ * unchanged — this remains a dev-only transport.)
  */
 export class ConsoleMailTransport implements MailTransport, MailSender {
   async send(arg: MailMessage | string, subject?: string, text?: string, html?: string) {
@@ -163,17 +210,23 @@ export class ConsoleMailTransport implements MailTransport, MailSender {
       typeof arg === "string"
         ? { to: arg, subject: subject ?? "", text: text ?? "", html: html ?? "" }
         : arg;
+    const messageId = `console-${Date.now()}`;
+    // Bounded fields — even a hostile dev payload cannot blow up the log line.
+    const bound = (s: string, max: number) =>
+      s.length <= max ? s : `${s.slice(0, max)}…`;
     console.log(
       [
-        "--------------------  DEV MAIL (console transport)  --------------------",
-        `To:      ${message.to}`,
-        `Subject: ${message.subject}`,
-        "---- text/plain ----",
-        message.text,
-        "-----------------------------------------------------------------------",
-      ].join("\n"),
+        "DEV MAIL (console transport) — body suppressed",
+        `To: ${bound(message.to, 254)}`,
+        `Subject: ${bound(message.subject, 200)}`,
+        `Text: ${message.text.length} chars`,
+        `Html: ${message.html.length} chars`,
+        `MessageId: ${messageId}`,
+      ].join(" | "),
     );
-    return { messageId: `console-${Date.now()}` };
+    // M-SMTP-2: the console transport "accepts" every recipient (nothing is
+    // actually relayed) — the unified MailTransportResult shape.
+    return { messageId, accepted: [String(message.to).toLowerCase()], rejected: [] };
   }
 }
 

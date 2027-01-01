@@ -404,11 +404,14 @@ export const en = {
       memberRemoved: "Member removed.",
       removeMemberFailed: "Could not remove the member.",
       alreadyRemoved: "That member was already removed.",
-      enterValidContactId: "Enter a valid contact ID.",
+      enterValidEmail: "Enter a valid email address.",
       noChangesMade: "No changes were made.",
     },
     overview: {
       title: "Dashboard",
+      // deep-audit M-DUI-4 — fetch-failure banner + Retry button.
+      loadError: "Could not load your dashboard data.",
+      retry: "Retry",
       subtitle: "Welcome back to your Nixify dashboard.",
       welcome: "Welcome back",
       yourWidgets: "Your Widgets",
@@ -479,6 +482,10 @@ export const en = {
       planMax: "Max",
       viewPricing: "View pricing",
       planStatusActive: "Active",
+      planStatusExpired: "Expired",
+      planStatusFree: "Free plan",
+      planExpiresOn: "Term ends",
+      planExpiredOn: "Expired on",
       accountStatus: "Account status",
       // Nav
       backToDashboard: "Back to Dashboard",
@@ -590,9 +597,15 @@ export const en = {
         "Update the group name or description. Names must remain unique.",
       addMemberDialogTitle: "Add Contact to Group",
       addMemberDialogDescription:
-        "Enter an existing contact's numeric ID. Adding is idempotent — duplicates are skipped.",
+        "Enter an existing contact's email address. Adding is idempotent — duplicates are skipped.",
       contactId: "Contact ID",
       contactIdHelp: "Find a contact's ID on the Contacts page.",
+      // deep-audit M-DUI-6 — email member-add contract + localized remove
+      // aria-label (was a hardcoded English `Remove ${email}` template).
+      contactEmail: "Contact email",
+      contactEmailPlaceholder: "user@example.com",
+      contactEmailHelp: "Contacts are managed on the Contacts page.",
+      removeMemberAria: "Remove {email}",
       addMember: "Add Member",
       removeMemberTitle: "Remove this member?",
       removeMemberMessage:
@@ -617,7 +630,7 @@ export const en = {
       adding: "Adding...",
       noMembers: "No members yet",
       noMembersDescription:
-        "Add an existing contact by its ID. You can find contact IDs on the Contacts page.",
+        "Add an existing contact by its email address. Contacts are managed on the Contacts page.",
       sourceManual: "Manual",
       sourceImport: "Import",
       sourceApi: "API",
@@ -1099,6 +1112,10 @@ export const en = {
       },
       statusBar: {
         systemHealthy: "System healthy",
+        // deep-audit M-DUI-3 — real health states (polled from /api/health).
+        degraded: "System degraded",
+        down: "System down",
+        checking: "Checking system…",
         allServicesOperational: "All services operational",
         lastOtp: "Last OTP",
         justNow: "just now",
@@ -1366,6 +1383,8 @@ source_broadcast: "Broadcast",
     },
     playground: {
       title: "API Playground",
+      // deep-audit M-DUI-8 — confirmation before any REAL request.
+      confirmRealRequest: "This will perform a REAL API request and consume your plan quota. Continue?",
       subtitle: "Send real requests against the v1 API and inspect responses + generated code",
       idempotencyKey: "Idempotency-Key",
       idempotencyKeyPending: "(generated on your next send)",
@@ -1591,6 +1610,10 @@ source_broadcast: "Broadcast",
       publicDocs: "Public docs",
       permalink: "Permalink",
     },
+    commandPalette: {
+      placeholder: "Type a command or search...",
+      noResults: "No results found.",
+    },
     common: {
       name: "Name",
       status: "Status",
@@ -1610,8 +1633,6 @@ source_broadcast: "Broadcast",
         goDashboard: "Go to Dashboard",
         goActivity: "View Activity",
         goSettings: "Go to Settings",
-        sendTestOtp: "Send Test OTP",
-        exportData: "Export Data",
       },
       filter: "Filter",
       save: "Save",
@@ -1920,12 +1941,12 @@ source_broadcast: "Broadcast",
         pro: {
           name: "Pro",
           description: "For growing apps that need real verification.",
-          ctaText: "Get Started",
+          ctaText: "Create free account",
         },
         max: {
           name: "Max",
           description: "For high-volume platforms that need every quota unlocked.",
-          ctaText: "Get started",
+          ctaText: "Create free account",
         },
       },
     },
@@ -2013,6 +2034,10 @@ source_broadcast: "Broadcast",
       replyCount: "replies",
       viewReplies: "View replies",
       hideReplies: "Hide replies",
+      // deep-audit M-BI-2 — load-more for replies beyond the first page
+      // (previously everything past REPLIES_MAX_FETCH was invisible).
+      moreReplies: "+{count} more replies",
+      loadingMoreReplies: "Loading more replies…",
       empty: "No comments yet. Be the first to share your thoughts.",
       confirmDelete: "Delete this comment? Replies will also be removed.",
       errorRateLimited: "Too many comments. Please wait and try again.",

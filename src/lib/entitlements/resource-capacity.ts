@@ -76,8 +76,13 @@ export interface ResourceCapacityResult {
  */
 async function getUserPlanInTx(tx: TxClient, userId: number): Promise<Plan> {
   const user = await tx.user.findUnique({
+    // H15 (deep audit): planExpiresAt MUST be part of the tx-scoped
+    // resolution — the old select read only the raw plan STRING, so an
+    // EXPIRED PRO/MAX user still got the paid plan's resource capacity
+    // (API keys, webhook endpoints, email themes) until the global
+    // lazy-downgrade happened to run.
     where: { id: userId },
-    select: { plan: true },
+    select: { plan: true, planExpiresAt: true },
   });
   if (!user) {
     throw new Error(`User ${userId} not found — cannot resolve plan for resource capacity check`);
@@ -85,6 +90,14 @@ async function getUserPlanInTx(tx: TxClient, userId: number): Promise<Plan> {
   const plan = user.plan as Plan;
   if (plan !== "FREE" && plan !== "PRO" && plan !== "MAX") {
     throw new Error(`User ${userId} has invalid plan "${plan}" — fail-closed for resource capacity`);
+  }
+  // H15: same lazy-expiry semantics as engine.getUserPlan — a paid plan past
+  // its term is effectively FREE. The downgrade WRITE is intentionally left
+  // to engine.getUserPlan (this read stays side-effect-free inside the
+  // capacity transaction); the effective (expired → FREE) plan is what
+  // capacity is enforced against.
+  if (plan !== "FREE" && user.planExpiresAt && user.planExpiresAt.getTime() <= Date.now()) {
+    return "FREE";
   }
   return plan;
 }

@@ -86,6 +86,7 @@ describe.skipIf(!RUN)("Messaging suppression enforcement — DB integration", ()
       environment: opts.environment ?? "production",
       mailClass: opts.mailClass,
       marketingUnsubscribeUrl: opts.marketingUnsubscribeUrl,
+      marketingUnsubscribeToken: opts.marketingUnsubscribeToken,
     };
   }
 
@@ -246,7 +247,12 @@ describe.skipIf(!RUN)("Messaging suppression enforcement — DB integration", ()
       const result = await sendTransactionalEmail(
         buildSend({
           mailClass: "marketing",
+          // M-Messaging-3 (deep audit): marketing mail now requires BOTH the
+          // URL and the token (fail closed) — a URL-only request throws
+          // marketing_unsubscribe_required (covered by
+          // suppression-toctou.test.ts).
           marketingUnsubscribeUrl: "https://app.example.com/unsubscribe?token=tok-1",
+          marketingUnsubscribeToken: "tok-1",
         }),
         provider,
       );

@@ -33,6 +33,20 @@ vi.mock("@/lib/db", () => ({
   db: {
     user: {
       update: vi.fn(async () => mockState.updatedUser ?? mockState.user),
+      // H16 truthfulness — GET /api/profile/me reads the REAL plan state
+      // (plan + planExpiresAt) with a separate graceful firstName/lastName
+      // lookup; both go through db.user.findUnique now.
+      findUnique: vi.fn(async (args: { select?: Record<string, unknown> }) => {
+        if (args?.select && "firstName" in args.select) {
+          // Names columns lookup — null (the route degrades gracefully).
+          return { firstName: null, lastName: null };
+        }
+        const current = (mockState.updatedUser ?? mockState.user) as Record<string, unknown> | null;
+        return {
+          plan: current?.plan ?? "FREE",
+          planExpiresAt: current?.planExpiresAt ?? null,
+        };
+      }),
     },
   },
 }));

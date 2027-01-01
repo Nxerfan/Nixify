@@ -13,10 +13,37 @@
  *     \r or \n — prevents email-header injection.
  *   - Scalar values only (string|number|boolean|null); objects/arrays rejected
  *     upstream by validateVariableValues.
+ *   - Bounded output (deep-audit M-TCI-2): the rendered subject+html+text
+ *     must stay under MAX_RENDERED_OUTPUT_BYTES (2 MB) — otherwise a
+ *     RenderedOutputTooLargeError is thrown.
  */
 import { findMissingVariables } from "./variables";
 
 const TOKEN_RE = /\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}/g;
+
+// ---- Render output bound (deep-audit M-TCI-2) -------------------------------
+
+/**
+ * deep-audit M-TCI-2 — the RENDERED output of any render is BOUNDED. A
+ * bounded template (≤100 KB html) with a bounded variables map (≤100 keys ×
+ * ≤10,000 chars, ≤200 KB serialized) cannot legitimately produce output
+ * anywhere near this cap; exceeding it means the render itself is being
+ * abused (e.g. a {{var}} token repeated tens of thousands of times inside a
+ * template body). Instead of producing an unbounded payload for the mail
+ * transport / response body, the renderer throws this bounded, descriptive
+ * error.
+ */
+export const MAX_RENDERED_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MB
+
+/** Thrown when the rendered subject+html+text output exceeds MAX_RENDERED_OUTPUT_BYTES. */
+export class RenderedOutputTooLargeError extends Error {
+  constructor() {
+    super(
+      `Rendered template output exceeds the ${MAX_RENDERED_OUTPUT_BYTES} byte limit.`,
+    );
+    this.name = "RenderedOutputTooLargeError";
+  }
+}
 
 // ---- Result types ----------------------------------------------------------
 
@@ -123,6 +150,16 @@ export function renderTransactionalTemplate(input: RenderInput): RenderResult {
   // 3. Final subject safety: strip any CR/LF that survived (e.g. from a
   //    template that literally contained a newline in the subject string).
   renderedSubject = renderedSubject.replace(/[\r\n]+/g, " ").trim();
+
+  // 4. Bounded output (deep-audit M-TCI-2) — fail with a bounded error
+  //    instead of returning a multi-megabyte render.
+  const totalBytes =
+    Buffer.byteLength(renderedSubject, "utf8") +
+    Buffer.byteLength(renderedHtml, "utf8") +
+    Buffer.byteLength(renderedText ?? "", "utf8");
+  if (totalBytes > MAX_RENDERED_OUTPUT_BYTES) {
+    throw new RenderedOutputTooLargeError();
+  }
 
   return {
     ok: true,

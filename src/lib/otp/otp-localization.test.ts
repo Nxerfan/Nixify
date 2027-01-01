@@ -276,9 +276,9 @@ describe.skipIf(!RUN)("OTP production-path locale integration (Phase 13)", () =>
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -513,9 +513,9 @@ describe.skipIf(!RUN)("OTP BrandKit + EmailTheme preservation (Phase 13)", () =>
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -729,9 +729,9 @@ describe.skipIf(!RUN)("OTP purpose + resend production-path tests (Phase 13)", (
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -886,9 +886,9 @@ describe.skipIf(!RUN)("Account-deletion email never looks like sign-in (BLOCKER 
   function makeTestTransport() {
     const calls: MailMessage[] = [];
     const transport = {
-      send: async (msg: MailMessage): Promise<{ messageId: string }> => {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
         calls.push(msg);
-        return { messageId: "test-" + calls.length };
+        return { messageId: "test-" + calls.length, accepted: [String(msg.to ?? '').toLowerCase()], rejected: [] };
       },
     };
     return { transport, calls };
@@ -1137,5 +1137,268 @@ describe.skipIf(!RUN)("Account-deletion email never looks like sign-in (BLOCKER 
   });
 });
 
+
+// ─── H12 (deep audit): OTP subject injection + entitlement gate ------------
+//
+// The BrandKit appName is interpolated into the OTP email subject
+// (`${appName}: ${heading}`) on the custom-theme path. Legacy DB rows (or
+// other write paths) can carry control characters the save-boundary schema
+ // rejects today — the renderer must sanitize at the RENDER boundary
+// (defense in depth), and the branding gate must be the CANONICAL
+// BRAND_KIT entitlement (canAccess), never the raw plan string.
+
+describe.skipIf(!RUN)("OTP appName sanitization + entitlement gate (H12)", () => {
+  const testUserIds: number[] = [];
+
+  function makeTestTransport() {
+    const calls: MailMessage[] = [];
+    const transport = {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
+        calls.push(msg);
+        return { messageId: "test-" + (calls.length + 1), accepted: [String(msg.to ?? "").toLowerCase()], rejected: [] };
+      },
+    };
+    return { transport, calls };
+  }
+
+  async function makeUser(prefix: string, plan: "FREE" | "PRO"): Promise<number> {
+    const { hashPassword } = await import("@/lib/auth/password");
+    const user = await db.user.create({
+      data: {
+        email: `otp-h12-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan,
+        preferredLocale: "en",
+      },
+    });
+    testUserIds.push(user.id);
+    return user.id;
+  }
+
+  afterAll(async () => {
+    if (testUserIds.length > 0) {
+      await db.otpCode.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.brandKit.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.emailTheme.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.usageTracking.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.user.deleteMany({ where: { id: { in: testUserIds } } });
+    }
+    await db.$disconnect();
+  });
+
+  it("H12: a legacy BrandKit appName with CR/LF cannot inject into the OTP subject (render-boundary sanitization)", async () => {
+    const userId = await makeUser("inject", "PRO");
+    // Written DIRECTLY to the DB — bypasses the brand-kit API's save-boundary
+    // validation (legacy row / other write path).
+    await db.brandKit.create({
+      data: { userId, appName: "Evil Brand\r\nBCC: victim@evil.example" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-inject-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    const subject = calls[0].subject ?? "";
+    // The subject is a single line with NO control characters, and the
+    // injection payload never reaches the transport.
+    expect(subject).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(calls[0].text ?? "").not.toContain("victim@evil.example\r");
+    expect(calls[0].text ?? "").not.toMatch(/[\r]/);
+    // The sanitized name (control chars collapsed to spaces) is displayed.
+    expect(calls[0].text).toContain("Evil Brand");
+    // 100-char bound.
+    expect(calls[0].text!.split("\n")[0].length).toBeLessThanOrEqual(110);
+  });
+
+  it("H12: a FREE user with a legacy BrandKit row does NOT get tenant branding (canonical BRAND_KIT entitlement gate)", async () => {
+    const userId = await makeUser("free", "FREE");
+    // A legacy BrandKit row exists (saved while the user was PRO, or via an
+    // ungated path). The OLD render gate read the plan STRING — this test
+    // pins the gate to canAccess(BRAND_KIT), which FREE fails.
+    await db.brandKit.create({
+      data: { userId, appName: "FreeUserBrand" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-free-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).not.toContain("FreeUserBrand");
+    expect(calls[0].text).toContain("Nixify");
+  });
+
+  it("H12: a PRO user with a LEGITIMATE appName still gets branded email (no false positive)", async () => {
+    const userId = await makeUser("pro", "PRO");
+    await db.brandKit.create({
+      data: { userId, appName: "AcmeCorp" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-pro-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).toContain("AcmeCorp");
+    expect(calls[0].subject ?? "").not.toMatch(/[\u0000-\u001f\u007f]/);
+  });
+
+  it("H12: a non-string appName passed by an internal caller is coerced to the system name (no '[object Object]')", async () => {
+    const userId = await makeUser("nonstring", "PRO");
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-nonstring-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+      // Old code interpolated the raw value: an object would render
+      // "[object Object]" into the subject/body.
+      appName: { evil: true } as unknown as string,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).not.toContain("object Object");
+    expect(calls[0].text).toContain("Nixify");
+  });
+});
+
 // ─── Import db for afterAll cleanup ──────────────────────────────────────
 import { db } from "@/lib/db";
+
+// ─── M-DOTP-3 (deep audit): OTP in the delivery state machine --------------
+//
+// OTP sends are recorded as EmailDelivery rows (sourceType 'otp') so OTP
+// bounces/complaints flow through the SAME provider-event + suppression
+// machinery as broadcast/transactional mail, and the complaint gate is
+// EMAIL-scoped (cross-tenant complaints on the shared sending domain block
+// OTP too — the old lookup was tenant-scoped AND skipped ownerless sends).
+
+describe.skipIf(!RUN)("OTP delivery-state-machine integration (M-DOTP-3)", () => {
+  const testUserIds: number[] = [];
+
+  function makeTestTransport(opts: { fail?: boolean } = {}) {
+    const calls: MailMessage[] = [];
+    const transport = {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
+        if (opts.fail) {
+          throw Object.assign(new Error("550 5.1.1 User unknown"), {
+            code: "EENVELOPE",
+            responseCode: 550,
+          });
+        }
+        calls.push(msg);
+        return { messageId: "test-" + (calls.length + 1), accepted: [String(msg.to ?? "").toLowerCase()], rejected: [] };
+      },
+    };
+    return { transport, calls };
+  }
+
+  async function makeUser(prefix: string): Promise<number> {
+    const { hashPassword } = await import("@/lib/auth/password");
+    const user = await db.user.create({
+      data: {
+        email: `otp-dotp3-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "FREE",
+        preferredLocale: "en",
+      },
+    });
+    testUserIds.push(user.id);
+    return user.id;
+  }
+
+  afterAll(async () => {
+    if (testUserIds.length > 0) {
+      await db.emailDeliveryEvent.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.emailDelivery.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.otpCode.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.otpEvent.deleteMany({ where: { userId: { in: testUserIds } } }).catch(() => {});
+      await db.usageTracking.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.suppressionEvent.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.suppressionEntry.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.user.deleteMany({ where: { id: { in: testUserIds } } });
+    }
+    await db.$disconnect();
+  });
+
+  it("M-DOTP-3: an owned OTP send records an EmailDelivery row (sourceType 'otp') and advances it to provider_accepted", async () => {
+    const userId = await makeUser("row");
+    const { transport } = makeTestTransport();
+    const email = `otp-dotp3-row-${Date.now()}@example.com`;
+
+    const result = await issueOtp({
+      email, purpose: "login", userId, locale: "en",
+      transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    const row = await db.emailDelivery.findFirst({
+      where: { userId, sourceType: "otp", sourceId: result.requestId },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.currentStatus).toBe("provider_accepted");
+    expect(row!.providerMessageId).toBeTruthy();
+    expect(row!.acceptedAt).not.toBeNull();
+    // The row is still delivered-to-state-machine observable even though OTP
+    // is authentication mail (never gated by marketing suppression).
+  });
+
+  it("M-DOTP-3: an OTP transport failure is recorded on the delivery row (failed, safe classification)", async () => {
+    const userId = await makeUser("fail");
+    const { transport } = makeTestTransport({ fail: true });
+    const email = `otp-dotp3-fail-${Date.now()}@example.com`;
+
+    await expect(
+      issueOtp({
+        email, purpose: "login", userId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow();
+
+    const row = await db.emailDelivery.findFirst({
+      where: { userId, sourceType: "otp" },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.currentStatus).toBe("failed");
+    expect(row!.failedAt).not.toBeNull();
+    expect(row!.lastErrorCode).toBeTruthy();
+  });
+
+  it("M-DOTP-3: a COMPLAINT recorded by ANOTHER tenant blocks OTP issue for the same email (the old gate was tenant-scoped + ownerless-skipping)", async () => {
+    const complainantId = await makeUser("complainant");
+    const otpUserId = await makeUser("otp-user");
+    const sharedEmail = `otp-dotp3-shared-${Date.now()}@example.com`;
+
+    // Tenant B records a complaint against the shared address.
+    const { suppressEmail } = await import("@/lib/consent/service");
+    await suppressEmail({
+      userId: complainantId,
+      email: sharedEmail,
+      reason: "complaint",
+      source: "system",
+    });
+
+    const { transport, calls } = makeTestTransport();
+    // Tenant A (a DIFFERENT user) tries to OTP the same email — signup/login
+    // OTP used to be issued (the old lookup only saw tenant A's own rows,
+    // and ownerless signup sends skipped the check entirely).
+    await expect(
+      issueOtp({
+        email: sharedEmail, purpose: "login", userId: otpUserId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow("recipient_complained");
+
+    // Nothing was sent, and NO delivery row was created.
+    expect(calls.length).toBe(0);
+    expect(
+      await db.emailDelivery.count({ where: { userId: otpUserId, sourceType: "otp" } }),
+    ).toBe(0);
+  });
+});

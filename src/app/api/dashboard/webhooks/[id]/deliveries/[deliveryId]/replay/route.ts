@@ -67,6 +67,14 @@ export async function POST(
         { status: 404 },
       );
     }
+    // M-Auth-7: user-initiated operation limits (rate + pending backlog).
+    if (e instanceof Error && (e.message === "rate_limited" || e.message === "pending_backlog")) {
+      const retryAfter = (e as any).retryAfter ?? 60;
+      return NextResponse.json(
+        { error: { code: "rate_limited", message: e.message === "pending_backlog" ? "This endpoint already has too many pending deliveries. Wait for the queue to drain." : "Too many webhook operations. Please slow down." } },
+        { status: 429, headers: { "Retry-After": String(retryAfter) } },
+      );
+    }
     return NextResponse.json(
       { error: { code: "internal_error", message: "Failed to schedule replay." } },
       { status: 500 },

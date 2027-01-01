@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/password";
 import { createTemplate } from "@/lib/transactional-templates";
-import { upsertContact } from "@/lib/contacts";
+import { upsertContact, normalizeEmail } from "@/lib/contacts";
 import {
   sendTransactionalEmail,
   MessagingValidationError,
@@ -277,6 +277,35 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     return { messageId, status: "sent", replay: false, created: true };
   }
 
+  /**
+   * H9 (deep audit): positively opt a contact into marketing BEFORE
+   * processing. The welcome automation is marketing-class mail and the H9
+   * consent gate refuses to send to contacts whose marketingStatus is not
+   * "subscribed" — every send-path test must pre-subscribe (the gate itself
+   * is covered by the dedicated H9 tests below). Returns the contact id so
+   * tests can assert the PER-CONTACT welcome dedupe key.
+   */
+  async function subscribeContact(userId: number, email: string): Promise<number> {
+    const normalized = normalizeEmail(email);
+    const existing = await db.contact.findUnique({
+      where: { userId_email: { userId, email: normalized } },
+    });
+    if (existing) {
+      await db.contact.update({
+        where: { userId_id: { userId, id: existing.id } },
+        data: { marketingStatus: "subscribed" },
+      });
+      return existing.id;
+    }
+    // Mirror the processor's OTP-created contact EXACTLY (source="otp") so
+    // tests keep asserting the processor-created semantics — the ONLY
+    // difference is the positive marketing opt-in.
+    const created = await db.contact.create({
+      data: { userId, email: normalized, source: "otp", marketingStatus: "subscribed" },
+    });
+    return created.id;
+  }
+
   /** Create a compatible template requiring only {{email}} or {{name}}. */
   async function createCompatibleTemplate(opts: {
     userId?: number;
@@ -523,6 +552,10 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     vi.mocked(sendTransactionalEmail).mockResolvedValue(sentResult());
 
     const email = "welcome@example.com";
+    // H9: the welcome is marketing-class mail — the send path requires the
+    // contact to be positively opted in (the gate itself is covered by the
+    // dedicated H9 tests below).
+    const contactId = await subscribeContact(userA, email);
     const payload = buildPayload({ email, environment: "production" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -534,11 +567,16 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     expect(call.to).toBe(email);
     expect(call.templateSlug).toBe(tmpl.slug);
     expect(call.variables).toEqual({ email }); // only email — Contact has no name
-    expect(call.idempotencyKey).toBe(
-      `automation:otp_verified_welcome:${payload.otpCodeId}`,
-    );
     expect(call.source).toBe("api_v1");
     expect(call.environment).toBe("production");
+    // H9 contract: per-CONTACT idempotency key (one welcome per contact),
+    // marketing class, with a per-recipient unsubscribe mechanism.
+    expect(call.idempotencyKey).toBe(
+      `automation:welcome:contact:${contactId}`,
+    );
+    expect(call.mailClass).toBe("marketing");
+    expect(call.marketingUnsubscribeUrl).toBeTruthy();
+    expect(call.marketingUnsubscribeToken).toBeTruthy();
 
     // Job completed after a successful send.
     const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
@@ -562,6 +600,8 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     // Pre-create a Contact with a name (the processor should pick this up
     // and include it in the variables).
     await upsertContact(userA, { email, name: "Bob Builder" });
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, email);
 
     const payload = buildPayload({ email });
     const { queuedJob } = await makeProcessingJob(payload);
@@ -703,6 +743,8 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       });
 
     const email = "replay@example.com";
+    // H9: the welcome send path requires positive marketing consent.
+    const contactId = await subscribeContact(userA, email);
     const payload = buildPayload({ email });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -731,7 +773,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     const key1 = vi.mocked(sendTransactionalEmail).mock.calls[0][0].idempotencyKey;
     const key2 = vi.mocked(sendTransactionalEmail).mock.calls[1][0].idempotencyKey;
     expect(key1).toBe(key2);
-    expect(key1).toBe(`automation:otp_verified_welcome:${payload.otpCodeId}`);
+    // H9: the key is bound to the CONTACT (not the otpCodeId) — retries and
+    // repeated purposes all resolve to the same per-contact welcome claim.
+    expect(key1).toBe(`automation:welcome:contact:${contactId}`);
 
     // Job is completed after the replay.
     const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
@@ -766,6 +810,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       errorMessage: "Email provider delivery failed.",
     });
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "providerfail@example.com");
+
     const payload = buildPayload({ email: "providerfail@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -793,6 +840,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       errorCode: "provider_retryable",
       errorMessage: "Email provider delivery failed.",
     });
+
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "retryablefail@example.com");
 
     const payload = buildPayload({ email: "retryablefail@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
@@ -831,6 +881,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       errorMessage: "Email provider delivery failed.",
     });
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "replayfail@example.com");
+
     const payload = buildPayload({ email: "replayfail@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -858,6 +911,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       created: false,
     } as any);
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "replaypending@example.com");
+
     const payload = buildPayload({ email: "replaypending@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -884,6 +940,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       errorCode: "configuration_error",
       errorMessage: "Email provider configuration error.",
     });
+
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "configfail@example.com");
 
     const payload = buildPayload({ email: "configfail@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
@@ -917,6 +976,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       errorMessage: "Quota exhausted.",
     });
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "quotafail@example.com");
+
     const payload = buildPayload({ email: "quotafail@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -946,6 +1008,8 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     });
 
     const email = "noundo@example.com";
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, email);
     const payload = buildPayload({ email });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -995,6 +1059,8 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     });
 
     const email = "transient-retry@example.com";
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, email);
     const payload = buildPayload({ email });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -1031,6 +1097,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       new MessagingQuotaError("quota_exhausted", "MESSAGING_EMAILS quota exhausted."),
     );
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "quota-thrown@example.com");
+
     const payload = buildPayload({ email: "quota-thrown@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -1061,6 +1130,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       new Error("DB connection lost"),
     );
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "transient@example.com");
+
     const payload = buildPayload({ email: "transient@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -1085,6 +1157,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     vi.mocked(sendTransactionalEmail).mockRejectedValue(
       new Error("template_not_found: bad slug"),
     );
+
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "perm@example.com");
 
     const payload = buildPayload({ email: "perm@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
@@ -1112,6 +1187,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
       ),
     );
 
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "valerr@example.com");
+
     const payload = buildPayload({ email: "valerr@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
 
@@ -1135,6 +1213,9 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     vi.mocked(sendTransactionalEmail).mockRejectedValue(
       new IdempotencyConflictError(),
     );
+
+    // H9: the send path requires positive marketing consent.
+    await subscribeContact(userA, "idem-conflict@example.com");
 
     const payload = buildPayload({ email: "idem-conflict@example.com" });
     const { queuedJob, row } = await makeProcessingJob(payload);
@@ -1189,5 +1270,227 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     // And sendTransactionalEmail was NEVER called (the failure was caught
     // before the send step).
     expect(vi.mocked(sendTransactionalEmail)).not.toHaveBeenCalled();
+  });
+
+  // ---- H9 (deep audit): marketing consent gate + per-contact welcome dedupe
+
+  it("H9 CONSENT GATE: a default (marketingStatus=unknown) contact gets NO marketing welcome — job completes, contact sync survives", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-unknown-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "h9-unknown@example.com";
+    const payload = buildPayload({ email, purpose: "login" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    // The OLD code sent a marketing welcome for ANY verified OTP — even a
+    // login code the recipient never opted in with — because contacts are
+    // created with marketingStatus "unknown". Now: no send, and the gate
+    // completes the job (verification must never fail because of marketing).
+    expect(vi.mocked(sendTransactionalEmail)).not.toHaveBeenCalled();
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed");
+
+    // Contact sync + ContactEvent still happened (the gate only stops MAIL).
+    const contact = await db.contact.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(contact).not.toBeNull();
+    expect(contact!.marketingStatus).toBe("unknown");
+    expect(
+      await db.contactEvent.count({ where: { contactId: contact!.id, type: "otp.verified" } }),
+    ).toBe(1);
+  });
+
+  it("H9 CONSENT GATE: an explicitly unsubscribed contact gets NO marketing welcome", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-unsub-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "h9-unsub@example.com";
+    await upsertContact(userA, { email });
+    await db.contact.update({
+      where: { userId_email: { userId: userA, email } },
+      data: { marketingStatus: "unsubscribed" },
+    });
+
+    const payload = buildPayload({ email, purpose: "signup" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    expect(vi.mocked(sendTransactionalEmail)).not.toHaveBeenCalled();
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed");
+  });
+
+  it("H9 DEDUPE: repeated verified OTP purposes (login → signup, each verified) carry ONE per-contact idempotency key — the messaging claim dedupes the send", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-dedupe-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "h9-dedupe@example.com";
+    const contactId = await subscribeContact(userA, email);
+
+    // Purpose 1: login OTP verified → welcome sent (fresh send).
+    const p1 = buildPayload({ email, purpose: "login" });
+    const j1 = await makeProcessingJob(p1);
+    vi.mocked(sendTransactionalEmail).mockResolvedValueOnce(sentResult("msg-welcome-once"));
+    await processOtpVerifiedJob(j1.queuedJob);
+
+    // Purpose 2: signup OTP verified — a DIFFERENT otpCodeId → the OLD code
+    // enqueued + sent a SECOND welcome (dedupe was per otpCodeId).
+    const p2 = buildPayload({ email, purpose: "signup" });
+    const j2 = await makeProcessingJob(p2);
+    vi.mocked(sendTransactionalEmail).mockResolvedValueOnce({
+      messageId: "msg-welcome-once",
+      status: "sent",
+      replay: true,
+      created: false,
+    });
+    await processOtpVerifiedJob(j2.queuedJob);
+
+    // Both invocations carried the SAME per-contact key — that is what makes
+    // the second send a replay instead of a duplicate marketing email.
+    expect(vi.mocked(sendTransactionalEmail)).toHaveBeenCalledTimes(2);
+    const k1 = vi.mocked(sendTransactionalEmail).mock.calls[0][0].idempotencyKey;
+    const k2 = vi.mocked(sendTransactionalEmail).mock.calls[1][0].idempotencyKey;
+    expect(k1).toBe(`automation:welcome:contact:${contactId}`);
+    expect(k2).toBe(k1);
+
+    // Both jobs completed (a replay of a sent message is a success outcome).
+    const r1 = await db.jobQueue.findUnique({ where: { id: j1.row.id } });
+    const r2 = await db.jobQueue.findUnique({ where: { id: j2.row.id } });
+    expect(r1!.status).toBe("completed");
+    expect(r2!.status).toBe("completed");
+  });
+
+  it("H9 DEDUPE: different contacts get DIFFERENT welcome keys (one welcome per CONTACT)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-two-contacts-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const emailA = "h9-contact-a@example.com";
+    const emailB = "h9-contact-b@example.com";
+    const contactA = await subscribeContact(userA, emailA);
+    const contactB = await subscribeContact(userA, emailB);
+    expect(contactA).not.toBe(contactB);
+
+    const jA = await makeProcessingJob(buildPayload({ email: emailA, purpose: "login" }));
+    vi.mocked(sendTransactionalEmail).mockResolvedValueOnce(sentResult());
+    await processOtpVerifiedJob(jA.queuedJob);
+
+    const jB = await makeProcessingJob(buildPayload({ email: emailB, purpose: "login" }));
+    vi.mocked(sendTransactionalEmail).mockResolvedValueOnce(sentResult());
+    await processOtpVerifiedJob(jB.queuedJob);
+
+    const kA = vi.mocked(sendTransactionalEmail).mock.calls[0][0].idempotencyKey;
+    const kB = vi.mocked(sendTransactionalEmail).mock.calls[1][0].idempotencyKey;
+    expect(kA).toBe(`automation:welcome:contact:${contactA}`);
+    expect(kB).toBe(`automation:welcome:contact:${contactB}`);
+    expect(kA).not.toBe(kB);
+  });
+
+  it("H9 DEDUPE pre-check: an already-sent welcome short-circuits a second purpose WITHOUT a send attempt (variable drift cannot cause a conflict-failed job)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-precheck-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "h9-precheck@example.com";
+    const contactId = await subscribeContact(userA, email);
+    const welcomeKey = `automation:welcome:contact:${contactId}`;
+    const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+
+    // The EmailMessage row the messaging layer created for the FIRST welcome.
+    await db.emailMessage.create({
+      data: {
+        userId: userA,
+        toEmail: email,
+        subject: "Welcome",
+        status: "sent",
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: hashIdempotencyKey(welcomeKey),
+        requestFingerprint: "fingerprint-of-first-send",
+        attempts: 1,
+      },
+    });
+
+    // The contact gains a name between purposes → the second attempt's
+    // variables would differ ({email,name} vs {email}) → WITHOUT the
+    // pre-check, the messaging layer's same-key-different-fingerprint
+    // conflict would FAIL this job. The pre-check completes it instead.
+    await db.contact.update({
+      where: { userId_email: { userId: userA, email } },
+      data: { name: "Late Name" },
+    });
+
+    const payload = buildPayload({ email, purpose: "reset" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+    await processOtpVerifiedJob(queuedJob);
+
+    // No send attempt at all — and the job completes truthfully.
+    expect(vi.mocked(sendTransactionalEmail)).not.toHaveBeenCalled();
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed");
+    expect(fresh!.lastError).toBeNull();
+  });
+
+  it("H9 DEDUPE: a FAILED welcome row does NOT short-circuit — the messaging re-claim machinery still gets its genuine re-send", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "h9-failed-row-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "h9-failed-row@example.com";
+    const contactId = await subscribeContact(userA, email);
+    const welcomeKey = `automation:welcome:contact:${contactId}`;
+    const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+
+    // A provably-not-sent FAILED row from the first attempt: skipping the
+    // send here would silently lose the welcome (STRICT-RECHECK ITEM 21
+    // class) — the processor must fall through to the re-claim path.
+    await db.emailMessage.create({
+      data: {
+        userId: userA,
+        toEmail: email,
+        subject: "Welcome",
+        status: "failed",
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: hashIdempotencyKey(welcomeKey),
+        requestFingerprint: "fingerprint-of-first-send",
+        attempts: 1,
+        errorCode: "provider_retryable",
+        failedAt: new Date(),
+      },
+    });
+
+    const payload = buildPayload({ email, purpose: "signup" });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+    vi.mocked(sendTransactionalEmail).mockResolvedValueOnce({
+      messageId: "msg-reclaimed",
+      status: "failed",
+      replay: false,
+      created: true,
+      errorCode: "provider_retryable",
+      errorMessage: "Email provider delivery failed.",
+    });
+    await processOtpVerifiedJob(queuedJob);
+
+    // The send WAS attempted (re-claim path), and the retryable failure
+    // drives the job back to pending exactly as before.
+    expect(vi.mocked(sendTransactionalEmail)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sendTransactionalEmail).mock.calls[0][0].idempotencyKey).toBe(welcomeKey);
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("pending");
+    expect(fresh!.failedAt).toBeNull();
   });
 });

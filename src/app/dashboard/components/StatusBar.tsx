@@ -13,7 +13,21 @@ import { useTranslations } from "@/lib/i18n/LocaleProvider";
  * randomized fake "just now / N min ago" values, which was neither localized
  * nor truthful. If the fetch fails or there is no activity yet, the segment
  * is simply not rendered.
+ *
+ * deep-audit M-DUI-3 — the system-health segment is REAL: it polls
+ * GET /api/health every 30s (immediately on mount) instead of rendering a
+ * hardcoded "system healthy" + emerald dot. States: ok → green dot +
+ * systemHealthy label; degraded → amber dot + .degraded label; down (or
+ * HTTP error / fetch error) → red dot + .down label; initial/loading →
+ * gray dot + .checking label. The interval is cleared on unmount and no
+ * state is set after unmount (cancelled flag).
  */
+
+type HealthState = "checking" | "ok" | "degraded" | "down";
+
+interface HealthResponse {
+  data?: { status?: string };
+}
 
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -25,10 +39,45 @@ export function StatusBar() {
   const t = useTranslations();
   const [time, setTime] = useState(new Date());
   const [lastOtpAt, setLastOtpAt] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthState>("checking");
 
   useEffect(() => {
     const interval = setInterval(() => setTime(new Date()), 1000);
     return () => clearInterval(interval);
+  }, []);
+
+  // deep-audit M-DUI-3 — poll the REAL health endpoint every 30s.
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (cancelled) return;
+        if (!res.ok) {
+          // /api/health returns 503 when a CRITICAL service is down.
+          setHealth("down");
+          return;
+        }
+        const json: HealthResponse | null = await res.json().catch(() => null);
+        if (cancelled) return;
+        const status = json?.data?.status;
+        setHealth(
+          status === "operational"
+            ? "ok"
+            : status === "degraded"
+              ? "degraded"
+              : "down",
+        );
+      } catch {
+        if (!cancelled) setHealth("down");
+      }
+    };
+    check();
+    const interval = setInterval(check, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
@@ -65,17 +114,40 @@ export function StatusBar() {
       transition={{ delay: 0.5, duration: 0.4, ease: EASE }}
     >
       <div className="flex items-center gap-4">
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-1.5" role="status">
           <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50" />
-            <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+            {health === "ok" && (
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50" />
+            )}
+            {health === "degraded" && (
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-50" />
+            )}
+            {health === "down" && (
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-50" />
+            )}
+            <span
+              className={`relative inline-flex h-2 w-2 rounded-full ${
+                health === "ok"
+                  ? "bg-emerald-400"
+                  : health === "degraded"
+                    ? "bg-amber-400"
+                    : health === "down"
+                      ? "bg-red-400"
+                      : "bg-muted-foreground/40"
+              }`}
+            />
           </span>
-          {t("dashboard.widgets.statusBar.systemHealthy")}
+          {health === "ok" && t("dashboard.widgets.statusBar.systemHealthy")}
+          {health === "degraded" && t("dashboard.widgets.statusBar.degraded")}
+          {health === "down" && t("dashboard.widgets.statusBar.down")}
+          {health === "checking" && t("dashboard.widgets.statusBar.checking")}
         </span>
-        <span className="hidden items-center gap-1.5 sm:flex">
-          <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400/60" />
-          {t("dashboard.widgets.statusBar.allServicesOperational")}
-        </span>
+        {health === "ok" && (
+          <span className="hidden items-center gap-1.5 sm:flex">
+            <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400/60" />
+            {t("dashboard.widgets.statusBar.allServicesOperational")}
+          </span>
+        )}
       </div>
       <div className="flex items-center gap-4">
         {lastOtpAt && (

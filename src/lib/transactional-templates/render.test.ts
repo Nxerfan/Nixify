@@ -8,6 +8,16 @@ import {
   sanitizeTemplateHtml,
   validateVariableValues,
   previewSchema,
+  isForbiddenVariableName,
+  FORBIDDEN_VARIABLE_NAMES,
+} from "@/lib/transactional-templates";
+// deep-audit M-TCI-2 — bounds + render cap under test.
+import {
+  MAX_VARIABLE_KEYS,
+  MAX_VARIABLE_VALUE_LENGTH,
+  MAX_VARIABLES_TOTAL_BYTES,
+  MAX_RENDERED_OUTPUT_BYTES,
+  RenderedOutputTooLargeError,
 } from "@/lib/transactional-templates";
 
 /**
@@ -99,6 +109,217 @@ describe("findMissingVariables", () => {
 
   it("returns the full list when nothing is provided", () => {
     expect(findMissingVariables(["a", "b", "c"], {})).toEqual(["a", "b", "c"]);
+  });
+});
+
+// ---- deep-audit M-TCI-2: bounded variables map + bounded render output ----
+
+describe("M-TCI-2 — validateVariableValues bounds the values map", () => {
+  it("accepts a map at exactly the key-count bound (100 keys)", () => {
+    const values: Record<string, unknown> = {};
+    for (let i = 0; i < MAX_VARIABLE_KEYS; i++) values[`k${i}`] = "v";
+    const r = validateVariableValues(values);
+    expect(r.valid).toBe(true);
+  });
+
+  it("REJECTS a map with more than 100 keys", () => {
+    const values: Record<string, unknown> = {};
+    for (let i = 0; i < MAX_VARIABLE_KEYS + 1; i++) values[`k${i}`] = "v";
+    const r = validateVariableValues(values);
+    expect(r.valid).toBe(false);
+    if (r.valid) return;
+    expect(r.error).toContain(`${MAX_VARIABLE_KEYS} keys`);
+    expect(r.error).toContain("101");
+  });
+
+  it("accepts a string value at exactly the length bound (10,000 chars)", () => {
+    const r = validateVariableValues({ big: "a".repeat(MAX_VARIABLE_VALUE_LENGTH) });
+    expect(r.valid).toBe(true);
+  });
+
+  it("REJECTS a string value longer than 10,000 characters", () => {
+    const r = validateVariableValues({
+      big: "a".repeat(MAX_VARIABLE_VALUE_LENGTH + 1),
+    });
+    expect(r.valid).toBe(false);
+    if (r.valid) return;
+    expect(r.error).toContain("big");
+    expect(r.error).toContain(`${MAX_VARIABLE_VALUE_LENGTH} characters`);
+  });
+
+  it("does NOT length-limit numbers/booleans/null (they are small by nature)", () => {
+    const r = validateVariableValues({
+      n: 1e300,
+      b: true,
+      z: null,
+    });
+    expect(r.valid).toBe(true);
+  });
+
+  it("REJECTS a map whose serialized total exceeds 200 KB", () => {
+    // 30 keys × 8,000 chars = ~240 KB serialized > 200 KB, and each value is
+    // under the per-value bound — the TOTAL bound is what fires.
+    const values: Record<string, unknown> = {};
+    for (let i = 0; i < 30; i++) values[`k${i}`] = "a".repeat(8_000);
+    const r = validateVariableValues(values);
+    expect(r.valid).toBe(false);
+    if (r.valid) return;
+    expect(r.error).toContain("serialized");
+    expect(r.error).toContain(`${MAX_VARIABLES_TOTAL_BYTES} bytes`);
+  });
+
+  it("accepts a bounded total (e.g. 20 keys × 8,000 chars = ~160 KB)", () => {
+    const values: Record<string, unknown> = {};
+    for (let i = 0; i < 20; i++) values[`k${i}`] = "a".repeat(8_000);
+    const r = validateVariableValues(values);
+    expect(r.valid).toBe(true);
+  });
+});
+
+describe("M-TCI-2 — renderTransactionalTemplate bounds its output", () => {
+  it("THROWS RenderedOutputTooLargeError when the rendered output exceeds 2 MB", () => {
+    const oversized = "a".repeat(MAX_RENDERED_OUTPUT_BYTES); // > cap after "<p></p>" padding
+    expect(() =>
+      renderTransactionalTemplate({
+        subject: "Hi {{v}}",
+        html: "<p>{{v}}</p>",
+        text: null,
+        variables: ["v"],
+        values: { v: oversized },
+      }),
+    ).toThrow(RenderedOutputTooLargeError);
+  });
+
+  it("the thrown error message is bounded and descriptive (mentions the limit, not the payload)", () => {
+    try {
+      renderTransactionalTemplate({
+        subject: "Hi {{v}}",
+        html: "<p>{{v}}</p>",
+        text: null,
+        variables: ["v"],
+        values: { v: "b".repeat(MAX_RENDERED_OUTPUT_BYTES) },
+      });
+      expect.unreachable("render should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(RenderedOutputTooLargeError);
+      const message = (err as Error).message;
+      expect(message).toContain(`${MAX_RENDERED_OUTPUT_BYTES} byte`);
+      expect(message.length).toBeLessThan(200);
+      expect(message).not.toContain("bbb");
+    }
+  });
+
+  it("renders output just UNDER the 2 MB cap successfully", () => {
+    // The value is substituted ONLY into the html (the subject has no token),
+    // so the total output ≈ 1,900,000 chars + markup stays under the cap.
+    const bigButLegal = "c".repeat(1_900_000);
+    const result = renderTransactionalTemplate({
+      subject: "Hi",
+      html: "<p>{{v}}</p>",
+      text: null,
+      variables: ["v"],
+      values: { v: bigButLegal },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.html).toContain("ccc");
+  });
+
+  it("a repeated-token template with a bounded value also hits the cap (token amplification)", () => {
+    // 30,000 repetitions of a 100-char value ≈ 3 MB rendered — the cap fires
+    // even though every individual input is bounded.
+    const tokens = "{{v}} ".repeat(30_000);
+    expect(() =>
+      renderTransactionalTemplate({
+        subject: "Hi",
+        html: `<p>${tokens}</p>`,
+        text: null,
+        variables: ["v"],
+        values: { v: "a".repeat(100) },
+      }),
+    ).toThrow(RenderedOutputTooLargeError);
+  });
+});
+
+// ---- deep-audit M-TCI-1: inherited-read wart + dangerous variable names ----
+
+describe("M-TCI-1 — dangerous variable names cannot be declared or inherited", () => {
+  it("extractVariables NEVER extracts dangerous names ({{toString}}, {{constructor}}, {{__proto__}})", () => {
+    // Grammar rejection: dangerous names are not valid variables — exactly
+    // like names that fail VARIABLE_NAME_RE.
+    const vars = extractVariables(
+      "A: {{toString}} B: {{constructor}} C: {{hasOwnProperty}} D: {{name}}",
+    );
+    expect(vars).toEqual(["name"]);
+  });
+
+  it("findMissingVariables treats an inherited-only name (toString) as MISSING, not provided", () => {
+    // deep-audit M-TCI-1 — corrected contract. `name in provided` matched the
+    // inherited Object.prototype member, so {{toString}} with NO supplied
+    // value was previously reported as provided.
+    const missing = findMissingVariables(["toString", "name"], { name: "Alice" });
+    expect(missing).toEqual(["toString"]);
+  });
+
+  it("findMissingVariables fails CLOSED even when a forbidden name is supplied as an own property", () => {
+    // Dangerous names can never be declared: even an own-property value does
+    // not satisfy the required list.
+    const missing = findMissingVariables(["constructor"], { constructor: "supplied" });
+    expect(missing).toEqual(["constructor"]);
+    expect(findMissingVariables(["valueOf"], { valueOf: 1 })).toEqual(["valueOf"]);
+  });
+
+  it("a template declaring {{toString}} with NO value → structured missing-variable error, NOT the native-code string", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hello {{toString}}",
+      html: "<p>{{toString}}</p>",
+      text: "{{toString}}",
+      variables: ["toString"],
+      values: {},
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return; // type-narrow
+    expect(result.code).toBe("missing_template_variables");
+    expect(result.missing).toEqual(["toString"]);
+  });
+
+  it("rendering a dangerous-name template never emits the inherited native-code function string", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hello {{toString}}",
+      html: "<p>{{toString}}</p>",
+      text: "{{toString}}",
+      variables: ["toString", "constructor"],
+      values: {},
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return; // type-narrow
+    // The failure is the structured missing-variables error; the native-code
+    // leak is gone from every field.
+    expect(result.missing.sort()).toEqual(["constructor", "toString"]);
+    expect(JSON.stringify(result)).not.toContain("native code");
+    expect(JSON.stringify(result)).not.toContain("function Object");
+  });
+
+  it("isForbiddenVariableName / FORBIDDEN_VARIABLE_NAMES expose the rejection set", () => {
+    expect(isForbiddenVariableName("toString")).toBe(true);
+    expect(isForbiddenVariableName("constructor")).toBe(true);
+    expect(isForbiddenVariableName("__proto__")).toBe(true);
+    expect(isForbiddenVariableName("name")).toBe(false);
+    expect(isForbiddenVariableName("email")).toBe(false);
+    expect(FORBIDDEN_VARIABLE_NAMES.has("hasOwnProperty")).toBe(true);
+  });
+
+  it("a NORMAL inherited-looking-but-own-supplied variable still renders (no false positives)", () => {
+    const result = renderTransactionalTemplate({
+      subject: "Hi {{name}}",
+      html: "<p>{{name}}</p>",
+      text: null,
+      variables: ["name"],
+      values: { name: "Alice" },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.subject).toBe("Hi Alice");
   });
 });
 

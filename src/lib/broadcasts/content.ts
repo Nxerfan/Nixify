@@ -14,7 +14,11 @@
  *   - Full draft-content validation (used by create + update)
  *   - Absolute HTTPS unsubscribe URL helper (fail-closed in production)
  */
-import { sanitizeTemplateHtml, renderTransactionalTemplate } from "@/lib/transactional-templates";
+import {
+  sanitizeTemplateHtml,
+  renderTransactionalTemplate,
+  RenderedOutputTooLargeError,
+} from "@/lib/transactional-templates";
 import {
   MAX_SUBJECT_LENGTH,
   MAX_HTML_CONTENT_BYTES,
@@ -102,26 +106,62 @@ function escapeHtmlText(s: string): string {
  * `data-unsubscribe` marker. Any author-provided `data-unsubscribe` markers
  * are stripped from the author content BEFORE the system footer is appended.
  *
- * The `{{unsubscribe_url}}` variable is substituted per-recipient at render
- * time. The footer is added after sanitization of author content (so author
- * HTML cannot escape the footer's enclosure) and before final sanitization
- * (so the footer itself is also sanitized — defense-in-depth).
+ * Two modes:
+ *   - Resolved mode (`unsubscribeUrl` supplied — deep-audit M-BA-6): the
+ *     per-recipient URL is embedded directly (HTML-escaped). Used when the
+ *     footer is appended AFTER the final sanitization pass, where no further
+ *     `{{unsubscribe_url}}` substitution runs.
+ *   - Token mode (no URL): the `{{unsubscribe_url}}` variable is left in the
+ *     block for the per-recipient renderer to substitute (legacy
+ *     pre-render path, e.g. ensureUnsubscribeFooter).
  *
  * When a postal address is configured it is included in the footer (required
  * for marketing mail); when unset, the footer omits it and the process logs a
  * single structured warning (see warnIfPostalAddressMissing).
  */
-function buildHtmlUnsubscribeFooter(): string {
+function buildHtmlUnsubscribeFooter(unsubscribeUrl?: string | null): string {
   const postal = getMarketingPostalAddress();
   const postalLine = postal
     ? `\n  <p>Our mailing address: ${escapeHtmlText(postal)}</p>`
     : "";
+  const href = unsubscribeUrl
+    ? escapeHtmlText(unsubscribeUrl)
+    : "{{unsubscribe_url}}";
   return `
 <div style="margin-top:32px;padding-top:16px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;text-align:center;" data-unsubscribe="system">
   <p>You received this email because you subscribed to our marketing emails.</p>${postalLine}
-  <p><a href="{{unsubscribe_url}}" style="color:#6b7280;">Unsubscribe</a></p>
+  <p><a href="${href}" style="color:#6b7280;" rel="noopener noreferrer">Unsubscribe</a></p>
 </div>
 `;
+}
+
+/**
+ * deep-audit M-BA-6 — append the SYSTEM-CONTROLLED footer at TOP LEVEL,
+ * AFTER the final sanitization pass.
+ *
+ * Previously the footer was appended to the raw author HTML BEFORE the final
+ * sanitize pass, so an author `<div style="display:none">` (unclosed container)
+ * swallowed every node after it — the sanitizer nested the footer INSIDE the
+ * hidden container and the compliance footer (unsubscribe link + postal
+ * address) was hidden by the author's CSS.
+ *
+ * Appending after the final sanitize pass is structurally safe: the
+ * sanitized author markup is well-formed (every open tag is closed), so a
+ * top-level append (or an insert before a top-level `</body>`) can never
+ * land inside an author container. The footer itself is system-generated
+ * with escaped values, so it needs no further sanitization.
+ */
+function appendSystemFooterTopLevel(
+  html: string,
+  unsubscribeUrl: string | null | undefined,
+): string {
+  const footer = buildHtmlUnsubscribeFooter(unsubscribeUrl);
+  // Insert before </body> when present (still top level in well-formed
+  // markup), otherwise append at the end — never nested inside a container.
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${footer}</body>`);
+  }
+  return html + footer;
 }
 
 function buildTextUnsubscribeFooter(): string {
@@ -305,6 +345,13 @@ function stripAuthorUnsubscribeMarkers(html: string): string {
  * ALWAYS strips any author-provided `data-unsubscribe` markers, then appends
  * the canonical system footer. The author cannot remove compliance by
  * including a fake marker or by deleting the variable.
+ *
+ * NOTE (deep-audit M-BA-6): this is the LEGACY pre-render helper — it embeds
+ * the `{{unsubscribe_url}}` token for a later render pass. The production
+ * broadcast render path (renderBroadcastContent) now appends the system
+ * footer AFTER the final sanitization pass via appendSystemFooterTopLevel,
+ * so an author container (e.g. an unclosed hidden div) can never nest/hide
+ * the footer.
  */
 export function ensureUnsubscribeFooter(html: string): string {
   warnIfPostalAddressMissing();
@@ -405,12 +452,19 @@ export interface RenderFailure {
 /**
  * Render broadcast content for a single recipient.
  *
- * Flow:
- *   1. Strip author-provided `data-unsubscribe` markers.
- *   2. Append the SYSTEM-CONTROLLED unsubscribe footer (always).
- *   3. Substitute per-recipient variables: {{contact_email}}, {{contact_name}}, {{unsubscribe_url}}.
- *   4. Final sanitization AFTER substitution (defense-in-depth against variables
- *      landing inside attributes — e.g. href="{{unsubscribe_url}}").
+ * Flow (deep-audit M-BA-6 — corrected order):
+ *   1. Strip author-provided `data-unsubscribe` markers (authors cannot
+ *      self-certify compliance).
+ *   2. Substitute per-recipient variables into the AUTHOR content:
+ *      {{contact_email}}, {{contact_name}}, {{unsubscribe_url}} (the author
+ *      may legitimately use these).
+ *   3. Final sanitization AFTER substitution (defense-in-depth against
+ *      variables landing inside attributes — e.g. href="{{unsubscribe_url}}").
+ *   4. Append the SYSTEM-CONTROLLED unsubscribe footer — AFTER the final
+ *      sanitize pass, at TOP LEVEL, with the per-recipient unsubscribe URL
+ *      already resolved. The footer can therefore NEVER be nested inside an
+ *      author container (e.g. a hidden `<div style="display:none">` used to
+ *      swallow it pre-sanitization) and cannot be removed by the author.
  *
  * Variable values are HTML-escaped by `renderTransactionalTemplate` before
  * substitution into HTML. No arbitrary code/expression evaluation.
@@ -418,11 +472,13 @@ export interface RenderFailure {
 export function renderBroadcastContent(input: RenderInput): RenderResult | RenderFailure {
   const { subject, htmlContent, textContent, contactId, contactEmail, contactName, unsubscribeUrl } = input;
 
-  // 1+2. Ensure system-controlled unsubscribe footer (strips author markers).
-  const htmlWithFooter = ensureUnsubscribeFooter(htmlContent);
+  // 1. Strip author-provided data-unsubscribe markers from the author HTML.
+  const strippedHtml = stripAuthorUnsubscribeMarkers(htmlContent);
+  // The TEXT footer is not HTML — CSS cannot hide it. It is appended before
+  // rendering so the per-recipient {{unsubscribe_url}} token is substituted.
   const textWithFooter = textContent ? ensureTextUnsubscribeFooter(textContent) : ensureTextUnsubscribeFooter("");
 
-  // 3. Substitute per-recipient variables.
+  // 2. Substitute per-recipient variables (author content only).
   // The existing flat-`{{var}}` grammar uses [A-Za-z][A-Za-z0-9_]* (no dots).
   // We use underscore-separated names: contact_email, contact_name, unsubscribe_url.
   const variables = ["contact_email", "contact_name", "unsubscribe_url"];
@@ -432,13 +488,23 @@ export function renderBroadcastContent(input: RenderInput): RenderResult | Rende
     unsubscribe_url: unsubscribeUrl,
   };
 
-  const rendered = renderTransactionalTemplate({
-    subject,
-    html: htmlWithFooter,
-    text: textWithFooter,
-    variables,
-    values,
-  });
+  let rendered;
+  try {
+    rendered = renderTransactionalTemplate({
+      subject,
+      html: strippedHtml,
+      text: textWithFooter,
+      variables,
+      values,
+    });
+  } catch (err) {
+    // deep-audit M-TCI-2 — the renderer bounds its output (2 MB); surface it
+    // as a structured RenderFailure instead of throwing through dispatch.
+    if (err instanceof RenderedOutputTooLargeError) {
+      return { ok: false, error: err.message };
+    }
+    throw err;
+  }
 
   if (!rendered.ok) {
     return {
@@ -447,8 +513,15 @@ export function renderBroadcastContent(input: RenderInput): RenderResult | Rende
     };
   }
 
-  // 4. Final sanitization AFTER substitution — defense-in-depth.
-  const finalHtml = sanitizeTemplateHtml(rendered.html);
+  // 3. Final sanitization AFTER substitution — defense-in-depth (author
+  //    content + substituted values only; see flow note above).
+  const sanitizedAuthorHtml = sanitizeTemplateHtml(rendered.html);
+
+  // 4. deep-audit M-BA-6 — append the system footer AFTER the final sanitize
+  //    pass, at TOP LEVEL, with the resolved unsubscribe URL. The sanitized
+  //    author markup is well-formed, so the footer can never end up nested
+  //    inside an author container (hidden or otherwise).
+  const finalHtml = appendSystemFooterTopLevel(sanitizedAuthorHtml, unsubscribeUrl);
 
   return {
     ok: true,

@@ -149,10 +149,16 @@ describe("sessionVersion semantics (source inspection of real files)", () => {
     expect(dataBlock, "auto-unlock data block must NOT set sessionVersion").not.toMatch(/sessionVersion/);
   });
 
-  it("ordinary logout does NOT increment sessionVersion", () => {
+  it("ordinary logout DOES revoke the session server-side (deep-audit L12 — corrected contract)", () => {
+    // CORRECTION (deep-audit L12): the old contract pinned "logout only
+    // clears the cookie" — which left a stolen/copied cookie server-valid
+    // for up to 7 days. The corrected contract: logout bumps sessionVersion
+    // so every outstanding JWT for the user fails the authoritative version
+    // check immediately.
     const src = read("src/app/api/auth/logout/route.ts");
-    expect(src).not.toMatch(/sessionVersion/);
-    expect(src).not.toMatch(/increment/);
+    expect(src).toMatch(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/);
+    const matches = src.match(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/g);
+    expect(matches?.length).toBe(1);
   });
 
   it("logout-all atomically increments sessionVersion exactly once", () => {

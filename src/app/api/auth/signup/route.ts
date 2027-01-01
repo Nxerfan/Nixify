@@ -9,6 +9,11 @@ import { preflightOtpSend } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
+import {
+  applySignupFlowCookie,
+  storeSignupFlow,
+  unusablePlaceholderHash,
+} from "@/lib/auth/signup-flow";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,32 +21,44 @@ export const dynamic = "force-dynamic";
 /**
  * POST /api/auth/signup — { email, password, fullName? }
  *
- * First-party signup state machine (corrected):
+ * First-party signup with SAFE CLAIMING (deep-audit H1 — pre-hijacking fix):
  *
  *   form (fullName, email, real password)
  *     → /api/auth/signup ONCE
- *     → create OR update UNVERIFIED user with the REAL password (+ fullName)
- *     → send signup OTP
- *     → /api/auth/verify-email marks the SAME user verified + establishes session
+ *     → user row created/kept UNVERIFIED with NO signup-submitted password
+ *       (fresh accounts get a per-row random unusable hash — login requires
+ *       emailVerified, so it can never be used)
+ *     → the submitted credentials are stored in a per-signup
+ *       SignupFlowCredential record keyed by the OTP requestId issued for
+ *       THIS signup, and an httpOnly `signup_flow` cookie is set on the
+ *       submitting browser
+ *     → /api/auth/verify-email consumes the signup OTP (proves inbox
+ *       control) and applies the flow credentials ONLY when the verify
+ *       request carries that cookie → marks verified + establishes session
  *     → success/dashboard
  *
- * There is NO second /signup call after OTP verification. The client never
- * stores a temporary password — the real password is submitted once and
- * persisted immediately (hashed).
+ * Why (threat model — OWASP account pre-hijacking):
+ *   - ATTACKER-FIRST: an attacker signs up victim@x with an attacker
+ *     password. Nothing attacker-controlled ever reaches User.passwordHash;
+ *     if the victim verifies (with or without a cookie), the attacker's
+ *     credentials are never applied.
+ *   - ATTACKER-SUPERSEDES: the victim signs up (T1), the attacker re-signs
+ *     up the same address (T2). T2 only stores a NEW per-signup record on
+ *     the attacker's browser — it cannot erase or replace the victim's T1
+ *     record. The victim's verification (their inbox + their browser)
+ *     applies THEIR credentials.
+ *   - Verification without the cookie is activation-only (the account is
+ *     verified; real credentials are set via the existing forgot-password
+ *     flow).
  *
  * Security invariants:
  *   - If the email belongs to an ALREADY VERIFIED user, respond UNIFORMLY
  *     with the same 201 the fresh-signup path returns (no enumeration).
  *     Never overwrite a verified account's password via /signup.
- *   - If the email belongs to an UNVERIFIED user, the password is rotated to
- *     the newly submitted real password (acceptable — the account is still
- *     unverified).
+ *   - An UNVERIFIED account's passwordHash / fullName are NEVER modified by
+ *     /signup (both first creation and re-signup).
  *   - The OTP contract (6 ASCII digits, 10-min TTL, max 5 attempts, HMAC,
  *     single-use, purpose="signup") is unchanged.
- *
- * `fullName` is persisted when supplied (on both new-user creation and
- * unverified re-signup). It does NOT set profileCompleted — that remains
- * the responsibility of the existing /api/profile/complete flow.
  */
 export async function POST(req: Request) {
   try {
@@ -76,39 +93,35 @@ export async function POST(req: Request) {
       return apiOk({ message: "Verification code sent. Check your inbox." }, 201);
     }
 
-    const passwordHash = await hashPassword(password);
-
-    // Build the data payload. `fullName` is persisted when supplied (on
-    // both new-user creation and unverified re-signup). `undefined` means
-    // the field was not sent — we do NOT null out an existing fullName on
-    // re-signup if the client omitted it (backward-compatible).
-    const userData: { passwordHash: string; fullName?: string } = { passwordHash };
-    if (fullName !== undefined) userData.fullName = fullName;
-
     let user: { id: number };
     if (existing && !existing.emailVerified) {
-      // Re-signup: rotate the password (and fullName if supplied) and keep
-      // the same id. The account remains unverified until OTP verification.
-      const updated = await db.user.update({
-        where: { id: existing.id },
-        data: userData,
-        select: { id: true },
-      });
-      user = updated;
+      // SAFE CLAIMING (deep-audit H1): a re-signup NEVER touches the live
+      // passwordHash/fullName of the existing (unverified) account. The new
+      // credentials live in a per-signup flow record and are applied only at
+      // verification, bound to the submitting browser's cookie.
+      user = existing;
     } else {
-      // New user: create with the REAL password hash (+ optional fullName).
-      // emailVerified starts false — OTP verification flips it.
+      // New user: create with a per-row RANDOM unusable hash — never the
+      // signup-submitted password (login is gated on emailVerified, so this
+      // placeholder cannot be used by anyone). emailVerified starts false —
+      // OTP verification flips it and applies the flow credentials.
       const created = await db.user.create({
-        data: { email, ...userData, emailVerified: false },
+        data: {
+          email,
+          passwordHash: await unusablePlaceholderHash(),
+          emailVerified: false,
+        },
         select: { id: true },
       });
       user = created;
     }
 
+    let requestId: string;
     try {
       // Phase 13: resolve locale for localized OTP email.
       const locale = await resolveRequestUserLocale({ request: req, userId: user.id });
-      await issueOtp({ email, purpose: "signup", userId: user.id, ip, locale, environment: null });
+      const issued = await issueOtp({ email, purpose: "signup", userId: user.id, ip, locale, environment: null });
+      requestId = issued.requestId;
     } catch (e: any) {
       if (e?.message === "rate_limited") {
         return apiError(
@@ -145,7 +158,23 @@ export async function POST(req: Request) {
       );
     }
 
-    return apiOk({ message: "Verification code sent. Check your inbox." }, 201);
+    // SAFE CLAIMING: persist this signup's submitted credentials keyed by
+    // the OTP requestId issued above, and bind the browser with the
+    // httpOnly flow cookie. Applied at verify-email only when the same
+    // browser presents the cookie AND a valid OTP is consumed.
+    const passwordHash = await hashPassword(password);
+    await storeSignupFlow({
+      requestId,
+      userId: user.id,
+      passwordHash,
+      fullName: fullName !== undefined ? fullName : undefined,
+    });
+
+    const res = apiOk({ message: "Verification code sent. Check your inbox." }, 201);
+    // SAFE CLAIMING: bind the submitting browser — httpOnly, SameSite=Lax,
+    // scoped to /api/auth, TTL = the apply window.
+    applySignupFlowCookie(res as unknown as import("next/server").NextResponse, requestId);
+    return res;
 
   } catch (err) {
     logger.error("auth_signup_failed", {

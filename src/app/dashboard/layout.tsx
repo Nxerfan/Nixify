@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { AmbientBackground } from "@/app/auth/components/AmbientBackground";
 import { CustomCursor } from "@/app/auth/components/CustomCursor";
 import { Toaster as SonnerToaster } from "@/components/ui/sonner";
+import { useLocale } from "@/lib/i18n/LocaleProvider";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 
@@ -20,6 +21,12 @@ const EASE = [0.22, 1, 0.36, 1] as const;
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // deep-audit L8 — logical (RTL-aware) drawer anchoring. In FA (RTL) the
+  // drawer anchors to the inline START (right side) and slides in from the
+  // start side (+300), matching where the hamburger is. In EN (LTR) the
+  // behavior is IDENTICAL to before: start-0 === left-0, slide from -300.
+  const { dir } = useLocale();
+  const drawerOffset = dir === "rtl" ? 300 : -300;
 
   return (
     <>
@@ -44,10 +51,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 onClick={() => setSidebarOpen(false)}
               />
               <motion.div
-                className="fixed left-0 top-0 z-50 h-full lg:hidden"
-                initial={{ x: -300 }}
+                className="fixed start-0 top-0 z-50 h-full lg:hidden"
+                initial={{ x: drawerOffset }}
                 animate={{ x: 0 }}
-                exit={{ x: -300 }}
+                exit={{ x: drawerOffset }}
                 transition={{ type: "spring", stiffness: 350, damping: 35 }}
               >
                 <Sidebar onNavigate={() => setSidebarOpen(false)} />

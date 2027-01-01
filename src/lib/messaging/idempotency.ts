@@ -19,6 +19,23 @@ import { createHash } from "crypto";
  * is part of the fingerprint — the same Idempotency-Key used with a dev key
  * and then a live key is a CONFLICT (409), never a silent cross-environment
  * replay of the dev message. Mirrors the events service fingerprint contract.
+ *
+ * deep-audit M-Messaging-5 — MAIL-CLASS + SOURCE SCOPING. The fingerprint
+ * previously hashed {to, slug, version, vars, environment} but NOT the
+ * mailClass (service vs marketing — materially different suppression,
+ * footer and RFC 8058 behavior) or the source (api_v1 vs dashboard_test).
+ * Two requests with the same key + recipient + template + variables but
+ * different mailClass produced the SAME fingerprint, so the second one was
+ * silently treated as a replay of the first — replaying a service-class send
+ * for a marketing send (or vice versa) without ever sending it.
+ *
+ * ONE-TIME FINGERPRINT MIGRATION: including mailClass/source changes the
+ * fingerprint for every NEW request. Existing stored fingerprints are then
+ * looked up with the new hash → all misses → the request is treated as a
+ * NEW send. That is the SAFE direction of a fingerprint migration: we never
+ * replay a stored send across a different mailClass/source, and a same-key
+ * mismatch still fails safe through the existing 409 conflict path. No
+ * stored data is rewritten.
  */
 export function canonicalizeRequest(input: {
   to: string;
@@ -26,6 +43,10 @@ export function canonicalizeRequest(input: {
   templateVersion?: number;
   variables: Record<string, unknown>;
   environment?: string | null;
+  /** Mail class — material to suppression/footer/RFC 8058 semantics (M-Messaging-5). */
+  mailClass?: string | null;
+  /** Request origin — "api_v1" | "dashboard_test" (M-Messaging-5). */
+  source?: string | null;
 }): string {
   const normalizedTo = (input.to || "").trim().toLowerCase();
   const slug = input.templateSlug;
@@ -41,6 +62,10 @@ export function canonicalizeRequest(input: {
     version,
     vars: sortedVars,
     environment: input.environment ?? null,
+    // deep-audit M-Messaging-5 — material fields that were missing from the
+    // fingerprint (see the migration note above).
+    mailClass: input.mailClass ?? null,
+    source: input.source ?? null,
   });
 }
 
@@ -56,6 +81,10 @@ export function computeRequestFingerprint(input: {
   templateVersion?: number;
   variables: Record<string, unknown>;
   environment?: string | null;
+  /** Mail class — material to suppression/footer/RFC 8058 semantics (M-Messaging-5). */
+  mailClass?: string | null;
+  /** Request origin — "api_v1" | "dashboard_test" (M-Messaging-5). */
+  source?: string | null;
 }): string {
   return createHash("sha256").update(canonicalizeRequest(input)).digest("hex");
 }

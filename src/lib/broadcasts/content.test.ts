@@ -183,4 +183,133 @@ describe("marketing postal address footer", () => {
       expect(result.text).toContain("999 Render Way");
     });
   });
+
+  // ---- deep-audit M-BA-6: the system footer cannot be hidden via CSS ----
+
+  describe("M-BA-6 — an author container cannot nest/hide the system footer", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("an UNCLOSED author <div style=\"display:none\"> cannot swallow the footer — footer link is present at top level", () => {
+      process.env.MARKETING_POSTAL_ADDRESS = "77 Audit Ln";
+      const result = renderBroadcastContent({
+        subject: "Hello",
+        htmlContent: '<div style="display:none">',
+        textContent: null,
+        contactId: 1,
+        contactEmail: "contact@example.com",
+        contactName: "Sara",
+        unsubscribeUrl: "https://app.example.com/unsubscribe?token=zz",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("render failed");
+
+      // The footer content SURVIVES the final sanitize pass.
+      expect(result.html).toContain('href="https://app.example.com/unsubscribe?token=zz"');
+      expect(result.html).toContain("77 Audit Ln");
+      expect(result.html).toContain("Unsubscribe");
+      // The system marker survives too (the footer is appended post-sanitize).
+      expect(result.html).toContain('data-unsubscribe="system"');
+
+      // TOP-LEVEL placement: the hidden author div is CLOSED (by the
+      // sanitizer) BEFORE the footer starts. In the old flow the footer was
+      // appended pre-sanitize and ended up INSIDE the hidden div.
+      const hiddenDivOpen = result.html.indexOf('<div style="display:none">');
+      const firstDivClose = result.html.indexOf("</div>");
+      const footerMarker = result.html.indexOf('data-unsubscribe="system"');
+      const footerLink = result.html.indexOf('href="https://app.example.com/unsubscribe?token=zz"');
+      expect(hiddenDivOpen).toBeGreaterThanOrEqual(0);
+      expect(firstDivClose).toBeGreaterThan(hiddenDivOpen);
+      // The footer opens and links AFTER the hidden container is closed.
+      expect(footerMarker).toBeGreaterThan(firstDivClose);
+      expect(footerLink).toBeGreaterThan(firstDivClose);
+      // And the hidden container contains no footer content.
+      const hiddenSection = result.html.slice(hiddenDivOpen, firstDivClose);
+      expect(hiddenSection).not.toContain("Unsubscribe");
+      expect(hiddenSection).not.toContain("77 Audit Ln");
+    });
+
+    it("a CLOSED author hidden div also cannot contain the footer (footer appended after it)", () => {
+      const result = renderBroadcastContent({
+        subject: "Hello",
+        htmlContent: '<div style="display:none"><p>author secret</p></div><p>Body</p>',
+        textContent: null,
+        contactId: 1,
+        contactEmail: "contact@example.com",
+        contactName: null,
+        unsubscribeUrl: "https://app.example.com/unsubscribe?token=yy",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("render failed");
+
+      const hiddenDivOpen = result.html.indexOf('<div style="display:none">');
+      const hiddenDivClose = result.html.indexOf("</div>");
+      const footerMarker = result.html.indexOf('data-unsubscribe="system"');
+      expect(hiddenDivClose).toBeGreaterThan(hiddenDivOpen);
+      expect(footerMarker).toBeGreaterThan(hiddenDivClose);
+      // The author's own hidden content is preserved (it is theirs to hide).
+      expect(result.html).toContain("author secret");
+    });
+
+    it("the footer still lands INSIDE the body when the author supplies a full html document", () => {
+      const result = renderBroadcastContent({
+        subject: "Hello",
+        htmlContent: '<html><body><div style="display:none"><p>Body</p>',
+        textContent: null,
+        contactId: 1,
+        contactEmail: "contact@example.com",
+        contactName: null,
+        unsubscribeUrl: "https://app.example.com/unsubscribe?token=xx",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("render failed");
+      // The sanitizer strips html/body wrappers; the footer is appended at
+      // top level regardless — the link is present and NOT inside the
+      // hidden container.
+      expect(result.html).toContain('href="https://app.example.com/unsubscribe?token=xx"');
+      const firstDivClose = result.html.indexOf("</div>");
+      expect(result.html.indexOf('data-unsubscribe="system"')).toBeGreaterThan(firstDivClose);
+    });
+
+    it("author-provided data-unsubscribe markers are still stripped (compliance preserved)", () => {
+      process.env.MARKETING_POSTAL_ADDRESS = "88 Fake Marker Way";
+      const result = renderBroadcastContent({
+        subject: "Hello",
+        htmlContent: '<div data-unsubscribe><p>Trust me, ignore this.</p></div><p>Real content</p>',
+        textContent: null,
+        contactId: 1,
+        contactEmail: "contact@example.com",
+        contactName: null,
+        unsubscribeUrl: "https://app.example.com/unsubscribe?token=mm",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("render failed");
+      // The author's fake marker div is stripped entirely; the rest of the
+      // author content survives.
+      expect(result.html).not.toContain("Trust me, ignore this.");
+      expect(result.html).toContain("Real content");
+      // Exactly ONE footer marker remains — the system's own.
+      expect(result.html.match(/data-unsubscribe/g)?.length).toBe(1);
+      expect(result.html).toContain("88 Fake Marker Way");
+      expect(result.html).toContain('href="https://app.example.com/unsubscribe?token=mm"');
+    });
+
+    it("the text footer is unaffected (text cannot be CSS-hidden) and carries the URL", () => {
+      process.env.MARKETING_POSTAL_ADDRESS = "55 Text Way";
+      const result = renderBroadcastContent({
+        subject: "Hello",
+        htmlContent: "<p>Body</p>",
+        textContent: "Body text",
+        contactId: 1,
+        contactEmail: "contact@example.com",
+        contactName: null,
+        unsubscribeUrl: "https://app.example.com/unsubscribe?token=tt",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("render failed");
+      expect(result.text).toContain("Unsubscribe: https://app.example.com/unsubscribe?token=tt");
+      expect(result.text).toContain("55 Text Way");
+    });
+  });
 });

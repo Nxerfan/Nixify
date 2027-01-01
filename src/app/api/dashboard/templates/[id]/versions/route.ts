@@ -2,15 +2,20 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
-import { listVersions } from "@/lib/transactional-templates";
+import {
+  listVersions,
+  TEMPLATE_VERSIONS_MAX_PAGE,
+} from "@/lib/transactional-templates";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * GET /api/dashboard/templates/:id/versions
+ * GET /api/dashboard/templates/:id/versions?page=N
  *
- * List all immutable versions of a template (newest first).
+ * List a template's immutable versions, newest first, ONE PAGE at a time
+ * (page size 20, page 1..50 — deep-audit M-Messaging-7; previously this
+ * returned the ENTIRE version history in one unbounded response).
  * Tenant-scoped: returns 404 if the template is not owned.
  */
 export async function GET(
@@ -42,8 +47,27 @@ export async function GET(
     );
   }
 
-  const versions = await listVersions(user.id, id);
-  if (versions === null) {
+  // deep-audit M-Messaging-7 — ?page= is validated (integer 1..50).
+  const pageParam = new URL(req.url).searchParams.get("page");
+  let page = 1;
+  if (pageParam !== null) {
+    const parsed = Number(pageParam);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > TEMPLATE_VERSIONS_MAX_PAGE) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "validation_failed",
+            message: `page must be an integer between 1 and ${TEMPLATE_VERSIONS_MAX_PAGE}.`,
+          },
+        },
+        { status: 400 },
+      );
+    }
+    page = parsed;
+  }
+
+  const result = await listVersions(user.id, id, { page });
+  if (result === null) {
     return NextResponse.json(
       { error: { code: "template_not_found", message: "Template not found." } },
       { status: 404 },
@@ -51,11 +75,15 @@ export async function GET(
   }
 
   return NextResponse.json({
-    versions: versions.map((v) => ({
+    versions: result.versions.map((v) => ({
       version: v.version,
       subject: v.subject,
       variables: v.variables,
       created_at: v.createdAt.toISOString(),
     })),
+    // deep-audit M-Messaging-7 — pagination metadata.
+    total: result.total,
+    page: result.page,
+    page_size: result.pageSize,
   });
 }

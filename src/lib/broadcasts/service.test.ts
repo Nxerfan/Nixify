@@ -21,6 +21,7 @@ import {
   approveBroadcast,
   rejectBroadcast,
   listPendingReviews,
+  getBroadcastReviewDetail,
   BroadcastValidationError,
   IdempotencyConflictError,
 } from "@/lib/broadcasts/service";
@@ -471,6 +472,94 @@ describe.skipIf(!RUN)("Broadcast — DB integration", () => {
     const result = await rejectBroadcast(b.broadcastId, adminId, "Spam content");
     expect(result.rejected).toBe(true);
     expect(result.status).toBe(BROADCAST_STATUSES.REJECTED);
+  });
+
+  // ===== H11 (deep audit): admin review must SEE the campaign ============
+
+  it("H11: getBroadcastReviewDetail exposes the FULL content, sender, schedule, audience, owner and risk signals", async () => {
+    const emails = Array.from({ length: BROADCAST_REVIEW_THRESHOLD + 1 }, (_, i) => uniqueEmail(`h11-${i}`));
+    await db.contact.createMany({
+      data: emails.map((email) => ({ userId: userA, email, source: "api", attributes: {} })),
+      skipDuplicates: true,
+    });
+    const group = await createGroup(userA, { name: "H11 Group" });
+    const contactRows = await db.contact.findMany({ where: { userId: userA, email: { startsWith: "h11-" } }, select: { id: true } });
+    await db.contactGroupMembership.createMany({
+      data: contactRows.map((c) => ({ userId: userA, groupId: group.id, contactId: c.id })),
+      skipDuplicates: true,
+    });
+    // Positively opted-in audience — the eligibility count in the review
+    // payload reflects consent state (subscribed + not suppressed).
+    await db.contact.updateMany({
+      where: { userId: userA, email: { startsWith: "h11-" } },
+      data: { marketingStatus: "subscribed" },
+    });
+    const exactHtml = `<p>Buy now</p><a href=\"https://evil.example/redirect\">deal</a><a href=\"javascript:alert(1)\">click</a><a href=\"https://evil.example/redirect\">dup</a>`;
+    const exactText = "Buy now — plain text body";
+    const scheduled = new Date(Date.now() + 60 * 60 * 1000);
+    const b = await createBroadcast({
+      userId: userA, name: "H11 Campaign", subject: "H11 Subject",
+      htmlContent: exactHtml, textContent: exactText,
+      audienceType: AUDIENCE_TYPES.GROUP, targetGroupId: group.id,
+    });
+    await launchBroadcast(userA, b.broadcastId, {});
+    // launch (send-now) clears scheduledAt — set it after launch so the
+    // review detail carries a schedule to show the reviewer.
+    await db.broadcast.update({ where: { broadcastId: b.broadcastId }, data: { scheduledAt: scheduled } });
+
+    const detail = await getBroadcastReviewDetail(b.broadcastId);
+    expect(detail).not.toBeNull();
+    // FULL content — the EXACT strings the dispatch will send.
+    expect(detail!.htmlContent).toBe(exactHtml);
+    expect(detail!.textContent).toBe(exactText);
+    expect(detail!.subject).toBe("H11 Subject");
+    expect(detail!.htmlLength).toBe(exactHtml.length);
+    expect(detail!.textLength).toBe(exactText.length);
+    // Link inventory: de-duplicated, mailto/# skipped, scheme visible.
+    expect(detail!.links).toContain("https://evil.example/redirect");
+    expect(detail!.links).toContain("javascript:alert(1)");
+    expect(detail!.links.filter((l) => l === "https://evil.example/redirect").length).toBe(1);
+    expect(detail!.linkCount).toBe(2);
+    // Sender + schedule + audience + owner.
+    expect(detail!.sender).toHaveProperty("transport");
+    expect(detail!.scheduledAt).toBe(scheduled.toISOString());
+    expect(detail!.audienceType).toBe(AUDIENCE_TYPES.GROUP);
+    expect(detail!.targetGroupName).toBe("H11 Group");
+    expect(detail!.ownerEmail).toBe((await db.user.findUnique({ where: { id: userA }, select: { email: true } }))!.email);
+    // Pending campaigns materialize PENDING recipient rows at launch — the
+    // reviewer sees both the materialized counts and the live audience.
+    expect(detail!.totalRecipients).toBe(BROADCAST_REVIEW_THRESHOLD + 1);
+    expect(detail!.pendingCount).toBe(BROADCAST_REVIEW_THRESHOLD + 1);
+    expect(detail!.audience.total).toBe(BROADCAST_REVIEW_THRESHOLD + 1);
+    expect(detail!.audience.eligible).toBe(BROADCAST_REVIEW_THRESHOLD + 1);
+    // Not disoriented: the review payload never carries credentials.
+    expect(JSON.stringify(detail)).not.toContain("test-password");
+  });
+
+  it("H11: listPendingReviews carries a bounded content preview + link count per pending campaign", async () => {
+    const emails = Array.from({ length: BROADCAST_REVIEW_THRESHOLD + 1 }, (_, i) => uniqueEmail(`h11l-${i}`));
+    await db.contact.createMany({ data: emails.map((email) => ({ userId: userB, email, source: "api", attributes: {} })) });
+    const longText = Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
+    const b = await createBroadcast({
+      userId: userB, name: "H11 List", subject: "S",
+      htmlContent: `<p>${longText}</p><a href=\"https://one.example/a\">a</a><a href=\"https://two.example/b\">b</a>`,
+      textContent: longText,
+      audienceType: AUDIENCE_TYPES.ALL_CONTACTS,
+    });
+    await launchBroadcast(userB, b.broadcastId, {});
+
+    const list = await listPendingReviews({ page: 1, pageSize: 50 });
+    const item = list.broadcasts.find((x) => x.broadcastId === b.broadcastId);
+    expect(item).toBeDefined();
+    // The OLD list exposed only name/subject/audience/counts.
+    expect(item!.contentPreview).toBeTruthy();
+    expect(item!.contentPreview!.length).toBeLessThanOrEqual(280);
+    expect(item!.contentPreview).toContain("word0");
+    expect(item!.linkCount).toBe(2);
+  });
+
+  it("H11: review detail for an unknown broadcastId → null (route maps to 404)", async () => {
+    expect(await getBroadcastReviewDetail("no-such-broadcast-id")).toBeNull();
   });
 
   it("admin ID is never treated as tenant User: admin cannot read broadcast content via tenant APIs", async () => {

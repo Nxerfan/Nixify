@@ -307,5 +307,73 @@ describe("Entitlement Integration Tests", () => {
         await db.user.delete({ where: { id: u.id } });
       }
     });
+
+    it("H15: an EXPIRED paid plan resolves to FREE capacity — expired MAX cannot create webhook endpoints", async () => {
+      const email = `ent-h15-${Date.now()}@example.com`;
+      const u = await db.user.create({
+        data: {
+          email,
+          passwordHash: await hashPassword("testpass123"),
+          emailVerified: true,
+          plan: "MAX",
+          // Paid term ALREADY EXPIRED — effectively FREE (lazy-expiry semantics).
+          planExpiresAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+        },
+      });
+      try {
+        const { checkResourceCapacity, createResourceWithCapacity } = await import("@/lib/entitlements/resource-capacity");
+        const cap = await checkResourceCapacity(u.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+        // The capacity decision uses the EFFECTIVE plan — FREE (access=false
+        // for webhook endpoints), never the stale MAX row.
+        expect(cap.plan).toBe("FREE");
+        expect(cap.allowed).toBe(false);
+        expect(cap.reason).toBe("not_available_on_plan");
+        await expect(
+          createResourceWithCapacity(
+            u.id,
+            FEATURE_KEYS.WEBHOOK_ENDPOINTS,
+            (tx) =>
+              tx.webhookEndpoint.create({
+                data: {
+                  userId: u.id,
+                  url: "https://example.com/hook-expired",
+                  events: "otp.sent",
+                  secret: "h15-test-secret",
+                  isActive: true,
+                },
+              }),
+          ),
+        ).rejects.toMatchObject({ reason: "not_available_on_plan" });
+        // No resource was created.
+        expect(
+          await db.webhookEndpoint.count({ where: { userId: u.id } }),
+        ).toBe(0);
+      } finally {
+        await db.webhookEndpoint.deleteMany({ where: { userId: u.id } });
+        await db.user.delete({ where: { id: u.id } });
+      }
+    });
+
+    it("H15 control: an ACTIVE MAX user still has MAX capacity (expiry-aware resolution unchanged)", async () => {
+      const email = `ent-h15c-${Date.now()}@example.com`;
+      const u = await db.user.create({
+        data: {
+          email,
+          passwordHash: await hashPassword("testpass123"),
+          emailVerified: true,
+          plan: "MAX",
+          planExpiresAt: new Date(Date.now() + 200 * 24 * 60 * 60 * 1000),
+        },
+      });
+      try {
+        const { checkResourceCapacity } = await import("@/lib/entitlements/resource-capacity");
+        const cap = await checkResourceCapacity(u.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+        expect(cap.plan).toBe("MAX");
+        expect(cap.allowed).toBe(true);
+        expect(cap.quota).toBe(25);
+      } finally {
+        await db.user.delete({ where: { id: u.id } });
+      }
+    });
   });
 });

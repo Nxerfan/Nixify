@@ -1,3 +1,4 @@
+import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
 import { cookies } from "next/headers";
 import { db } from "@/lib/db";
 import { verifyPassword, hashPassword } from "@/lib/auth/password";
@@ -33,7 +34,7 @@ import { validateAdminPasswordStrength } from "@/lib/db/seed-guard";
 /** Cookie options shared by set + clear. */
 const ADMIN_COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production", // allow HTTP in dev for browser testing
+  secure: !isLocalDevelopmentRuntime(), // FAIL-CLOSED (M-Auth-2): Secure unless explicit dev/test runtime
   sameSite: "lax" as const,
   path: "/",
   maxAge: ADMIN_TTL,
@@ -68,6 +69,52 @@ export async function signInAdmin(
   const store = await cookies();
   store.set(ADMIN_COOKIE, token, ADMIN_COOKIE_OPTIONS);
   return true;
+}
+
+/**
+ * Runtime disable of legacy DEFAULT/PLACEHOLDER admins (deep-audit M-Auth-3).
+ *
+ * The seed no longer creates default-credential admins (fail-closed seed
+ * guard), but a legacy database can still contain one — e.g. a dev DB
+ * promoted to production, or a seed run before the guard existed. A
+ * placeholder admin (`admin@mailguard.local` / `admin1234`-style rows) in a
+ * PRODUCTION-like runtime is a standing public credential: this function
+ * replaces its password hash with a random unusable value (login for that
+ * account becomes impossible) and logs a loud, bounded diagnostic. The
+ * operator then sets a real ADMIN_EMAIL/ADMIN_PASSWORD and re-seeds (or
+ * creates a new admin) — listed as an owner action.
+ *
+ * Idempotent, best-effort (never throws), and safe to call on every startup.
+ */
+export async function disablePlaceholderAdminsIfPresent(): Promise<number> {
+  try {
+    const placeholderEmails = KNOWN_PLACEHOLDER_EMAILS;
+    let disabled = 0;
+    for (const email of placeholderEmails) {
+      const admin = await db.adminUser.findUnique({ where: { email } });
+      if (!admin) continue;
+      // Replace the hash with a random unusable one (hash of random bytes —
+      // bcrypt of 32 random bytes, never a guessable value). tokenVersion is
+      // bumped too: any outstanding admin sessions for the placeholder die.
+      const { randomBytes } = await import("crypto");
+      const { hashPassword } = await import("./password");
+      const unusable = await hashPassword(randomBytes(32).toString("hex"));
+      await db.adminUser.update({
+        where: { id: admin.id },
+        data: { passwordHash: unusable, tokenVersion: { increment: 1 } },
+      });
+      disabled += 1;
+    }
+    if (disabled > 0) {
+      console.error(
+        `[security] DISABLED ${disabled} placeholder admin account(s) (default credentials must never exist in production). Set ADMIN_EMAIL/ADMIN_PASSWORD to bootstrap a real admin.`,
+      );
+    }
+    return disabled;
+  } catch {
+    // Best-effort — never break startup.
+    return 0;
+  }
 }
 
 /** Clear the admin cookie. Does NOT increment tokenVersion (ordinary logout). */
@@ -143,6 +190,29 @@ const KNOWN_PLACEHOLDER_PASSWORDS: readonly string[] = [
  * Only the BOTH-absent state is a silent skip. Every partial config is treated
  * as a misconfiguration that must fail closed.
  */
+/**
+ * Password policy for admin credential changes (deep-audit L11). Returns
+ * null when acceptable, or a bounded diagnostic. Mirrors the bootstrap gate:
+ * min 12 chars, not a known placeholder/common password, at least two
+ * character classes, not equal to the (trimmed) email.
+ */
+export function rejectWeakAdminPassword(
+  password: string,
+  email?: string,
+): string | null {
+  const pw = password.trim();
+  if (pw.length < 12) return "too_short";
+  if (KNOWN_PLACEHOLDER_PASSWORDS.includes(pw)) return "placeholder_password";
+  const classes =
+    (/[a-z]/.test(pw) ? 1 : 0) +
+    (/[A-Z]/.test(pw) ? 1 : 0) +
+    (/\d/.test(pw) ? 1 : 0) +
+    (/[^A-Za-z0-9]/.test(pw) ? 1 : 0);
+  if (classes < 2) return "single_class";
+  if (email && pw.toLowerCase() === email.trim().toLowerCase()) return "derived_from_email";
+  return null;
+}
+
 function validateBootstrapConfig(email: string | undefined, password: string | undefined): string | null {
   // BOTH absent → bootstrap is intentionally not configured → silent skip.
   if (email === undefined && password === undefined) return "missing";
@@ -231,6 +301,11 @@ export async function updateAdminPassword(
   if (!admin) return false;
   const ok = await verifyPassword(currentPassword, admin.passwordHash);
   if (!ok) return false;
+  // L11 (deep audit): the admin password change previously accepted ANY
+  // string. Enforce the SAME policy bar as the bootstrap gate: length,
+  // common/placeholder denylist, and character-class requirements.
+  const reject = rejectWeakAdminPassword(newPassword);
+  if (reject) return false;
   const newHash = await hashPassword(newPassword);
   // ATOMIC: update passwordHash AND increment tokenVersion in the SAME
   // mutation. Old sessions become invalid (tokenVersion mismatch).

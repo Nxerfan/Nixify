@@ -42,6 +42,15 @@ model User {
   // (getUserPlan + getAuthenticatedUser) downgrades to FREE past this date —
   // guarded so a concurrent legitimate plan change is never clobbered.
   planExpiresAt DateTime?
+  // H16 (deep audit): plan grant/revoke AUDIT TRAIL. Paid plans are granted
+  // manually by the operator (Bank Melli confirm, or an explicit admin
+  // grant) — the acting AdminUser.id, the reason, and the change time are
+  // persisted ON the User row so every plan mutation is accountable.
+  // ON DELETE SET NULL keeps the audit values when an admin row is removed.
+  planChangedByAdminId Int?
+  planChangeReason     String?
+  planChangedAt        DateTime?
+  planChangedBy        AdminUser? @relation("AdminUserPlanChanges", fields: [planChangedByAdminId], references: [id], onDelete: SetNull)
 
   // ---- Account lock (§9) ----
   lockedReason String? // "brute_force" | "admin" | null
@@ -104,6 +113,13 @@ model User {
   // CHECK DSL — the migration enforces it).
   preferredLocale String?
 
+  // ---- Session idle timeout (deep-audit L12) ----
+  // Last time this user made an authenticated request (throttled write).
+  // Sessions whose owner has been idle longer than SESSION_IDLE_TIMEOUT_MS
+  // are rejected in getAuthenticatedUser. Null = never seen (legacy rows are
+  // treated as active until their next request).
+  lastActiveAt DateTime?
+
   // ---- Nullable-FK relations (onDelete: Cascade — explicitly deleted) ----
   // These models carry a nullable `userId` (NULL = legacy/system row that
   // must survive account deletion). ON DELETE CASCADE on a nullable FK is
@@ -116,6 +132,7 @@ model User {
   webhookEndpoints WebhookEndpoint[]
   requestLogs      RequestLog[]
   emailThemes      EmailTheme[]
+  signupFlowCredentials SignupFlowCredential[]
 
   // ---- Required-FK relations (onDelete: Cascade — owned by the user) ----
   // These models carry a NOT NULL `userId`. Account deletion MUST remove
@@ -316,6 +333,8 @@ model AdminUser {
   // the payment audit history.
   confirmedCardPayments CardPayment[] @relation("AdminUserConfirmedCardPayments")
   rejectedCardPayments  CardPayment[] @relation("AdminUserRejectedCardPayments")
+  // H16: plans granted/revoked by this admin (audit trail). ON DELETE SET NULL.
+  plansGranted User[] @relation("AdminUserPlanChanges")
 }
 
 /// OTP event log — the analytics data source. Every discrete OTP lifecycle
@@ -1259,6 +1278,9 @@ model EmailDelivery {
   id                            Int                  @id @default(autoincrement())
   deliveryId                    String               @unique @default(uuid())
   userId                        Int
+  // 'transactional' | 'broadcast' | 'otp' (CHECK-constrained; the 'otp'
+  // value records OTP sends in the delivery state machine — deep-audit
+  // M-DOTP-3).
   sourceType                    String
   sourceId                      String?
   emailMessageId                String?
@@ -1554,4 +1576,27 @@ model BankSmsReceipt {
   matchedPaymentId Int?
 
   @@index([seenAt])
+}
+
+// ─── Safe claiming: per-signup credential records (deep-audit H1) ────────────
+// Each signup stores the credentials IT submitted, keyed by the OTP requestId
+// issued for that signup. Applied at verify-email ONLY when the verify request
+// carries the signup_flow httpOnly cookie from the browser that submitted them
+// (see src/lib/auth/signup-flow.ts for the full threat model).
+model SignupFlowCredential {
+  id          Int       @id @default(autoincrement())
+  // The OTP requestId issued for the signup that submitted these credentials.
+  // Unique: one flow record per OTP issuance.
+  requestId   String    @unique
+  userId      Int
+  passwordHash String
+  fullName    String?
+  createdAt   DateTime  @default(now())
+  // Set when the record's credentials were applied at verification.
+  // Null = still applicable.
+  consumedAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
 }

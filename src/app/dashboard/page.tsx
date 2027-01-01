@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
 import { DashboardHeader } from "./components/DashboardHeader";
 import { StatsGrid } from "./components/StatsGrid";
 import { WidgetGrid } from "./components/WidgetGrid";
@@ -25,11 +26,20 @@ import { useTranslations } from "@/lib/i18n/LocaleProvider";
  */
 
 export default function DashboardV2Page() {
-  const { stats, activity, profile, loading } = useDashboardData();
+  // deep-audit M-DUI-4 — the hook's error + authExpired flags are consumed:
+  // a failed fetch renders a localized error banner with a Retry button
+  // (no more silent zeros), and a 401/403 redirects to /auth.
+  const { stats, activity, profile, loading, error, authExpired, refetch } = useDashboardData();
   const { enabledWidgets, availableWidgets, toggleWidget, reorderWidgets, loaded } = useWidgets();
   const [widgetLibOpen, setWidgetLibOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const t = useTranslations();
+  const router = useRouter();
+
+  // Session expired (401/403 on the dashboard endpoints) → re-authenticate.
+  useEffect(() => {
+    if (authExpired) router.push("/auth");
+  }, [authExpired, router]);
 
   // Cmd+K shortcut
   useEffect(() => {
@@ -51,6 +61,25 @@ export default function DashboardV2Page() {
         onAddWidget={() => setWidgetLibOpen(true)}
         onOpenPalette={() => setPaletteOpen(true)}
       />
+
+      {/* deep-audit M-DUI-4 — fetch failure banner with Retry (localized). */}
+      {error && (
+        <div
+          role="alert"
+          className="mt-4 flex flex-col items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/5 p-4 sm:flex-row sm:items-center"
+        >
+          <p className="text-sm text-red-600 dark:text-red-400">
+            {t("dashboard.overview.loadError")}
+          </p>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="rounded-lg border border-red-500/30 px-3 py-1.5 text-sm font-medium text-red-600 transition-colors hover:bg-red-500/10 dark:text-red-400"
+          >
+            {t("dashboard.overview.retry")}
+          </button>
+        </div>
+      )}
 
       {/* Getting Started card (only for users who haven't completed onboarding) */}
       <GettingStartedCard />
