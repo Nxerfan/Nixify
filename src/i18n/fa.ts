@@ -410,7 +410,7 @@ export const fa: Dict = {
       memberRemoved: "عضو حذف شد.",
       removeMemberFailed: "حذف عضو ممکن نشد.",
       alreadyRemoved: "این عضو قبلاً حذف شده بود.",
-      enterValidContactId: "شناسهٔ مخاطب معتبر وارد کنید.",
+      enterValidEmail: "یک آدرس ایمیل معتبر وارد کنید.",
       noChangesMade: "تغییری اعمال نشد.",
     },
     overview: {
@@ -594,9 +594,15 @@ export const fa: Dict = {
         "نام یا توضیحات گروه را به‌روزرسانی کنید. نام‌ها باید یکتا باقی بمانند.",
       addMemberDialogTitle: "افزودن مخاطب به گروه",
       addMemberDialogDescription:
-        "شناسه عددی یک مخاطب موجود را وارد کنید. افزودن idempotent است — موارد تکراری نادیده گرفته می‌شوند.",
+        "آدرس ایمیل یک مخاطب موجود را وارد کنید. افزودن idempotent است — موارد تکراری نادیده گرفته می‌شوند.",
       contactId: "شناسه مخاطب",
       contactIdHelp: "شناسه مخاطب را در صفحه مخاطبین پیدا کنید.",
+      // deep-audit M-DUI-6 — email member-add contract + localized remove
+      // aria-label (was a hardcoded English `Remove ${email}` template).
+      contactEmail: "ایمیل مخاطب",
+      contactEmailPlaceholder: "user@example.com",
+      contactEmailHelp: "مخاطبین در صفحهٔ مخاطبین مدیریت می‌شوند.",
+      removeMemberAria: "حذف {email}",
       addMember: "افزودن عضو",
       removeMemberTitle: "این عضو حذف شود؟",
       removeMemberMessage:
@@ -621,7 +627,7 @@ export const fa: Dict = {
       adding: "در حال افزودن...",
       noMembers: "هنوز عضوی وجود ندارد",
       noMembersDescription:
-        "یک مخاطب موجود را با شناسه آن اضافه کنید. شناسه مخاطبین را در صفحه مخاطبین پیدا کنید.",
+        "یک مخاطب موجود را با آدرس ایمیل آن اضافه کنید. مخاطبین در صفحهٔ مخاطبین مدیریت می‌شوند.",
       sourceManual: "دستی",
       sourceImport: "ورود",
       sourceApi: "API",

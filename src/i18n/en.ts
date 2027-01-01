@@ -404,7 +404,7 @@ export const en = {
       memberRemoved: "Member removed.",
       removeMemberFailed: "Could not remove the member.",
       alreadyRemoved: "That member was already removed.",
-      enterValidContactId: "Enter a valid contact ID.",
+      enterValidEmail: "Enter a valid email address.",
       noChangesMade: "No changes were made.",
     },
     overview: {
@@ -593,9 +593,15 @@ export const en = {
         "Update the group name or description. Names must remain unique.",
       addMemberDialogTitle: "Add Contact to Group",
       addMemberDialogDescription:
-        "Enter an existing contact's numeric ID. Adding is idempotent — duplicates are skipped.",
+        "Enter an existing contact's email address. Adding is idempotent — duplicates are skipped.",
       contactId: "Contact ID",
       contactIdHelp: "Find a contact's ID on the Contacts page.",
+      // deep-audit M-DUI-6 — email member-add contract + localized remove
+      // aria-label (was a hardcoded English `Remove ${email}` template).
+      contactEmail: "Contact email",
+      contactEmailPlaceholder: "user@example.com",
+      contactEmailHelp: "Contacts are managed on the Contacts page.",
+      removeMemberAria: "Remove {email}",
       addMember: "Add Member",
       removeMemberTitle: "Remove this member?",
       removeMemberMessage:
@@ -620,7 +626,7 @@ export const en = {
       adding: "Adding...",
       noMembers: "No members yet",
       noMembersDescription:
-        "Add an existing contact by its ID. You can find contact IDs on the Contacts page.",
+        "Add an existing contact by its email address. Contacts are managed on the Contacts page.",
       sourceManual: "Manual",
       sourceImport: "Import",
       sourceApi: "API",

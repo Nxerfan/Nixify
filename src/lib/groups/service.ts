@@ -194,6 +194,22 @@ export async function listMembers(
   };
 }
 
+// deep-audit M-DUI-6 — resolve a contact by EMAIL within the tenant.
+// The member-add UI accepts an email (raw numeric contact IDs are unusable);
+// the lookup is scoped by (userId, email) so another tenant's identical
+// email can NEVER be resolved (no cross-tenant leak).
+export async function getContactByEmail(
+  userId: number,
+  email: string,
+): Promise<{ id: number } | null> {
+  const normalized = email.trim().toLowerCase();
+  const contact = await db.contact.findFirst({
+    where: { userId, email: normalized },
+    select: { id: true },
+  });
+  return contact;
+}
+
 export async function addContactToGroup(
   userId: number,
   groupId: string,

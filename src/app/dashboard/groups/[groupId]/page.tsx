@@ -59,6 +59,10 @@ interface Pagination {
   totalPages: number;
 }
 
+// deep-audit M-DUI-6 — the member-add input accepts an EMAIL (a raw numeric
+// contact ID was unusable for humans and leaked internal row ids).
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const SOURCE_LABELS: Record<string, string> = {
   manual: "Manual",
   import: "Import",
@@ -172,11 +176,11 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
     if (!group) return;
     const trimmed = contactInput.trim();
     if (!trimmed) return;
-    const contactId = Number(trimmed);
-    if (!Number.isInteger(contactId) || contactId <= 0) {
-      toast.error(t("dashboard.toasts.enterValidContactId"), {
-        description: "Use the Contacts page to look up an ID by email.",
-      });
+    // deep-audit M-DUI-6 — POST {email}; the API resolves the contact by
+    // (userId, email) within the tenant (404 contact_not_found otherwise).
+    const email = trimmed.toLowerCase();
+    if (!EMAIL_RE.test(email)) {
+      toast.error(t("dashboard.toasts.enterValidEmail"));
       return;
     }
     setAdding(true);
@@ -184,7 +188,7 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
       const res = await fetch(`/api/dashboard/groups/${groupId}/members`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contactId }),
+        body: JSON.stringify({ email }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -371,7 +375,7 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
               </div>
               <h3 className="text-sm font-medium">{t("dashboard.common.noMembers")}</h3>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                Add an existing contact by its ID. You can find contact IDs on the Contacts page.
+                {t("dashboard.groups.noMembersDescription")}
               </p>
               <Button
                 size="sm"
@@ -421,7 +425,9 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
                           size="sm"
                           className="h-8 w-8 p-0 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/20"
                           onClick={() => setRemoveId(m.contact_id)}
-                          aria-label={`Remove ${m.contact_email}`}
+                          // deep-audit M-DUI-6 — localized aria-label (was a
+                          // hardcoded English template literal).
+                          aria-label={t("dashboard.groups.removeMemberAria").replace("{email}", m.contact_email)}
                         >
                           <X className="h-4 w-4" />
                         </Button>
@@ -513,20 +519,22 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>{t("dashboard.common.addContactToGroup")}</DialogTitle>
+            <DialogTitle>{t("dashboard.groups.addMemberDialogTitle")}</DialogTitle>
             <DialogDescription>
-              Enter an existing contact&apos;s numeric ID. Adding is idempotent — duplicates are skipped.
+              {t("dashboard.groups.addMemberDialogDescription")}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-1.5">
-              <Label htmlFor="contact-id">{t("dashboard.common.contactId")}</Label>
+              <Label htmlFor="contact-email">{t("dashboard.groups.contactEmail")}</Label>
               <div className="relative">
                 <Mail className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  id="contact-id"
-                  inputMode="numeric"
-                  placeholder="e.g. 42"
+                  id="contact-email"
+                  type="email"
+                  inputMode="email"
+                  dir="ltr"
+                  placeholder={t("dashboard.groups.contactEmailPlaceholder")}
                   value={contactInput}
                   onChange={(e) => setContactInput(e.target.value)}
                   disabled={adding}
@@ -541,24 +549,22 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
                 />
               </div>
               <p className="text-xs text-muted-foreground">
-                Find a contact&apos;s ID on the{" "}
                 <Link href="/dashboard/contacts" className="text-emerald-600 hover:underline">
-                  Contacts page
+                  {t("dashboard.groups.contactEmailHelp")}
                 </Link>
-                .
               </p>
             </div>
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setAddOpen(false)} disabled={adding}>
-              Cancel
+              {t("dashboard.common.cancel")}
             </Button>
             <Button
               className="bg-emerald-600 text-white hover:bg-emerald-500"
               onClick={handleAddMember}
               disabled={adding || !contactInput.trim()}
             >
-              {adding ? "Adding..." : "Add Member"}
+              {adding ? t("dashboard.groups.adding") : t("dashboard.groups.addMember")}
             </Button>
           </DialogFooter>
         </DialogContent>

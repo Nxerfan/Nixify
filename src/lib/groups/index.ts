@@ -9,6 +9,7 @@ export {
   deleteGroup,
   listMembers,
   addContactToGroup,
+  getContactByEmail,
   bulkAddContactsToGroup,
   removeContactFromGroup,
   normalizeGroupName,

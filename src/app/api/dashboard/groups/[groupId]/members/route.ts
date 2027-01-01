@@ -7,20 +7,25 @@ import {
   listMembers,
   addContactToGroup,
   bulkAddContactsToGroup,
+  getContactByEmail,
   MAX_BULK_ADD,
 } from "@/lib/groups";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+// deep-audit M-DUI-6 — the member-add contract also accepts {email}: the
+// contact is resolved by (userId, email) WITHIN the tenant. {contactId} keeps
+// working (backward compatibility).
 const addSchema = z
   .object({
     contactId: z.number().int().positive().optional(),
     contactIds: z.array(z.number().int().positive()).max(MAX_BULK_ADD).optional(),
+    email: z.string().trim().toLowerCase().email({ message: "Enter a valid email address." }).max(254).optional(),
   })
   .refine(
-    (v) => v.contactId !== undefined || (v.contactIds !== undefined && v.contactIds.length > 0),
-    { message: "Provide contactId or a non-empty contactIds array." },
+    (v) => v.contactId !== undefined || (v.contactIds !== undefined && v.contactIds.length > 0) || v.email !== undefined,
+    { message: "Provide contactId, a non-empty contactIds array, or email." },
   );
 
 /**
@@ -112,6 +117,10 @@ export async function GET(
  * Body:
  *   { "contactId": 123 }                       — single add
  *   { "contactIds": [1, 2, 3, ...] }           — bulk add (max 100)
+ *   { "email": "user@example.com" }            — single add by EMAIL (M-DUI-6;
+ *                                               resolved within the tenant —
+ *                                               404 contact_not_found when no
+ *                                               such contact for this tenant)
  */
 export async function POST(
   req: NextRequest,
@@ -168,6 +177,25 @@ export async function POST(
       { error: { code: "group_not_found", message: "Group not found." } },
       { status: 404 },
     );
+  }
+
+  // Single add by EMAIL (deep-audit M-DUI-6) — resolve the contact within
+  // THIS tenant. An email that belongs to another tenant (or that does not
+  // exist) resolves to nothing: 404 contact_not_found, no cross-tenant leak.
+  if (body.email !== undefined) {
+    const contact = await getContactByEmail(user.id, body.email);
+    if (!contact) {
+      return NextResponse.json(
+        { error: { code: "contact_not_found", message: "No contact with this email in your account." } },
+        { status: 404 },
+      );
+    }
+    const r = await addContactToGroup(user.id, groupId, contact.id, "manual");
+    if (!r.added) {
+      // "Already a member" is an idempotent success for the API contract.
+      return NextResponse.json({ added: false, skipped: true });
+    }
+    return NextResponse.json({ added: true, skipped: false }, { status: 201 });
   }
 
   // Single add — returns {added: boolean}.
