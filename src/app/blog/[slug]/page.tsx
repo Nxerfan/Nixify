@@ -59,8 +59,13 @@ export default async function ArticlePage({ params }: PageProps) {
 
   // Real metrics from the DB (graceful fallback to 0 when DB unavailable).
   // Blocker 1: comment count is locale-scoped — EN and FA threads don't mix.
+  // deep-audit M-BI-1 — the count must use the APP locale (what the visitor
+  // sees and what CommentsSection lists), NOT article.locale: on a
+  // fallback-locale article (e.g. a fa visitor reading the EN edition) the
+  // old article.locale count showed the WRONG thread's total while the
+  // rendered list used the app locale — a count/list mismatch.
   const viewCount = await safeDb(() => getArticleViewCount(slug), 0);
-  const commentCount = await safeDb(() => getCommentCount(slug, article.locale), 0);
+  const commentCount = await safeDb(() => getCommentCount(slug, locale), 0);
 
   return (
     <article
