@@ -41,6 +41,13 @@ export async function POST(req: Request) {
         const locale = await resolveRequestUserLocale({ request: req, userId: user.id });
         await issueOtp({ email, purpose: "reset", userId: user.id, locale, environment: null });
       } catch (e: any) {
+        if (e?.message === "recipient_complained") {
+          // Uniform non-enumerating response: the address gets the same
+          // "if an account exists" shape (the complaint blocks delivery
+          // either way; the user cannot be told apart from a nonexistent
+          // account for enumeration safety).
+          return apiOk({ message: "If an account exists, a reset code has been sent." }, 200);
+        }
         // Rate limit / lockout / SMTP config: still return 200 to avoid leaking
         // state, but log a BOUNDED safe diagnostic. Internal branching may inspect
         // the thrown error to classify; the log output is sanitized.

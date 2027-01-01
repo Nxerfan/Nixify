@@ -139,6 +139,14 @@ function validateEvent(raw: unknown, index: number): ValidationOutcome {
     if (Number.isNaN(parsed.getTime())) {
       return { ok: false, error: "event.occurredAt is not a valid ISO 8601 date" };
     }
+    // STRICT-RECHECK ITEM 17 — reject FUTURE timestamps: a provider event
+    // cannot have occurred in the future. A small (+5 minute) skew is allowed
+    // for clock drift between the relay and the platform; anything beyond it
+    // is rejected (a forged future occurredAt would permanently block every
+    // later legitimate event via the never-regress ordering rule).
+    if (parsed.getTime() > Date.now() + 5 * 60 * 1000) {
+      return { ok: false, error: "event.occurredAt is in the future" };
+    }
     occurredAt = parsed;
   }
 

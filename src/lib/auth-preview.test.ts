@@ -81,6 +81,12 @@ vi.mock("@/lib/db", () => ({
         throw new Error("db.otpCode.create should NOT be called when transport fails");
       }),
     },
+    // STRICT-RECHECK ITEM 18 — issueOtp checks the complaint suppression
+    // before creating the OTP row; this suite resolves a real user (userId=1),
+    // so the lookup runs and needs the model in the mock.
+    suppressionEntry: {
+      findFirst: vi.fn(async () => null), // no active complaint
+    },
   },
 }));
 

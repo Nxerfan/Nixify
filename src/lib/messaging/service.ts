@@ -32,7 +32,7 @@ import {
 } from "@/lib/transactional-templates";
 import { normalizeEmail } from "@/lib/contacts";
 import { addContactEvent } from "@/lib/contacts";
-import { checkUsage } from "@/lib/entitlements/engine";
+import { checkUsage, refundUsage } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   hashIdempotencyKey,
@@ -43,6 +43,7 @@ import type { EmailProvider } from "./providers/provider";
 import { ProviderError } from "./providers/provider";
 import {
   createDelivery,
+  acquireDelivery,
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
   markDeliveryUnknown,
@@ -55,8 +56,11 @@ import { __getDeliverabilityTestFault } from "@/lib/deliverability/test-fault";
 import {
   appendMarketingSystemFooter,
   appendMarketingSystemTextFooter,
+  assertMarketingPostalAddress,
+  buildListUnsubscribeHeader,
 } from "@/lib/broadcasts/content";
-import { getActiveSuppressionByEmail, SUPPRESSION_REASONS } from "@/lib/consent/service";
+import { getActiveSuppressionByEmail,
+  getCrossTenantDeliverabilitySuppression, SUPPRESSION_REASONS } from "@/lib/consent/service";
 
 // ---- Types ----------------------------------------------------------------
 
@@ -95,6 +99,14 @@ export interface SendRequest {
    * marketing footer. Ignored for service-class sends.
    */
   marketingUnsubscribeUrl?: string | null;
+  /**
+   * STRICT-RECHECK ITEM 19 — the per-contact JWE unsubscribe token. When set
+   * on a marketing-class send, the message carries RFC 8058 one-click headers
+   * (List-Unsubscribe: <https://…/api/unsubscribe/one-click?token=…> +
+   * List-Unsubscribe-Post: List-Unsubscribe=One-Click) exactly like broadcast
+   * dispatch does.
+   */
+  marketingUnsubscribeToken?: string | null;
 }
 
 export interface SendResult {
@@ -158,6 +170,59 @@ export class MessagingQuotaError extends Error {
  */
 export const PENDING_TAKEOVER_MS = 10 * 60 * 1000; // 10 minutes
 
+/**
+ * STRICT-RECHECK ITEM 22 — the absolute cap on provider send attempts for a
+ * single idempotent message row (first attempt + bounded re-attempts). The
+ * automation welcome job's job-level retries drive retries into this cap;
+ * once the cap is reached the row replays its terminal failure forever and
+ * the JOB-side retry stops re-sending (bounded, no infinite loop).
+ */
+export const MAX_SEND_ATTEMPTS = 5;
+
+/**
+ * STRICT-RECHECK ITEM 22 — error codes persisted on a FAILED EmailMessage row
+ * that are eligible for a bounded re-attempt. These are exactly the
+ * "provably not sent" failures (see ProviderError.retryable): the SMTP
+ * provider maps them to the dedicated persisted code "provider_retryable"
+ * (connection never established / envelope or message explicitly refused) or
+ * a 4xx soft bounce (bounce_soft). Ambiguous failures (provider_error:
+ * mid-session socket death), hard bounces, provider rejections,
+ * configuration_error terminal outcomes and persistence_error (mail may have
+ * been delivered) are NEVER re-attempted.
+ */
+export const REATTEMPTABLE_ERROR_CODES = new Set([
+  "provider_retryable",
+  "bounce_soft",
+]);
+
+/** Row-level predicate for the re-attempt eligibility above. */
+function isReattemptableFailure(row: { status: string; errorCode: string | null; attempts: number }): boolean {
+  return (
+    row.status === "failed" &&
+    row.errorCode !== null &&
+    REATTEMPTABLE_ERROR_CODES.has(row.errorCode) &&
+    row.attempts < MAX_SEND_ATTEMPTS
+  );
+}
+
+/**
+ * STRICT-RECHECK ITEM 22 — atomically re-claim a provably-not-sent FAILED row
+ * for a new attempt (single-flight). The CAS (failed -> pending, attempts+1)
+ * means exactly ONE concurrent retryer proceeds to a real re-send; every
+ * loser falls back to replaying the canonical row state. The re-attempt runs
+ * on the SAME row identity — same message_id, same idempotency key — so the
+ * client still gets exactly one logical message.
+ */
+async function tryReclaimFailedRow(
+  rowId: number,
+): Promise<boolean> {
+  // NOTE: the literal codes below MUST stay in sync with
+  // REATTEMPTABLE_ERROR_CODES — guarded by the unit test
+  // "REATTEMPTABLE_ERROR_CODES matches the re-claim SQL contract".
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft') AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
+  return updated === 1;
+}
+
 /** Is a pending EmailMessage row older than the takeover window? */
 function isStalePending(row: { status: string; updatedAt: Date }): boolean {
   return (
@@ -179,8 +244,12 @@ function isStalePending(row: { status: string; updatedAt: Date }): boolean {
  * pending / is fresh again).
  */
 async function tryAdoptPendingRow(rowId: number): Promise<boolean> {
+  // STRICT-RECHECK ITEM 22 — adoption is a re-attempt: it consumes one of the
+  // MAX_SEND_ATTEMPTS slots and is refused once the cap is exhausted (the row
+  // then replays its pending state — operator intervention, never an
+  // unbounded auto-retry loop).
   const cutoff = new Date(Date.now() - PENDING_TAKEOVER_MS);
-  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'pending' AND "updatedAt" < ${cutoff}`;
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW(), "attempts" = "attempts" + 1 WHERE "id" = ${rowId} AND "status" = 'pending' AND "updatedAt" < ${cutoff} AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
   return updated === 1;
 }
 
@@ -189,6 +258,8 @@ type EmailMessageRow = {
   id: number;
   messageId: string;
   status: string;
+  errorCode: string | null;
+  attempts: number;
   updatedAt: Date;
 };
 
@@ -227,10 +298,34 @@ export async function sendTransactionalEmail(
       if (existing.requestFingerprint !== requestFingerprint) {
         throw new IdempotencyConflictError();
       }
+      // STRICT-RECHECK ITEM 21 — provably-not-sent FAILED rows are
+      // re-attemptable (bounded, single-flight). A retry after a transient
+      // failure — e.g. the automation welcome job's job-level retry — used
+      // to land in the replay branch below and silently return the FAILED
+      // outcome, so the welcome email was NEVER genuinely re-sent. Now the
+      // row is re-claimed (failed → pending, attempts+1, CAS) and the send
+      // really runs again on the same message identity. Environment stays in
+      // scope: the fingerprint (checked above) includes the environment, so
+      // a re-attempt can never cross the dev/live boundary.
+      if (isReattemptableFailure(existing)) {
+        if (await tryReclaimFailedRow(existing.id)) {
+          adoptedRow = existing;
+        } else {
+          // Another retryer won the re-claim CAS — replay the canonical state.
+          const fresh = await db.emailMessage.findUnique({
+            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+          });
+          return {
+            messageId: (fresh ?? existing).messageId,
+            status: ((fresh ?? existing).status) as SendResult["status"],
+            replay: true,
+            created: false,
+          };
+        }
+      } else if (existing.status === "pending" && isStalePending(existing)) {
       // Stale pending claim → bounded takeover: ADOPT the row and fall
       // through to the normal send pipeline (template resolution, validation,
       // suppression, provider call) on the SAME message identity.
-      if (existing.status === "pending" && isStalePending(existing)) {
         if (await tryAdoptPendingRow(existing.id)) {
           adoptedRow = existing;
         } else {
@@ -309,6 +404,22 @@ export async function sendTransactionalEmail(
       );
     }
   }
+  // STRICT-RECHECK ITEM 18 — shared-From / sending-domain risk: the platform
+  // sends from one shared domain, so MARKETING mail is also blocked when ANY
+  // tenant recorded an active hard_bounce/complaint for this address (the
+  // recipient already demonstrated the mail is unwanted or undeliverable —
+  // sending more from the shared domain burns everyone's reputation).
+  // Service-class (transactional) mail keeps its documented exemption here
+  // except for complaints, which are enforced at the OTP path as well.
+  if (mailClass === "marketing") {
+    const crossTenant = await getCrossTenantDeliverabilitySuppression(toEmail);
+    if (crossTenant && !(suppression.active && suppression.reason === crossTenant)) {
+      throw new MessagingValidationError(
+        "recipient_suppressed",
+        "This recipient is suppressed and cannot receive this email.",
+      );
+    }
+  }
 
   // ---- 4. Variable validation (scalar only — reuse Phase 3 helper) -------
   const valuesResult = validateVariableValues(req.variables);
@@ -345,6 +456,10 @@ export async function sendTransactionalEmail(
   // plus a per-recipient unsubscribe link (when the caller supplied one) —
   // independent of what the template author included.
   if (mailClass === "marketing") {
+    // STRICT-RECHECK ITEM 19 — fail-closed: without a configured physical
+    // postal address, marketing mail is REFUSED (never sent without the
+    // CAN-SPAM §5(d) footer).
+    assertMarketingPostalAddress();
     finalHtml = appendMarketingSystemFooter(finalHtml, {
       unsubscribeUrl: req.marketingUnsubscribeUrl ?? null,
     });
@@ -390,6 +505,9 @@ export async function sendTransactionalEmail(
           requestId: req.requestId ?? null,
           idempotencyKeyHash,
           requestFingerprint,
+          // STRICT-RECHECK ITEM 22 — attempt #1 starts now (bounded by
+          // MAX_SEND_ATTEMPTS on re-claims/adoption).
+          attempts: 1,
         },
       });
     } catch (e: any) {
@@ -405,7 +523,12 @@ export async function sendTransactionalEmail(
           if (existing.requestFingerprint !== requestFingerprint) {
             throw new IdempotencyConflictError();
           }
-          if (existing.status === "pending" && isStalePending(existing) && await tryAdoptPendingRow(existing.id)) {
+          // STRICT-RECHECK ITEM 21 — provably-not-sent failed rows can be
+          // re-claimed here too (a concurrent duplicate raced the insert and
+          // the winner already failed transiently).
+          if (isReattemptableFailure(existing) && await tryReclaimFailedRow(existing.id)) {
+            messageRow = existing;
+          } else if (existing.status === "pending" && isStalePending(existing) && await tryAdoptPendingRow(existing.id)) {
             messageRow = existing;
           } else {
             return {
@@ -462,7 +585,13 @@ export async function sendTransactionalEmail(
   // sourceType="transactional" + emailMessageId correlation lets future
   // provider webhooks (when a webhook-capable provider is configured) resolve
   // the delivery row by (provider, providerMessageId). For SMTP, no webhooks.
-  const delivery = await createDelivery({
+  //
+  // STRICT-RECHECK ITEM 21/22 — a re-claimed (provably-not-sent FAILED) or
+  // adopted (stale pending) row re-enters this creation step on its genuine
+  // re-send: acquireDelivery() REUSES + RE-ARMS the existing delivery row
+  // (the DB's partial unique index allows only ONE row per
+  // (userId, emailMessageId)) instead of inserting a second one.
+  const delivery = await acquireDelivery({
     userId: req.userId,
     sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
     emailMessageId: messageRow.messageId,
@@ -474,21 +603,41 @@ export async function sendTransactionalEmail(
   // DB persistence failures are handled separately below.
   let providerResult;
   try {
+    // STRICT-RECHECK ITEM 19 — marketing-class sends carry RFC 8058 one-click
+    // List-Unsubscribe headers (exactly like broadcast dispatch).
+    const marketingHeaders: Record<string, string> | undefined =
+      mailClass === "marketing" && req.marketingUnsubscribeToken
+        ? {
+            "List-Unsubscribe": buildListUnsubscribeHeader(req.marketingUnsubscribeToken),
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+          }
+        : undefined;
     providerResult = await provider.send({
       to: toEmail,
       subject: rendered.subject,
       html: finalHtml,
       text: finalText,
+      ...(marketingHeaders ? { headers: marketingHeaders } : {}),
     });
   } catch (err) {
     // The provider threw BEFORE any acceptance. The email was not sent.
     let errorCode = "provider_error";
     let errorMessage = "Provider delivery failed.";
+    let refundQuotaUnit = false;
     if (err instanceof ProviderError) {
       errorCode = err.classification;
       errorMessage = err.classification === "configuration_error"
         ? "Email provider configuration error."
         : "Email provider delivery failed.";
+      // STRICT-RECHECK ITEM 22 — provably-not-sent provider failures get the
+      // dedicated re-attemptable code (bounded re-claim later) and refund
+      // the consumed MESSAGING_EMAILS unit. Soft bounces (4xx) are
+      // re-attemptable but NOT refunded — the recipient's server did real
+      // delivery work refusing them.
+      if (err.retryable === true && err.smtpBounceType !== "soft") {
+        errorCode = "provider_retryable";
+        refundQuotaUnit = true;
+      }
     }
     // Synchronous SMTP bounce (RFC 5321 5xx/4xx reject): record a real bounce
     // event on the delivery state machine. A hard (5xx) reject drives the
@@ -535,11 +684,27 @@ export async function sendTransactionalEmail(
         smtpBounceRecorded.bounceType === "hard"
           ? "Recipient mail server permanently rejected the message (hard bounce)."
           : "Recipient mail server temporarily rejected the message (soft bounce).";
+      // A server-side refusal (4xx/5xx) is a real delivery attempt — the
+      // consumed quota unit is NOT refunded.
+      refundQuotaUnit = false;
     }
     await db.emailMessage.update({
       where: { id: messageRow.id },
       data: { status: "failed", failedAt: new Date(), errorCode, errorMessage },
     });
+    // STRICT-RECHECK ITEM 22 — precise quota accounting: the attempt consumed
+    // one MESSAGING_EMAILS unit at step 9; a provably-not-sent failure gives
+    // it back. Best-effort: a refund failure is logged but never masks the
+    // send outcome (the unit stays consumed — the safe direction).
+    if (refundQuotaUnit) {
+      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      if (!refunded) {
+        console.error("[messaging] safe_error_code: quota_refund_failed", {
+          messageId: messageRow.messageId,
+          errorCode,
+        });
+      }
+    }
     return {
       messageId: messageRow.messageId,
       status: "failed",
@@ -621,6 +786,16 @@ export async function sendTransactionalEmail(
         errorMessage: "Provider rejected the message.",
       },
     });
+    // STRICT-RECHECK ITEM 22 — the provider explicitly refused the message:
+    // nothing was sent, so the consumed MESSAGING_EMAILS unit is refunded
+    // (best-effort; a failed refund is logged, never masks the outcome).
+    const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    if (!refunded) {
+      console.error("[messaging] safe_error_code: quota_refund_failed", {
+        messageId: messageRow.messageId,
+        errorCode: providerResult.responseClassification,
+      });
+    }
     return {
       messageId: messageRow.messageId,
       status: "rejected",

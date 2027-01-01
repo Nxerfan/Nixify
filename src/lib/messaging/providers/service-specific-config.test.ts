@@ -5,6 +5,9 @@
  * failure, DKIM atomicity, port validation, and OTP DB safety.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+// STRICT-RECHECK ITEM 23 — DKIM keys are parse-validated at config load now,
+// so tests that enable DKIM must use a REAL PEM (not a dummy string).
+import { testDkimPrivateKeyPem } from "./test-dkim-key";
 
 const SHARED_ENV: Record<string, string> = {
   SMTP_HOST: "smtp.shared.com",
@@ -15,7 +18,7 @@ const SHARED_ENV: Record<string, string> = {
   MAIL_REPLY_TO: "shared-reply@from.com",
   DKIM_DOMAIN: "from.com",
   DKIM_SELECTOR: "shared-selector",
-  DKIM_PRIVATE_KEY: "shared-key-data",
+  DKIM_PRIVATE_KEY: testDkimPrivateKeyPem(),
 };
 
 const OTP_ENV: Record<string, string> = {
@@ -27,7 +30,7 @@ const OTP_ENV: Record<string, string> = {
   OTP_MAIL_REPLY_TO: "otp-reply@from.com",
   OTP_DKIM_DOMAIN: "otp-from.com",
   OTP_DKIM_SELECTOR: "otp-selector",
-  OTP_DKIM_PRIVATE_KEY: "otp-key-data",
+  OTP_DKIM_PRIVATE_KEY: testDkimPrivateKeyPem(),
 };
 
 const TRANSACTIONAL_ENV: Record<string, string> = {
@@ -39,7 +42,7 @@ const TRANSACTIONAL_ENV: Record<string, string> = {
   TRANSACTIONAL_MAIL_REPLY_TO: "trans-reply@from.com",
   TRANSACTIONAL_DKIM_DOMAIN: "trans-from.com",
   TRANSACTIONAL_DKIM_SELECTOR: "trans-selector",
-  TRANSACTIONAL_DKIM_PRIVATE_KEY: "trans-key-data",
+  TRANSACTIONAL_DKIM_PRIVATE_KEY: testDkimPrivateKeyPem(),
 };
 
 const BROADCAST_ENV: Record<string, string> = {
@@ -51,7 +54,7 @@ const BROADCAST_ENV: Record<string, string> = {
   BROADCAST_MAIL_REPLY_TO: "broadcast-reply@from.com",
   BROADCAST_DKIM_DOMAIN: "bcast-from.com",
   BROADCAST_DKIM_SELECTOR: "broadcast-selector",
-  BROADCAST_DKIM_PRIVATE_KEY: "broadcast-key-data",
+  BROADCAST_DKIM_PRIVATE_KEY: testDkimPrivateKeyPem(),
 };
 
 const ENV_BACKUP: Record<string, string | undefined> = {};
@@ -126,7 +129,9 @@ describe("legacy compatibility — no service-specific vars", () => {
     expect(config.dkim).not.toBeNull();
     expect(config.dkim!.domainName).toBe("from.com");
     expect(config.dkim!.keySelector).toBe("shared-selector");
-    expect(config.dkim!.privateKey).toBe("shared-key-data");
+    // STRICT-RECHECK ITEM 23 — keys are parse-validated now, so the test env
+    // carries a REAL PEM (shared dummy strings no longer load).
+    expect(config.dkim!.privateKey).toBe(testDkimPrivateKeyPem());
   });
 });
 
@@ -165,7 +170,7 @@ describe("OTP isolation — service-specific overrides legacy", () => {
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const otpConfig = loadSmtpConfig("otp");
     expect(otpConfig.dkim!.domainName).toBe("otp-from.com");
-    expect(otpConfig.dkim!.privateKey).toBe("otp-key-data");
+    expect(otpConfig.dkim!.privateKey).toBe(testDkimPrivateKeyPem());
     // Transactional still uses shared DKIM
     const transConfig = loadSmtpConfig("transactional");
     expect(transConfig.dkim!.domainName).toBe("from.com");
@@ -480,30 +485,30 @@ describe("presence-based block activation (not truthiness)", () => {
 
 // ---- Blocker 2: legacy DKIM backward compatibility ------------------------
 
-describe("legacy shared DKIM backward compatibility (permissive)", () => {
-  it("only DKIM_DOMAIN set → no throw, dkim === null", async () => {
+describe("legacy shared DKIM — STRICT-RECHECK ITEM 23: atomic (fail-loud on partial config)", () => {
+  it("STRICT-RECHECK ITEM 23: only DKIM_DOMAIN set → THROWS (was silently unsigned)", async () => {
+    // CORRECTED TEST: the old assertion (dkim === null, no throw) was the
+    // fail-open DEFECT — a partially configured DKIM group silently shipped
+    // unsigned mail. The group is now atomic: partial → loud error.
     delete process.env.DKIM_SELECTOR;
     delete process.env.DKIM_PRIVATE_KEY;
     // DKIM_DOMAIN is already set in SHARED_ENV
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
-    const config = loadSmtpConfig("transactional");
-    expect(config.dkim).toBeNull();
+    expect(() => loadSmtpConfig("transactional")).toThrow(/Legacy DKIM configuration is partial/i);
   });
 
-  it("only DKIM_DOMAIN + DKIM_SELECTOR set (missing key) → no throw, dkim === null", async () => {
+  it("STRICT-RECHECK ITEM 23: only DKIM_DOMAIN + DKIM_SELECTOR set (missing key) → THROWS", async () => {
     delete process.env.DKIM_PRIVATE_KEY;
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
-    const config = loadSmtpConfig("transactional");
-    expect(config.dkim).toBeNull();
+    expect(() => loadSmtpConfig("transactional")).toThrow(/Legacy DKIM configuration is partial/i);
   });
 
-  it("only DKIM_PRIVATE_KEY set → no throw, dkim === null", async () => {
+  it("STRICT-RECHECK ITEM 23: only DKIM_PRIVATE_KEY set → THROWS", async () => {
     delete process.env.DKIM_DOMAIN;
     delete process.env.DKIM_SELECTOR;
     // DKIM_PRIVATE_KEY is already set
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
-    const config = loadSmtpConfig("transactional");
-    expect(config.dkim).toBeNull();
+    expect(() => loadSmtpConfig("transactional")).toThrow(/Legacy DKIM configuration is partial/i);
   });
 
   it("all three DKIM vars set → DKIM enabled (no throw)", async () => {
@@ -523,24 +528,43 @@ describe("legacy shared DKIM backward compatibility (permissive)", () => {
     expect(config.dkim).toBeNull();
   });
 
-  it("legacy DKIM with empty-string values → no throw, dkim === null (permissive)", async () => {
-    // Legacy DKIM is permissive: empty strings are treated as "not set"
-    // and produce null — NOT a fail-closed throw (unlike service-specific DKIM).
+  it("STRICT-RECHECK ITEM 23: legacy DKIM with empty-string values → THROWS (atomic group; was silently unsigned)", async () => {
+    // The OLD test asserted the permissive contract (empty strings treated as
+    // "not set" → dkim null, mail silently UNSIGNED). That WAS the fail-open
+    // defect: an operator who half-configured DKIM shipped unsigned mail with
+    // no error. Corrected: a defined-but-incomplete group fails LOUD.
     process.env.DKIM_DOMAIN = "";
     process.env.DKIM_SELECTOR = "";
     process.env.DKIM_PRIVATE_KEY = "";
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
-    const config = loadSmtpConfig("transactional");
-    expect(config.dkim).toBeNull();
+    expect(() => loadSmtpConfig("transactional")).toThrow(/Legacy DKIM configuration is partial/i);
   });
 
-  it("legacy DKIM with partial empty values (empty domain, valid selector/key) → no throw, dkim === null", async () => {
+  it("STRICT-RECHECK ITEM 23: legacy DKIM partially set (domain missing, valid selector/key) → THROWS (was silently unsigned)", async () => {
     process.env.DKIM_DOMAIN = "";
     process.env.DKIM_SELECTOR = "shared-selector";
-    process.env.DKIM_PRIVATE_KEY = "shared-key-data";
+    process.env.DKIM_PRIVATE_KEY = testDkimPrivateKeyPem();
+    const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
+    expect(() => loadSmtpConfig("transactional")).toThrow(/Legacy DKIM configuration is partial/i);
+  });
+
+  it("STRICT-RECHECK ITEM 23: legacy DKIM with an UNPARSEABLE private key → THROWS at config time (was discovered at first send)", async () => {
+    process.env.DKIM_DOMAIN = "from.com";
+    process.env.DKIM_SELECTOR = "shared-selector";
+    process.env.DKIM_PRIVATE_KEY = "not-a-real-pem-key";
+    const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
+    expect(() => loadSmtpConfig("transactional")).toThrow(/not a parseable private key/i);
+  });
+
+  it("STRICT-RECHECK ITEM 23: complete legacy DKIM (parseable PEM) → resolves with DKIM enabled", async () => {
+    process.env.DKIM_DOMAIN = "from.com";
+    process.env.DKIM_SELECTOR = "shared-selector";
+    process.env.DKIM_PRIVATE_KEY = testDkimPrivateKeyPem();
     const { loadSmtpConfig } = await import("@/lib/messaging/providers/service-types");
     const config = loadSmtpConfig("transactional");
-    expect(config.dkim).toBeNull();
+    expect(config.dkim).not.toBeNull();
+    expect(config.dkim!.domainName).toBe("from.com");
+    expect(config.dkim!.keySelector).toBe("shared-selector");
   });
 });
 
@@ -622,7 +646,7 @@ describe("service-specific DKIM empty-value validation (strict once activated)",
     expect(config.dkim).not.toBeNull();
     expect(config.dkim!.domainName).toBe("otp-from.com");
     expect(config.dkim!.keySelector).toBe("otp-selector");
-    expect(config.dkim!.privateKey).toBe("otp-key-data");
+    expect(config.dkim!.privateKey).toBe(testDkimPrivateKeyPem());
   });
 
   it("DKIM error message does NOT leak the private key value", async () => {

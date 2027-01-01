@@ -248,6 +248,58 @@ async function consumeQuota(
   });
 }
 
+// ─── Refund (give back a consumed unit) ────────────────────────────────────
+
+/**
+ * STRICT-RECHECK ITEMS 20 + 22 ("quota refund" / "OTP quota precise
+ * deduct-refund") — refund ONE consumed unit of a finite quota.
+ *
+ * Callers MUST invoke this exactly once per attempt whose unit was consumed
+ * by `checkUsage()` but which provably produced no email (the provider threw
+ * before acceptance, or the provider explicitly rejected the message).
+ * Refund is intentionally NOT issued for ambiguous outcomes (mid-session
+ * socket death — the mail may have been delivered) or for real delivery
+ * attempts that the recipient's server rejected (4xx/5xx bounces).
+ *
+ * Semantics:
+ *   - Atomic guarded decrement: `count = count - 1 WHERE count > 0` on the
+ *     CURRENT billing period row. It can never go negative and never
+ *     over-refund past what was actually consumed this period.
+ *   - No row for the period (nothing was ever consumed) → no-op, returns false.
+ *   - Rate-limit buckets are NOT refunded — even failed attempts are real
+ *     work and MUST count against abuse limits (documented choice).
+ *
+ * Best-effort contract: callers should log (structured, safe) when this
+ * returns false unexpectedly, but a refund failure must never mask the
+ * original send outcome — the caller's send result stands on its own.
+ */
+export async function refundUsage(
+  userId: number,
+  featureKey: string,
+): Promise<boolean> {
+  // No plan lookup is needed: the guarded decrement can only ever return a
+  // unit that was actually consumed this billing period (a feature whose
+  // quota is unlimited or never-gated has no finite-consumption row to match,
+  // so the update is a no-op returning false).
+  const { periodStart } = getBillingPeriod();
+  try {
+    const updated = await db.usageTracking.updateMany({
+      where: {
+        userId,
+        featureKey,
+        periodStart,
+        count: { gt: 0 },
+      },
+      data: { count: { decrement: 1 } },
+    });
+    return updated.count === 1;
+  } catch {
+    // DB error — the unit stays consumed (the safe direction for the
+    // platform; the alternative would be fabricating quota). Caller logs.
+    return false;
+  }
+}
+
 // ─── Peek (check without consuming) ────────────────────────────────────────
 
 /**

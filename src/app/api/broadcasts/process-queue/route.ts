@@ -31,15 +31,31 @@ export async function POST(req: NextRequest) {
     let processed = 0;
     let campaignsProcessed = 0;
     let campaignsCompleted = 0;
+    let campaignsFailed = 0;
 
     // Select due approved campaigns (deterministic, quota-pause-aware).
     const campaignIds = await selectDueBroadcastIds(10);
 
     for (const campaignId of campaignIds) {
-      const result = await processBroadcast(campaignId);
-      processed += result.processed;
-      campaignsProcessed++;
-      if (result.finalized) campaignsCompleted++;
+      // STRICT-RECHECK ITEM 20 — ERROR ISOLATION: one campaign's unexpected
+      // exception must NEVER abort the remaining campaigns for this tick
+      // (previously the loop threw out to the outer catch and every later
+      // campaign waited for the next cron invocation). Isolate per campaign:
+      // log a safe structured error (no raw exception text) and continue.
+      try {
+        const result = await processBroadcast(campaignId);
+        processed += result.processed;
+        campaignsProcessed++;
+        if (result.finalized) campaignsCompleted++;
+      } catch {
+        campaignsFailed++;
+        campaignsProcessed++;
+        logger.error("broadcast_campaign_processing_failed", {
+          component: "broadcast-queue",
+          route: "/api/broadcasts/process-queue",
+          campaignId,
+        });
+      }
     }
 
     return NextResponse.json({
@@ -47,6 +63,7 @@ export async function POST(req: NextRequest) {
       campaignsProcessed,
       recipientsProcessed: processed,
       campaignsCompleted,
+      campaignsFailed,
     });
   } catch (err) {
     logger.error("broadcast_queue_processing_failed", {

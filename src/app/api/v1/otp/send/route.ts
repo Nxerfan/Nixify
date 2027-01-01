@@ -193,6 +193,19 @@ export const POST = withApiKey(
             reset: Math.floor(Date.now() / 1000) + (retryAfter ?? 60),
           });
         }
+        if (msg === "recipient_complained") {
+          // STRICT-RECHECK ITEM 18 — a spam complaint blocks ALL mail to
+          // this address, including OTP. Transparent (not a 500): the
+          // recipient/tenant needs the honest reason.
+          return errorResponse(
+            ctx.requestId,
+            403,
+            "recipient_complained",
+            "This address has filed a spam complaint and cannot receive any mail, including OTPs.",
+            req,
+            ctx.apiKey.keyId,
+          );
+        }
         if (msg === "locked") {
           return errorResponse(
             ctx.requestId,

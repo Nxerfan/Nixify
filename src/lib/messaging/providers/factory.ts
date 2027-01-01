@@ -42,21 +42,22 @@ import type { EmailService } from "./service-types";
 
 const ALLOWED_PROVIDERS = new Set(["smtp"]);
 
-// Per-service cache: Map<service, EmailProvider>. Allows future
-// service-specific provider configuration without one service's cache
-// leaking to another.
-const providerCache = new Map<EmailService, EmailProvider>();
+// STRICT-RECHECK ITEM 23 — CACHE INVALIDATION. The cache was previously
+// keyed by service ONLY and checked BEFORE reading EMAIL_PROVIDER, so a
+// selector change kept serving the stale provider forever (the module doc
+// even CLAIMED "the provider NAME ... [is] resolved per-call"). Now the
+// cache key includes the selector VALUE: same selector → cached instance
+// reused; changed selector → a new provider is built and cached. Correct
+// without any test hook.
+const providerCache = new Map<string, EmailProvider>();
 
 /**
  * Returns the configured EmailProvider for the given service.
- * The same instance is reused per-service within a single process.
+ * The same instance is reused per (service, EMAIL_PROVIDER) within a process.
  *
  * Throws if `EMAIL_PROVIDER` is set to an unknown value — fail-closed.
  */
 export function getEmailProviderForService(service: EmailService): EmailProvider {
-  const cached = providerCache.get(service);
-  if (cached) return cached;
-
   // Read at call time — do NOT freeze at module load.
   const providerName = (process.env.EMAIL_PROVIDER ?? "smtp").toLowerCase();
 
@@ -65,6 +66,11 @@ export function getEmailProviderForService(service: EmailService): EmailProvider
       `Unknown EMAIL_PROVIDER='${providerName}'. Supported: smtp.`,
     );
   }
+
+  // Cache keyed by (service, selector) — see the cache invalidation note.
+  const cacheKey = `${service}|${providerName}`;
+  const cached = providerCache.get(cacheKey);
+  if (cached) return cached;
 
   let provider: EmailProvider;
   if (providerName === "smtp") {
@@ -76,7 +82,7 @@ export function getEmailProviderForService(service: EmailService): EmailProvider
     throw new Error(`Provider '${providerName}' is not implemented.`);
   }
 
-  providerCache.set(service, provider);
+  providerCache.set(cacheKey, provider);
   return provider;
 }
 

@@ -121,6 +121,30 @@ const NON_LIFTABLE_BY_RESUBSCRIBE: ReadonlySet<string> = new Set([
   SUPPRESSION_REASONS.COMPLAINT,
 ]);
 
+/**
+ * STRICT-RECHECK ITEM 18 — suppression reason PRECEDENCE. A stronger
+ * (provider-driven) suppression can never be downgraded to a weaker reason
+ * by a later event: an active `complaint`/`hard_bounce` entry stays intact
+ * when a weaker `unsubscribe`/`manual` suppression arrives for the same
+ * address. Upgrades ARE allowed (unsubscribe → hard_bounce, manual →
+ * complaint). Weaker events are recorded in the audit history of the
+ * caller's choice but do NOT weaken the active entry.
+ */
+export const SUPPRESSION_REASON_RANK: Readonly<Record<string, number>> = {
+  [SUPPRESSION_REASONS.COMPLAINT]: 4,
+  [SUPPRESSION_REASONS.HARD_BOUNCE]: 3,
+  [SUPPRESSION_REASONS.UNSUBSCRIBE]: 2,
+  [SUPPRESSION_REASONS.MANUAL]: 1,
+};
+
+/** True when an ACTIVE entry with reason `active` must survive an incoming
+ *  event with reason `incoming` (a downgrade or an equal-rank rewrite). */
+function isDowngradeBlocked(active: string, incoming: string): boolean {
+  const activeRank = SUPPRESSION_REASON_RANK[active] ?? 0;
+  const incomingRank = SUPPRESSION_REASON_RANK[incoming] ?? 0;
+  return activeRank > incomingRank;
+}
+
 const VALID_CONSENT_SOURCES: ReadonlySet<string> = new Set([
   CONSENT_SOURCES.DASHBOARD,
   CONSENT_SOURCES.API,
@@ -264,6 +288,13 @@ export interface SuppressResult {
   active: boolean;
   eventId: string | null;
   contactNotFound: boolean;
+  /**
+   * STRICT-RECHECK ITEM 18 — set when a weaker suppression was refused
+   * because a stronger reason is active (complaint / hard_bounce can never
+   * be downgraded to unsubscribe / manual). The retained reason is the
+   * ACTIVE entry's reason, unchanged.
+   */
+  strongerReasonRetained?: SuppressionReason;
 }
 
 export interface UnsuppressOptions {
@@ -283,10 +314,19 @@ export interface UnsuppressOptions {
 }
 
 export interface UnsuppressResult {
-  status: "applied" | "no_op" | "idempotent_replay" | "not_suppressed";
+  status:
+    | "applied"
+    | "no_op"
+    | "idempotent_replay"
+    | "not_suppressed"
+    /** Provider-driven suppression (complaint / hard_bounce) — refusing to
+     *  lift: the mailbox provider told us to stop sending. */
+    | "blocked_non_liftable";
   email: string;
   active: boolean;
   eventId: string | null;
+  /** The reason that blocked the lift (present on blocked_non_liftable). */
+  blockedReason?: SuppressionReason;
 }
 
 export type MarketingEligibility =
@@ -1058,6 +1098,33 @@ export async function suppressEmailInTx(
     where: { userId_email: { userId, email: normalized } },
     select: { id: true, active: true, reason: true, suppressionId: true },
   });
+  // STRICT-RECHECK ITEM 18 — reason precedence: an ACTIVE provider-driven
+  // suppression (complaint / hard_bounce) can NEVER be downgraded to a
+  // weaker reason (unsubscribe / manual). The weaker event is a NO-OP —
+  // the stronger entry stays active with its original reason.
+  if (currentEntry && currentEntry.active && isDowngradeBlocked(currentEntry.reason, reason)) {
+    if (idempotencyKeyHash) {
+      await persistIdempotencyOutcome(tx, {
+        userId, operation: SUPPRESSION_OPERATIONS.SUPPRESS,
+        targetType: TARGET_TYPE_EMAIL,
+        targetKey: normalized,
+        idempotencyKeyHash,
+        requestFingerprint,
+        resultStatus: "no_op",
+        resultEventId: null,
+        resultSuppressionId: currentEntry.suppressionId,
+      });
+    }
+    return {
+      status: "no_op" as const,
+      suppressionId: currentEntry.suppressionId,
+      email: normalized,
+      active: true,
+      eventId: null,
+      contactNotFound: false,
+      strongerReasonRetained: currentEntry.reason as SuppressionReason,
+    };
+  }
   if (currentEntry && currentEntry.active && currentEntry.reason === reason) {
     if (idempotencyKeyHash) {
       await persistIdempotencyOutcome(tx, {
@@ -1339,6 +1406,31 @@ async function liftOnly(
         where: { userId_email: { userId, email: normalizedEmail } },
         select: { id: true, active: true, reason: true, suppressionId: true },
       });
+      // STRICT-RECHECK ITEM 18 — an ACTIVE provider-driven suppression
+      // (complaint / hard_bounce) can NEVER be lifted by an API/dashboard
+      // unsuppress call or a weaker event. The mailbox provider told us to
+      // stop sending; lifting requires explicit out-of-band admin action.
+      if (entry && entry.active && NON_LIFTABLE_BY_RESUBSCRIBE.has(entry.reason)) {
+        if (idempotencyKeyHash) {
+          await persistIdempotencyOutcome(tx, {
+            userId, operation: SUPPRESSION_OPERATIONS.UNSUPPRESS,
+            targetType: TARGET_TYPE_EMAIL,
+            targetKey: normalizedEmail,
+            idempotencyKeyHash,
+            requestFingerprint,
+            resultStatus: "not_suppressed",
+            resultEventId: null,
+            resultSuppressionId: entry.suppressionId,
+          });
+        }
+        return {
+          status: "blocked_non_liftable" as const,
+          email: normalizedEmail,
+          active: true,
+          eventId: null,
+          blockedReason: entry.reason as SuppressionReason,
+        };
+      }
       if (!entry || !entry.active) {
         // No active suppression — no_op (do NOT create a fake "lift" event).
         // Persist the no_op outcome to the durable idempotency table so a retry
@@ -1509,7 +1601,7 @@ export async function getMarketingEligibility(
 export async function getActiveSuppressionByEmail(
   userId: number,
   email: string,
-): Promise<{ active: boolean; reason: SuppressionReason | null }> {
+): Promise<{ active: boolean; reason: SuppressionReason | null; crossTenant?: boolean }> {
   const normalized = normalizeEmail(email);
   const entry = await db.suppressionEntry.findUnique({
     where: { userId_email: { userId, email: normalized } },
@@ -1519,6 +1611,46 @@ export async function getActiveSuppressionByEmail(
     return { active: false, reason: null };
   }
   return { active: true, reason: entry.reason as SuppressionReason };
+}
+
+/**
+ * STRICT-RECHECK ITEM 18 — shared-From / sending-domain-level risk.
+ *
+ * The platform sends every tenant's mail from the SAME shared SMTP
+ * configuration and sending domain. A recipient who hard-bounced or filed
+ * a spam complaint against ONE tenant is a deliverability risk for EVERY
+ * tenant: more mail to that address from the same domain means more
+ * bounces/complaints against the shared reputation (and legally, the
+ * complaint told the SENDER to stop).
+ *
+ * Returns the active cross-tenant complaint/hard_bounce reason when ANY
+ * tenant has one for this address (the strongest signal wins), or null.
+ * Marketing-class sends consult this in addition to the tenant's own
+ * suppression entry; per-tenant transactional (service-class) mail keeps
+ * its documented exemption EXCEPT for complaints, which block all mail.
+ */
+export async function getCrossTenantDeliverabilitySuppression(
+  email: string,
+): Promise<SuppressionReason | null> {
+  const normalized = normalizeEmail(email);
+  const entries = await db.suppressionEntry.findMany({
+    where: {
+      email: normalized,
+      active: true,
+      reason: { in: [SUPPRESSION_REASONS.HARD_BOUNCE, SUPPRESSION_REASONS.COMPLAINT] },
+    },
+    select: { reason: true },
+    take: 2,
+  });
+  if (entries.length === 0) return null;
+  // Strongest by rank (complaint outranks hard_bounce).
+  return entries.reduce(
+    (best, e) =>
+      (SUPPRESSION_REASON_RANK[e.reason] ?? 0) > (SUPPRESSION_REASON_RANK[best] ?? 0)
+        ? e.reason
+        : best,
+    entries[0].reason,
+  ) as SuppressionReason;
 }
 
 /**

@@ -106,7 +106,50 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
         : undefined;
       throw err;
     }
+    // STRICT-RECHECK ITEM 22 — PRECISE deduct-refund: the unit is now consumed.
+    // EVERY failure below that prevents the OTP email from being sent (rate
+    // limit, complaint, lockout, misconfigured SMTP, render error, transport
+    // throw) gives the unit back. The refund runs exactly once — on the single
+    // failure path out of the gated section — and never masks the original
+    // error. Rate-limit buckets are NOT refunded (failed attempts are real
+    // work and must count against abuse limits — documented choice).
+    try {
+      return await issueOtpAfterQuota(opts);
+    } catch (err) {
+      await refundOtpQuotaUnit(userId);
+      throw err;
+    }
   }
+  return issueOtpAfterQuota(opts);
+}
+
+/**
+ * STRICT-RECHECK ITEM 22 — best-effort refund of the consumed OTP_EMAILS unit.
+ * Never throws: a refund failure is logged (safe structured logging) and the
+ * original error/result stands (the unit stays consumed — the safe direction
+ * for the platform).
+ */
+async function refundOtpQuotaUnit(userId: number, requestId?: string): Promise<void> {
+  try {
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
+    const refunded = await refundUsage(userId, FK.OTP_EMAILS);
+    if (!refunded) {
+      console.error("[otp] safe_error_code: quota_refund_failed", {
+        requestId: requestId ?? null,
+      });
+    }
+  } catch {
+    console.error("[otp] safe_error_code: quota_refund_error", {
+      requestId: requestId ?? null,
+    });
+  }
+}
+
+/** The full issueOtp flow AFTER the quota unit was consumed (or exempted). */
+async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult> {
+  const { email, purpose, userId } = opts;
+
 
   // Rate limit before doing any work (skip if the caller already checked).
   if (!opts.skipEmailRateLimit) {
@@ -115,6 +158,24 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
       const err = new Error("rate_limited");
       (err as any).retryAfter = limit.retryAfterSeconds;
       throw err;
+    }
+  }
+
+  // STRICT-RECHECK ITEM 18 — a spam COMPLAINT blocks ALL mail to the
+  // address, including OTP (the recipient's mailbox provider explicitly told
+  // us to stop sending; ignoring that risks CAN-SPAM/anti-spam penalties).
+  //
+  // DOCUMENTED TRANSACTIONAL EXEMPTION: hard_bounce and unsubscribe do NOT
+  // block OTP — authentication mail is critical (password resets, login) and
+  // a marketing unsubscribe must never lock the user out of their account.
+  // Only the complaint signal (a legal stop) is enforced here.
+  if (userId) {
+    const complaint = await db.suppressionEntry.findFirst({
+      where: { userId, email, reason: "complaint", active: true },
+      select: { id: true },
+    });
+    if (complaint) {
+      throw new Error("recipient_complained");
     }
   }
 
@@ -222,6 +283,8 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
       detail: classifyOtpSendError(sendErr),
       userId: userId ?? null,
     });
+    // The consumed OTP_EMAILS unit is refunded by issueOtp's single refund
+    // point (STRICT-RECHECK ITEM 22) — no refund here to keep it exactly-once.
     throw sendErr;
   }
 

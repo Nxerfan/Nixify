@@ -1,3 +1,5 @@
+import { createPrivateKey } from "crypto";
+
 /**
  * Service-aware email provider architecture — canonical types + configuration.
  *
@@ -133,10 +135,13 @@ function loadServiceSpecificConfig(service: EmailService): SmtpAccountConfig {
  * This is the backward-compatible fallback when no service-specific block
  * is present.
  *
- * Legacy DKIM behavior (preserved from Phase 1):
- *   - all three DKIM vars set → DKIM enabled;
- *   - otherwise → DKIM disabled (null), NO throw.
- * This is intentionally permissive for backward compatibility.
+ * STRICT-RECHECK ITEM 23 — DKIM FAIL-LOUD (legacy partial config). The legacy
+ * DKIM group used to be permissive: a PARTIAL group (e.g. DKIM_DOMAIN +
+ * DKIM_PRIVATE_KEY set but DKIM_SELECTOR missing) silently disabled DKIM and
+ * shipped UNSIGNED mail — fail-open, a deliverability hole (receivers score
+ * unsigned mail, DMARC fails, spam folder). Now the group is atomic like the
+ * service-specific one: all three set → DKIM enabled (key parse-validated);
+ * ANY defined but incomplete → THROW; none defined → unsigned (optional).
  */
 function loadLegacyConfig(): SmtpAccountConfig {
   const host = required("SMTP_HOST");
@@ -147,7 +152,6 @@ function loadLegacyConfig(): SmtpAccountConfig {
   const from = required("SMTP_FROM");
   const replyTo = process.env.MAIL_REPLY_TO || user || from;
 
-  // Legacy DKIM: permissive — partial config is silently ignored (null).
   const dkimDomain = process.env.DKIM_DOMAIN;
   const dkimSelector = process.env.DKIM_SELECTOR;
   const dkimRawKey = process.env.DKIM_PRIVATE_KEY;
@@ -158,21 +162,49 @@ function loadLegacyConfig(): SmtpAccountConfig {
 }
 
 /**
- * Resolve DKIM for the LEGACY shared configuration.
- * Permissive (backward-compatible):
- *   - all three set → DKIM enabled;
- *   - otherwise → null (DKIM disabled, no throw).
+ * Resolve DKIM for the LEGACY shared configuration (strict recheck item 23:
+ * atomic group — fail LOUD on partial config, never silently unsigned).
+ *   - none of the three defined → DKIM disabled (null, no throw);
+ *   - all three non-empty → DKIM enabled (key parse-validated);
+ *   - anything in between (partial or an empty value) → THROW.
  */
 function resolveLegacyDkim(
   domain: string | undefined,
   selector: string | undefined,
   rawKey: string | undefined,
 ): SmtpAccountConfig["dkim"] {
-  if (!domain || !selector || !rawKey) return null;
+  const anyDefined = domain !== undefined || selector !== undefined || rawKey !== undefined;
+  if (!anyDefined) return null;
+  if (!domain || !selector || !rawKey) {
+    throw new Error(
+      "Legacy DKIM configuration is partial — DKIM_DOMAIN, DKIM_SELECTOR, and DKIM_PRIVATE_KEY must ALL be set (non-empty) to sign mail, or all removed to send unsigned. Partial config previously shipped UNSIGNED mail silently (strict recheck item 23).",
+    );
+  }
   const privateKey = rawKey.includes("\\n")
     ? rawKey.replace(/\\n/g, "\n")
     : rawKey;
+  assertDkimKeyParses(privateKey, "DKIM_PRIVATE_KEY");
   return { domainName: domain, keySelector: selector, privateKey };
+}
+
+/**
+ * STRICT-RECHECK ITEM 23 — DKIM FAIL-LOUD (key validation). A DKIM private key
+ * that does not parse as a PEM would previously be discovered only at FIRST
+ * SEND (nodemailer signs lazily): every send of the period failed, and for
+ * broadcast batches the failure repeated recipient-by-recipient. Now the key
+ * is parse-validated at CONFIG-LOAD time (transport construction, startup
+ * validation) — a broken key fails the deployment loudly with a secret-free
+ * error before any recipient work starts. Accepted formats: RSA / EC / PKCS#8
+ * PEM (including \n-escaped single-line values, which are unescaped first).
+ */
+function assertDkimKeyParses(privateKey: string, label: string): void {
+  try {
+    createPrivateKey(privateKey);
+  } catch {
+    throw new Error(
+      `${label} is not a parseable private key (PEM). DKIM signing would fail on every send — refusing to start. Provide a valid PEM (-----BEGIN PRIVATE KEY----- or -----BEGIN RSA PRIVATE KEY-----) in the DKIM_PRIVATE_KEY variable.`,
+    );
+  }
 }
 
 /**
@@ -213,6 +245,9 @@ function resolveServiceDkim(
   const privateKey = rawKey.includes("\\n")
     ? rawKey.replace(/\\n/g, "\n")
     : rawKey;
+  // STRICT-RECHECK ITEM 23 — key parse-validated at config time, not at
+  // first send.
+  assertDkimKeyParses(privateKey, "Service-specific DKIM_PRIVATE_KEY");
   return { domainName: domain, keySelector: selector, privateKey };
 }
 

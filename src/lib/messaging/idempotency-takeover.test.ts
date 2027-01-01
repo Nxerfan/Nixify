@@ -9,6 +9,7 @@ import {
   type SendRequest,
 } from "@/lib/messaging/service";
 import type { EmailProvider, ProviderSendInput, ProviderSendResult } from "@/lib/messaging/providers/provider";
+import { ProviderError } from "@/lib/messaging/providers/provider";
 
 /**
  * Messaging idempotency — environment scoping + pending-takeover (audited fixes).
@@ -304,4 +305,227 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
     expect(provider.calls.length).toBe(1); // single-flight — exactly ONE send
     expect(await db.emailMessage.count({ where: { userId, status: "sent" } })).toBe(1);
   });
+
+  // ─── STRICT-RECHECK ITEMS 21 + 22 — bounded re-attempt of failed rows ────
+
+  it("a provably-not-sent FAILED row is re-claimed on retry: the send GENUINELY re-runs on the same row", async () => {
+    const key = `reclaim-key-${Date.now()}`;
+    // Fail once with a retryable (provably-not-sent) provider error, then succeed.
+    const flaky = new FlakyProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, true)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(first.status).toBe("failed");
+    expect(first.errorCode).toBe("provider_retryable");
+    expect(flaky.calls.length).toBe(1);
+    const rowAfterFailure = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key) },
+    });
+    expect(rowAfterFailure.status).toBe("failed");
+    expect(rowAfterFailure.attempts).toBe(1);
+    expect(rowAfterFailure.errorCode).toBe("provider_retryable");
+
+    // The retry — same key, same body — RE-CLAIMS the failed row and genuinely
+    // re-sends (the old behavior replayed the failure and the welcome email
+    // was silently lost).
+    const second = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(second.status).toBe("sent");
+    expect(second.messageId).toBe(rowAfterFailure.messageId); // SAME row identity
+    expect(flaky.calls.length).toBe(2); // the provider REALLY ran again
+    const rowAfterRetry = await db.emailMessage.findFirstOrThrow({
+      where: { id: rowAfterFailure.id },
+    });
+    expect(rowAfterRetry.status).toBe("sent");
+    expect(rowAfterRetry.attempts).toBe(2); // re-claim consumed attempt #2
+    expect(await db.emailMessage.count({ where: { userId, idempotencyKeyHash: rowAfterFailure.idempotencyKeyHash } })).toBe(1);
+  });
+
+  it("an AMBIGUOUS failure (provider_error, not retryable) is NEVER re-sent — retry replays the failure", async () => {
+    const key = `ambiguous-key-${Date.now()}`;
+    const flaky = new FlakyProvider([
+      // retryable=false → mid-session ambiguity → persisted as provider_error
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, false)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(first.status).toBe("failed");
+    expect(first.errorCode).toBe("provider_error"); // ambiguous, NOT provider_retryable
+
+    const second = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(second.replay).toBe(true);
+    expect(second.status).toBe("failed"); // replayed failure
+    expect(flaky.calls.length).toBe(1); // NO second provider call — never re-sent
+  });
+
+  it("the attempts cap (MAX_SEND_ATTEMPTS=5) is terminal: a capped row is never re-sent", async () => {
+    const key = `capped-key-${Date.now()}`;
+    const idem = await import("@/lib/messaging/idempotency");
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "takeover-welcome" },
+      select: { id: true },
+    });
+    // A row that already exhausted its attempts on retryable failures.
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "failed",
+        errorCode: "provider_retryable",
+        attempts: 5,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(key),
+        requestFingerprint: idem.computeRequestFingerprint({
+          to: RECIPIENT,
+          templateSlug: "takeover-welcome",
+          variables: { name: "Alice" },
+          environment: "production",
+        }),
+      },
+    });
+
+    const result = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider);
+    expect(result.replay).toBe(true);
+    expect(result.status).toBe("failed"); // capped — replays the terminal failure
+    expect(provider.calls.length).toBe(0); // NO provider call at the cap
+  });
+
+  it("TRUE-PARALLEL retries of a failed-transient row → exactly ONE re-send wins the CAS (maxAttempts=5 bound)", async () => {
+    const key = `parallel-reclaim-key-${Date.now()}`;
+    // First attempt fails transiently (provably not sent).
+    const flaky1 = new FlakyProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, true)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky1);
+    expect(first.status).toBe("failed");
+    expect(first.errorCode).toBe("provider_retryable");
+
+    // 8 TRULY-concurrent retries with the same key: the failed→pending
+    // re-claim CAS must admit exactly ONE winner (which genuinely re-sends);
+    // the other 7 lose the CAS and replay the canonical state. No second
+    // provider call, no duplicate row, no lost update.
+    const okProvider = new FlakyProvider([]); // succeeds immediately
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        sendTransactionalEmail(buildSend({ idempotencyKey: key }), okProvider),
+      ),
+    );
+    const winners = results.filter((r) => r.created);
+    const losers = results.filter((r) => !r.created);
+    expect(winners).toHaveLength(1);
+    expect(winners[0].status).toBe("sent");
+    expect(losers).toHaveLength(7);
+    for (const l of losers) expect(l.replay).toBe(true);
+    expect(okProvider.calls.length).toBe(1); // exactly ONE re-send
+    const row = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key) },
+    });
+    expect(row.status).toBe("sent");
+    expect(row.attempts).toBe(2); // first failed attempt + the single re-claim
+    expect(await db.emailMessage.count({ where: { userId, idempotencyKeyHash: row.idempotencyKeyHash } })).toBe(1);
+  });
+
+  it("environment stays in scope for re-attempts: failed row + same key + DIFFERENT env → 409 (never cross-env re-send)", async () => {
+    const key = `reclaim-env-key-${Date.now()}`;
+    const flaky = new FlakyProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, true)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key, environment: "production" }), flaky);
+    expect(first.status).toBe("failed");
+    expect(first.errorCode).toBe("provider_retryable");
+
+    // A dev-key retry with the same body is a CONFLICT — the re-attempt can
+    // never re-send the production message under a dev key.
+    const err = await sendTransactionalEmail(
+      buildSend({ idempotencyKey: key, environment: "development" }),
+      provider,
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(IdempotencyConflictError);
+    expect(provider.calls.length).toBe(0);
+  });
+
+  it("STRICT-RECHECK ITEM 22 — quota refund: a provably-not-sent failure returns the consumed MESSAGING_EMAILS unit", async () => {
+    const key = `refund-key-${Date.now()}`;
+    const { FEATURE_KEYS } = await import("@/lib/entitlements/config");
+    const usageBefore = await db.usageTracking.findFirst({
+      where: { userId, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+      select: { count: true },
+    });
+    const baseline = usageBefore?.count ?? 0;
+
+    // A retryable (provably-not-sent) failure consumes one unit at step 9
+    // and refunds it in the failure path.
+    const flaky = new FlakyProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, true)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(first.status).toBe("failed");
+
+    const usageAfterFailure = await db.usageTracking.findFirst({
+      where: { userId, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+      select: { count: true },
+    });
+    expect(usageAfterFailure?.count ?? 0).toBe(baseline); // REFUNDED — net zero
+
+    // The successful re-attempt consumes (and keeps) exactly one unit.
+    const second = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(second.status).toBe("sent");
+    const usageAfterSuccess = await db.usageTracking.findFirst({
+      where: { userId, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+      select: { count: true },
+    });
+    expect(usageAfterSuccess?.count ?? 0).toBe(baseline + 1); // one delivered email
+  });
+
+  it("an ambiguous failure (provider_error, not retryable) is NOT refunded (mail may have been sent)", async () => {
+    const key = `no-refund-key-${Date.now()}`;
+    const { FEATURE_KEYS } = await import("@/lib/entitlements/config");
+    const usageBefore = await db.usageTracking.findFirst({
+      where: { userId, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+      select: { count: true },
+    });
+    const baseline = usageBefore?.count ?? 0;
+
+    const flaky = new FlakyProvider([
+      () => Promise.reject(new ProviderError("provider_error", "SMTP delivery failed", undefined, false)),
+    ]);
+    const first = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), flaky);
+    expect(first.status).toBe("failed");
+    expect(first.errorCode).toBe("provider_error");
+
+    const usageAfter = await db.usageTracking.findFirst({
+      where: { userId, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+      select: { count: true },
+    });
+    expect(usageAfter?.count ?? 0).toBe(baseline + 1); // NOT refunded
+  });
 });
+
+/** Test provider whose first N calls throw the supplied factories' errors, then succeeds. */
+class FlakyProvider implements EmailProvider {
+  readonly calls: ProviderSendInput[] = [];
+  readonly name = "smtp";
+  readonly capabilities = {
+    providerMessageId: true,
+    customHeaders: true,
+    deliveryWebhooks: false,
+    bounceEvents: false,
+    complaintEvents: false,
+  } as const;
+  private failures: Array<() => Promise<never>>;
+  constructor(failures: Array<() => Promise<never>>) {
+    this.failures = [...failures];
+  }
+  async send(input: ProviderSendInput): Promise<ProviderSendResult> {
+    this.calls.push(input);
+    const fail = this.failures.shift();
+    if (fail) return fail();
+    return {
+      provider: "smtp",
+      messageId: `flaky-msg-${this.calls.length}`,
+      accepted: true,
+      responseClassification: "accepted",
+    };
+  }
+}

@@ -106,7 +106,25 @@ export const SEND_ERROR_CODES = {
   // provider_error (the provider threw). The recipient MUST NOT become `sent`.
   PROVIDER_REJECTED: "provider_rejected",
   UNKNOWN: "unknown_processing_error",
+  // STRICT-RECHECK ITEM 20 — the provider failed but PROVABLY sent nothing
+  // (connection never established / envelope or message explicitly refused by
+  // the relay). Eligible for the bounded recipient retry (dispatching →
+  // pending, attempts+1) AND for refunding the consumed BROADCAST_EMAILS unit.
+  // Contrast provider_error (ambiguous mid-session failure): never retried,
+  // never refunded.
+  PROVIDER_RETRYABLE: "provider_retryable",
 } as const;
+
+/**
+ * STRICT-RECHECK ITEM 20 — the absolute cap on dispatch attempts per
+ * broadcast recipient (first attempt + bounded re-queues). A provably-
+ * not-sent failure re-queues the recipient up to this cap; ambiguous
+ * failures (mid-session socket death) and hard bounces never re-queue
+ * (double-send risk), so the cap only ever binds for failures where
+ * nothing was sent. bounce_soft (4xx soft reject) re-queues under the same
+ * cap (greylisting is transient).
+ */
+export const MAX_RECIPIENT_ATTEMPTS = 3;
 
 // ---- Audience types -------------------------------------------------------
 
