@@ -255,11 +255,28 @@ describe("admin login route — rate limit + generic error + safe logging", () =
 describe("updateAdminPassword — atomic revocation", () => {
   it("password update increments tokenVersion atomically", () => {
     const src = read("src/lib/auth/admin.ts");
-    const updateIdx = src.indexOf("await db.adminUser.update({");
-    expect(updateIdx).toBeGreaterThan(-1);
-    const updateBlock = src.slice(updateIdx, updateIdx + 300);
-    expect(updateBlock).toMatch(/passwordHash:\s*newHash/);
-    expect(updateBlock).toMatch(/tokenVersion:\s*\{\s*increment:\s*1\s*\}/);
+    // Scope to the updateAdminPassword FUNCTION (deep-audit M-Auth-3 added a
+    // second, equally-guarded adminUser.update in
+    // disablePlaceholderAdminsIfPresent — a bare first-occurrence slice would
+    // pick it up and make this scan order-dependent).
+    const fnStart = src.indexOf("export async function updateAdminPassword");
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnSrc = src.slice(fnStart, src.indexOf("\n}", fnStart));
+    expect(fnSrc).toMatch(/passwordHash:\s*newHash/);
+    expect(fnSrc).toMatch(/tokenVersion:\s*\{\s*increment:\s*1\s*\}/);
+    // L11: the password change must enforce the policy gate.
+    expect(fnSrc).toMatch(/rejectWeakAdminPassword/);
+  });
+
+  it("L11: updateAdminPassword enforces the admin password policy (rejectWeakAdminPassword)", () => {
+    const src = read("src/lib/auth/admin.ts");
+    expect(src).toMatch(/export function rejectWeakAdminPassword/);
+    // Policy itself: min 12 chars + placeholder denylist + 2 char classes.
+    const fnStart = src.indexOf("export function rejectWeakAdminPassword");
+    const fnSrc = src.slice(fnStart, src.indexOf("\n}", fnStart));
+    expect(fnSrc).toMatch(/length < 12/);
+    expect(fnSrc).toMatch(/KNOWN_PLACEHOLDER_PASSWORDS/);
+    expect(fnSrc).toMatch(/classes < 2/);
   });
 });
 

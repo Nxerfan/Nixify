@@ -16,7 +16,32 @@
  *     script can load it without the Next.js alias)
  */
 export function isProductionLikeRuntime(): boolean {
-  if ((process.env.NODE_ENV ?? "").trim() === "production") return true;
+  // ── FAIL-CLOSED runtime classification (deep-audit M-Auth-2) ──────────────
+  // Explicit local-development/test runtimes are the ONLY contexts treated as
+  // non-production. Anything else — including a self-hosted server with
+  // NODE_ENV UNSET (the classic misconfiguration: `node .next/standalone/
+  // server.js` with no environment exported) — is production-like, so the
+  // dev-key seed/acceptance, the cron-auth dev escape hatch, SSRF's
+  // non-HTTPS allowance, and cookie Secure flags all fail CLOSED off Vercel.
+  // Vercel platform context wins first: a preview deployment is a public
+  // URL even if its build somehow ran with NODE_ENV unset/development.
   const vercelEnv = (process.env.VERCEL_ENV ?? "").trim().toLowerCase();
-  return vercelEnv === "production" || vercelEnv === "preview";
+  if (vercelEnv === "production" || vercelEnv === "preview") return true;
+  const nodeEnv = (process.env.NODE_ENV ?? "").trim().toLowerCase();
+  if (nodeEnv === "development" || nodeEnv === "test") return false;
+  if (nodeEnv === "production") return true;
+  // Unknown/missing runtime context (self-hosted, NODE_ENV unset) → assume
+  // production (fail closed).
+  return true;
+}
+
+/**
+ * True ONLY for explicit local development/test runtimes — the inverse of
+ * isProductionLikeRuntime(). Used for security-relevant behaviors that must
+ * be relaxed only when the operator EXPLICITLY opted into local development
+ * (e.g. the cookie `Secure` flag: self-hosted production must always get
+ * Secure cookies even when NODE_ENV was left unset).
+ */
+export function isLocalDevelopmentRuntime(): boolean {
+  return !isProductionLikeRuntime();
 }

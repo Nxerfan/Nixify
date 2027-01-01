@@ -29,6 +29,9 @@ vi.mock("@/lib/db", () => ({
   db: {
     user: {
       findUnique: (...args: unknown[]) => mockUserFindUnique(...args),
+      // L12 (deep audit): getAuthenticatedUser now throttled-writes
+      // lastActiveAt — the mock must accept it.
+      update: vi.fn(() => Promise.resolve({ id: 1 })),
     },
   },
 }));

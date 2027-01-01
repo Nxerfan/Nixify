@@ -192,14 +192,22 @@ describe("fix/auth-signup-state-machine — static contracts", () => {
     expect(src).toMatch(/const\s*\{\s*email,\s*password,\s*fullName\s*\}/);
   });
 
-  it("signup route persists fullName on new-user creation", () => {
+  it("signup route persists fullName on new-user creation (via the per-signup flow record — safe claiming)", () => {
     const src = readSrc("src/app/api/auth/signup/route.ts");
-    expect(src).toContain("userData.fullName");
+    expect(src).toMatch(/fullName !== undefined \? fullName : undefined/);
+    expect(src).toMatch(/fullName: fullName !== undefined/);
+    // Applied at verification from the flow record:
+    expect(readSrc("src/app/api/auth/verify-email/route.ts")).toMatch(/fullName: flow\.fullName/);
   });
 
-  it("signup route persists fullName on unverified re-signup (update)", () => {
+  it("SAFE CLAIMING (H1): signup NEVER writes the submitted password to User.passwordHash — re-signup stores a per-signup flow record instead", () => {
     const src = readSrc("src/app/api/auth/signup/route.ts");
-    expect(src).toMatch(/db\.user\.update[\s\S]*data:\s*userData/);
+    // The live credential column is never touched by signup after creation,
+    // and creation uses a random unusable placeholder.
+    expect(src).toMatch(/unusablePlaceholderHash\(\)/);
+    expect(src).toMatch(/storeSignupFlow\(/);
+    // The re-signup path (existing unverified user) must NOT update the user row.
+    expect(src).not.toMatch(/db\.user\.update[\s\S]*?passwordHash/);
   });
 
   // ─── 6. Security invariant: verified user password NOT overwritten ───
@@ -289,7 +297,9 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
     } catch {}
   });
 
-  // Helper: invoke the REAL /api/auth/signup route handler
+  // Helper: invoke the REAL /api/auth/signup route handler. Captures the
+  // httpOnly `signup_flow` cookie (SAFE CLAIMING) so tests can replay the
+  // submitting browser's state.
   async function callSignupRoute(body: {
     email: string;
     password: string;
@@ -302,19 +312,28 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
       body: JSON.stringify(body),
     });
     const res = await POST(req as any);
-    return { res, json: await res.json().catch(() => ({})) };
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    const flowCookie = setCookie
+      .split(/,(?=[^;]+=)/)
+      .map((c) => c.trim())
+      .find((c) => c.startsWith("signup_flow="));
+    const flowCookieValue = flowCookie ? flowCookie.split(";")[0] : undefined;
+    return { res, json: await res.json().catch(() => ({})), flowCookieValue };
   }
 
-  // Helper: invoke the REAL /api/auth/verify-email route handler
+  // Helper: invoke the REAL /api/auth/verify-email route handler. `cookie`
+  // simulates the browser's signup_flow cookie state.
   async function callVerifyEmailRoute(body: {
     email: string;
     code: string;
     purpose?: string;
-  }) {
+  }, cookie?: string) {
     const { POST } = await import("@/app/api/auth/verify-email/route");
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (cookie) headers["cookie"] = cookie;
     const req = new NextRequest("http://localhost/api/auth/verify-email", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify(body),
     });
     const res = await POST(req as any);
@@ -335,7 +354,7 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
 
   // ─── Test 2: Created user is unverified + has fullName + real password hash ───
 
-  it("created user is unverified, has the supplied fullName, and a password hash matching the real password", async () => {
+  it("H1: created user is unverified with NO usable password yet — the submitted password is NOT the live hash (safe claiming)", async () => {
     await callSignupRoute({
       email: testEmail,
       password: testPassword,
@@ -349,16 +368,19 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
 
     expect(user).not.toBeNull();
     expect(user!.emailVerified).toBe(false);
-    expect(user!.fullName).toBe(testFullName);
-
-    // The stored hash must verify against the REAL password
+    // SAFE CLAIMING: the submitted password is stored in a per-signup flow
+    // record (applied at verification), NOT in the live column.
     const { verifyPassword } = await import("@/lib/auth/password");
-    const verifiesReal = await verifyPassword(testPassword, user!.passwordHash);
-    expect(verifiesReal).toBe(true);
+    expect(await verifyPassword(testPassword, user!.passwordHash)).toBe(false);
+    expect(await verifyPassword("temppass_anything", user!.passwordHash)).toBe(false);
 
-    // The stored hash must NOT verify against a temp password
-    const verifiesTemp = await verifyPassword("temppass_anything", user!.passwordHash);
-    expect(verifiesTemp).toBe(false);
+    // The flow record exists, keyed by the OTP requestId, holding the real hash.
+    const flows = await db.signupFlowCredential.findMany({
+      where: { userId: user!.id, consumedAt: null },
+    });
+    expect(flows.length).toBe(1);
+    expect(await verifyPassword(testPassword, flows[0].passwordHash)).toBe(true);
+    expect(flows[0].fullName).toBe(testFullName);
   });
 
   // ─── Test 3: OTP issuance invoked exactly once with correct args ───
@@ -384,9 +406,9 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
 
   // ─── Test 4: Re-signup of an UNVERIFIED user ───
 
-  it("re-signup of an unverified user updates password, updates fullName, stays unverified, triggers one new OTP", async () => {
+  it("H1: re-signup of an unverified user does NOT touch the live password or fullName — the new credentials live in a NEW per-signup flow record", async () => {
     // First signup with old password + old fullName
-    await callSignupRoute({
+    const first = await callSignupRoute({
       email: testEmail,
       password: "OldPassword456!",
       fullName: "Old Name",
@@ -396,17 +418,19 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
       select: { id: true, passwordHash: true, fullName: true, emailVerified: true },
     });
     expect(afterFirst!.emailVerified).toBe(false);
-    expect(afterFirst!.fullName).toBe("Old Name");
+    // fullName NOT applied yet (safe claiming — applied at verification)
+    expect(afterFirst!.fullName).toBeNull();
 
     // Clear the mock for the second call
     issueOtpMock.mockClear();
 
-    // Re-signup with new password + new fullName
-    await callSignupRoute({
+    // Re-signup with new password + new fullName (same response shape — 201)
+    const second = await callSignupRoute({
       email: testEmail,
       password: "NewRealPassword789!",
       fullName: "New Name",
     });
+    expect(second.res.status).toBe(201);
 
     const afterSecond = await db.user.findUnique({
       where: { email: testEmail },
@@ -417,13 +441,20 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
     expect(afterSecond!.id).toBe(afterFirst!.id);
     // Still unverified
     expect(afterSecond!.emailVerified).toBe(false);
-    // fullName updated
-    expect(afterSecond!.fullName).toBe("New Name");
+    // LIVE credentials untouched by the re-signup (H1 invariant):
+    expect(afterSecond!.passwordHash).toBe(afterFirst!.passwordHash);
+    expect(afterSecond!.fullName).toBeNull();
 
-    // Password rotated: new password verifies, old one does NOT
+    // BOTH signups' credentials exist as separate flow records — the
+    // attacker's later signup cannot erase an earlier one.
+    const flows = await db.signupFlowCredential.findMany({
+      where: { userId: afterSecond!.id, consumedAt: null },
+      orderBy: { id: "asc" },
+    });
+    expect(flows.length).toBe(2);
     const { verifyPassword } = await import("@/lib/auth/password");
-    expect(await verifyPassword("NewRealPassword789!", afterSecond!.passwordHash)).toBe(true);
-    expect(await verifyPassword("OldPassword456!", afterSecond!.passwordHash)).toBe(false);
+    expect(await verifyPassword("OldPassword456!", flows[0].passwordHash)).toBe(true);
+    expect(await verifyPassword("NewRealPassword789!", flows[1].passwordHash)).toBe(true);
 
     // Exactly one new OTP issued (the re-signup OTP)
     expect(issueOtpMock).toHaveBeenCalledTimes(1);
@@ -562,5 +593,137 @@ describe.skipIf(!RUN_DB)("fix/auth-signup-state-machine — DB integration (real
     expect(issueOtpMock).toHaveBeenCalledTimes(1);
     // The mock is a vi.fn — it does NOT call createMailTransport.
     // If it did, it would throw "Missing required env var: SMTP_HOST".
+  });
+
+  // ─── H1 SAFE CLAIMING: pre-hijacking scenarios ───────────────────────────
+
+  describe("H1 — safe claiming (pre-hijacking)", () => {
+    const VICTIM_PASSWORD = "VictimsOwnPassword1!";
+    const ATTACKER_PASSWORD = "AttackerEvilPassword2!";
+
+    it("happy path: verification WITH the flow cookie applies the submitted credentials", async () => {
+      const { flowCookieValue } = await callSignupRoute({
+        email: testEmail,
+        password: VICTIM_PASSWORD,
+        fullName: "Victim Name",
+      });
+      expect(flowCookieValue).toBeTruthy();
+
+      const { res, json } = await callVerifyEmailRoute(
+        { email: testEmail, code: "123456" },
+        flowCookieValue,
+      );
+      expect(res.status).toBe(200);
+      expect(json.message).toContain("verified");
+
+      const user = await db.user.findUnique({
+        where: { email: testEmail },
+        select: { emailVerified: true, passwordHash: true, fullName: true },
+      });
+      expect(user!.emailVerified).toBe(true);
+      const { verifyPassword } = await import("@/lib/auth/password");
+      expect(await verifyPassword(VICTIM_PASSWORD, user!.passwordHash)).toBe(true);
+      expect(user!.fullName).toBe("Victim Name");
+    });
+
+    it("ATTACKER-FIRST: victim verifies WITHOUT any cookie — the attacker's password is NEVER activated (activation-only)", async () => {
+      // The attacker signs up the victim's address with the attacker password.
+      await callSignupRoute({
+        email: testEmail,
+        password: ATTACKER_PASSWORD,
+        fullName: "Attacker Name",
+      });
+
+      // The victim receives the OTP (their inbox) and verifies from a browser
+      // that never submitted the signup (no signup_flow cookie).
+      const { res } = await callVerifyEmailRoute({ email: testEmail, code: "123456" });
+      expect(res.status).toBe(200);
+
+      const user = await db.user.findUnique({
+        where: { email: testEmail },
+        select: { emailVerified: true, passwordHash: true, fullName: true },
+      });
+      expect(user!.emailVerified).toBe(true);
+      // CRITICAL: the attacker's credential was NOT applied. The account has
+      // no usable password (victim sets one via forgot-password).
+      const { verifyPassword } = await import("@/lib/auth/password");
+      expect(await verifyPassword(ATTACKER_PASSWORD, user!.passwordHash)).toBe(false);
+      expect(await verifyPassword(VICTIM_PASSWORD, user!.passwordHash)).toBe(false);
+      expect(user!.fullName).toBeNull();
+    });
+
+    it("ATTACKER-SUPERSEDES: attacker re-signs-up after the victim — the victim's verification (with THEIR OWN cookie) applies the VICTIM's credentials", async () => {
+      // Victim signs up from their browser (password V, cookie V).
+      const victim = await callSignupRoute({
+        email: testEmail,
+        password: VICTIM_PASSWORD,
+        fullName: "Victim Name",
+      });
+      expect(victim.flowCookieValue).toBeTruthy();
+
+      // Attacker re-signs-up the same address (password X). Their credentials
+      // land in a NEW flow record bound to the ATTACKER's browser cookie.
+      const attacker = await callSignupRoute({
+        email: testEmail,
+        password: ATTACKER_PASSWORD,
+        fullName: "Attacker Name",
+      });
+      expect(attacker.flowCookieValue).toBeTruthy();
+      expect(attacker.flowCookieValue).not.toBe(victim.flowCookieValue);
+
+      // The victim verifies (valid OTP — their inbox) WITH THEIR OWN browser
+      // cookie. The flow record that applies is the VICTIM's, not the
+      // attacker's (per-requestId records — the attacker's signup could not
+      // erase it).
+      const { res } = await callVerifyEmailRoute(
+        { email: testEmail, code: "123456" },
+        victim.flowCookieValue,
+      );
+      expect(res.status).toBe(200);
+
+      const user = await db.user.findUnique({
+        where: { email: testEmail },
+        select: { emailVerified: true, passwordHash: true, fullName: true },
+      });
+      expect(user!.emailVerified).toBe(true);
+      const { verifyPassword } = await import("@/lib/auth/password");
+      expect(await verifyPassword(VICTIM_PASSWORD, user!.passwordHash)).toBe(true);
+      expect(await verifyPassword(ATTACKER_PASSWORD, user!.passwordHash)).toBe(false);
+      expect(user!.fullName).toBe("Victim Name");
+
+      // The APPLIED record (the victim's, selected by the victim's cookie)
+      // is consumed — one-time. The ATTACKER's record stays unconsumed
+      // (it was never applied and can never be: the attacker's cookie is on
+      // the attacker's browser; the record expires via GC).
+      const consumed = await db.signupFlowCredential.findMany({
+        where: { userId: user!.id },
+      });
+      const consumedCount = consumed.filter((f) => f.consumedAt !== null).length;
+      expect(consumedCount).toBe(1);
+      const applied = consumed.find((f) => f.consumedAt !== null)!;
+      expect(await verifyPassword(VICTIM_PASSWORD, applied.passwordHash)).toBe(true);
+    });
+
+    it("a FORGED / stale cookie (no matching record) is activation-only — and the response stays uniform", async () => {
+      await callSignupRoute({
+        email: testEmail,
+        password: VICTIM_PASSWORD,
+        fullName: "Victim Name",
+      });
+      // A cookie signed for a requestId that has no record (or belongs to a
+      // different user) must not apply anything.
+      const forged = await callVerifyEmailRoute(
+        { email: testEmail, code: "123456" },
+        "signup_flow=forged-request-id.AAAAinvalidmac",
+      );
+      expect(forged.res.status).toBe(200);
+      const user = await db.user.findUnique({
+        where: { email: testEmail },
+        select: { emailVerified: true, passwordHash: true },
+      });
+      expect(user!.emailVerified).toBe(true);
+      const { verifyPassword } = await import("@/lib/auth/password");
+      expect(await verifyPassword(VICTIM_PASSWORD, user!.passwordHash)).toBe(false);
+    });
   });
 });

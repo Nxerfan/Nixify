@@ -343,3 +343,27 @@ development/test databases). Local development is unaffected.
 - No long-running processes — all state is in PostgreSQL.
 - Vercel free-tier limits and Neon free-tier storage are **pricing**, not
   permanent architecture facts — verify current quotas with the providers.
+
+## Secret rotation runbook (deep-audit M-Auth-1)
+
+All cryptographic secrets fail closed on missing/placeholder/short values at
+every use (`src/lib/security/secret-strength.ts` is the single source of
+truth). Rotation is always **forward-only** — old tokens never become valid
+again.
+
+| Secret | What it protects | Rotation impact | How to rotate |
+| --- | --- | --- | --- |
+| `JWT_SECRET` | User session JWTs **and** the admin token (`:admin` suffix) + signup-flow cookie HMAC | Rotating invalidates ALL user sessions, ALL admin sessions, and in-flight signup verifications simultaneously | Set the new value in the Vercel project → redeploy. Users/admins simply log in again |
+| `OTP_PEPPER` | OTP code hashes | Rotating invalidates every outstanding OTP — everyone must request a fresh code (codes are 10-min TTL anyway) | Set the new value → redeploy |
+| `CRON_SECRET` | Queue/cron endpoints (`/api/webhooks/process-queue`, `/api/broadcasts/process-queue`, …) | Zero user impact; only cron callers need the new value | Set the new value → update the Vercel cron / external scheduler in the same change window |
+| `WEBHOOK_SECRET_ENCRYPTION_KEY` | Webhook endpoint secrets at rest | Rotating makes previously stored endpoint secrets undecryptable — existing webhook signatures keep working ONLY if the key is rotated back; prefer rotating endpoint secrets via the dashboard rotate-secret flow instead | Generate a new 32-byte hex value only during initial setup or a full endpoint-secret re-enrollment |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Bootstrap admin (instrumentation `seedAdmin`) | No effect on existing admins (bootstrap never overwrites) | Change the values → redeploy; the new admin is created only if absent |
+
+Rules:
+
+- Every value must be ≥ 16 characters (32+ recommended, hex) — short
+  non-placeholder values fail closed exactly like placeholders.
+- Never rotate by editing `.env.example` — that file documents placeholders
+  only and its values are rejected in production.
+- After rotating `JWT_SECRET`, expect a one-time spike of 401s — that is the
+  revocation working as intended.

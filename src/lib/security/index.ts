@@ -596,10 +596,22 @@ export async function countRecentFailedVerifies(
 
 /** Lock an account for brute force. Sets lockedUntil = now + ACCOUNT_LOCK_MS.
  *  Also atomically increments sessionVersion so all existing sessions become
- *  invalid (revoked). The user must log in again after the lock expires. */
+ *  invalid (revoked). The user must log in again after the lock expires.
+ *
+ *  NO-DOWNGRADE GUARD (deep-audit H2): never converts a PERMANENT admin
+ *  lock (lockedReason="admin", lockedUntil=null) into a temporary
+ *  brute-force lock — 10 unauthenticated wrong passwords must not be able
+ *  to make an admin's permanent lock auto-expire. */
 export async function lockAccountForBruteForce(email: string): Promise<void> {
   await db.user.updateMany({
-    where: { email },
+    where: {
+      email,
+      // Only rows that are NOT permanently admin-locked.
+      OR: [
+        { lockedReason: { not: "admin" } },
+        { lockedUntil: { not: null } },
+      ],
+    },
     data: {
       lockedReason: "brute_force",
       lockedUntil: new Date(Date.now() + SECURITY_CONFIG.ACCOUNT_LOCK_MS),
@@ -635,11 +647,27 @@ export async function checkAccountLock(email: string): Promise<{ locked: boolean
   return { locked: true, until: user.lockedUntil, reason: user.lockedReason };
 }
 
+/** Revoke every active API key owned by a user (deep-audit H3 — locked /
+ *  disabled accounts must not keep programmatic access). Idempotent. */
+export async function revokeUserApiKeys(userId: number, reason: string): Promise<void> {
+  const res = await db.apiKey.updateMany({
+    where: { userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+  if (res.count > 0) {
+    // logEvent's payload is a bounded structured detail — pack the facts.
+    await logEvent("api_keys_revoked", {
+      detail: `userId=${userId} count=${res.count} reason=${reason}`,
+    });
+  }
+}
+
 /** Admin: manually lock an account.
  *  Also atomically increments sessionVersion so all existing sessions become
- *  invalid (revoked). Unlocking the account later does NOT restore old
- *  sessions — the version already changed. The user must log in again after
- *  unlock. */
+ *  invalid (revoked), and REVOKES all API keys (deep-audit H3 — a locked
+ *  account must lose programmatic access immediately, not just web sessions).
+ *  Unlocking the account later does NOT restore old sessions — the version
+ *  already changed. The user must log in again after unlock. */
 export async function adminLockAccount(email: string): Promise<void> {
   await db.user.updateMany({
     where: { email },
@@ -651,6 +679,12 @@ export async function adminLockAccount(email: string): Promise<void> {
       sessionVersion: { increment: 1 },
     },
   });
+  // H3: revoke the account's API keys — a permanently locked account must
+  // not keep API access until key expiry.
+  const owner = await db.user.findUnique({ where: { email }, select: { id: true } });
+  if (owner) {
+    await revokeUserApiKeys(owner.id, "admin_account_lock");
+  }
   await logEvent("account_locked_admin", { email });
 }
 
@@ -710,17 +744,69 @@ function rateLimitedDecision(retryAfterSeconds: number): SecurityDecision {
 // ---------------------------------------------------------------------------
 
 /**
- * Extract the client IP from a Next.js Request, honoring X-Forwarded-For /
- * X-Real-IP (the gateway/proxy sets these). Falls back to "unknown".
- * Takes the LEFT-most public IP from XFF.
+ * TRUSTED-PROXY-AWARE client IP (deep-audit M-Auth-4).
+ *
+ * The OLD implementation took the LEFT-most X-Forwarded-For entry — the
+ * value a CLIENT can forge. Behind any appending proxy (Vercel, the Caddy
+ * pattern, a self-hosted reverse proxy) a spoofed leftmost entry let a
+ * caller mint a fresh rate-limit bucket per request and poison audit logs.
+ *
+ * The new rule, in order:
+ *   1. `x-real-ip` when present and a valid IP — the platform proxy
+ *      (Vercel / an overwriting proxy) sets it to the actual connecting
+ *      client and OVERWRITES any client-supplied copy;
+ *   2. the RIGHT-most entry of `x-forwarded-for` that is not a
+ *      private/reserved address — appending proxies add the real connecting
+ *      client AFTER the (client-controlled) prefix, so the last public hop
+ *      is proxy-observed and unforgeable; internal proxy hops (10/8, 172.16/12,
+ *      192.168/16, 127/8, ::1, fc00::/7, fe80::/10, 169.254/16) are skipped;
+ *   3. the right-most VALID entry (even private — better than "unknown"
+ *      for a shared office egress bucket), else "unknown".
  */
 export function getClientIp(req: Request): string {
+  const xreal = req.headers.get("x-real-ip");
+  if (xreal) {
+    const v = xreal.trim();
+    if (isValidIpLiteral(v)) return v;
+  }
   const xff = req.headers.get("x-forwarded-for");
   if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+    const entries = xff.split(",").map((e) => e.trim()).filter(Boolean);
+    const valid = entries.filter(isValidIpLiteral);
+    const publicEntry = [...valid].reverse().find((e) => !isPrivateIpLiteral(e));
+    if (publicEntry) return publicEntry;
+    if (valid.length > 0) return valid[valid.length - 1];
   }
-  const xreal = req.headers.get("x-real-ip");
-  if (xreal) return xreal.trim();
   return "unknown";
+}
+
+/** True for a valid IPv4 or IPv6 literal (no port, no zone). */
+function isValidIpLiteral(value: string): boolean {
+  if (!value || value.length > 45) return false;
+  // IPv4
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  const m = v4.exec(value);
+  if (m) return m.slice(1).every((o) => Number(o) <= 255);
+  // IPv6 (must contain ':'; rejects zone ids and ports)
+  if (!value.includes(":")) return false;
+  return /^[0-9A-Fa-f:.]+$/.test(value) && value.split("::").length <= 2;
+}
+
+/** True for private/reserved IPv4/IPv6 literals (internal proxy hops). */
+function isPrivateIpLiteral(value: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 10 || a === 127 || a === 0) return true;            // 10/8, loopback, this-network
+    if (a === 172 && b >= 16 && b <= 31) return true;             // 172.16/12
+    if (a === 192 && b === 168) return true;                       // 192.168/16
+    if (a === 169 && b === 254) return true;                       // link-local
+    if (a === 100 && b >= 64 && b <= 127) return true;            // CGNAT 100.64/10
+    return false;
+  }
+  const v = value.toLowerCase();
+  if (v === "::1" || v === "::") return true;
+  if (v.startsWith("fc") || v.startsWith("fd")) return true;       // ULA fc00::/7
+  if (v.startsWith("fe80")) return true;                          // link-local
+  return false;
 }

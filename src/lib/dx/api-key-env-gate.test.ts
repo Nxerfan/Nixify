@@ -13,13 +13,24 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
  * Pure unit tests — NO database. They run in the generic CI job.
  */
 
-const findUniqueMock = vi.fn();
+const findUniqueMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+// Deep-audit H3: verifyApiKey now also loads the OWNING user's lock state on
+// every key request. Mock returns an unlocked owner by default; individual
+// tests override it.
+type OwnerLockState = { lockedReason: string | null; lockedUntil: Date | null };
+const userFindUniqueMock = vi.fn(async (): Promise<OwnerLockState | null> => ({
+  lockedReason: null,
+  lockedUntil: null,
+}));
 
 vi.mock("@/lib/db", () => ({
   db: {
     apiKey: {
-      findUnique: (...args: unknown[]) => findUniqueMock(...args),
+      findUnique: (...args: unknown[]) => findUniqueMock(...(args as [])),
       update: vi.fn(() => Promise.resolve({})),
+    },
+    user: {
+      findUnique: (...args: unknown[]) => userFindUniqueMock(...(args as [])),
     },
   },
 }));
@@ -33,6 +44,8 @@ describe("verifyApiKey environment gate", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     findUniqueMock.mockReset();
+    userFindUniqueMock.mockReset();
+    userFindUniqueMock.mockResolvedValue({ lockedReason: null, lockedUntil: null });
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -119,5 +132,82 @@ describe("verifyApiKey environment gate", () => {
     const result = await verifyApiKey(DEV_KEY, "1.2.3.4");
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("revoked");
+  });
+});
+
+describe("verifyApiKey account-state enforcement (deep-audit H3)", () => {
+  const baseKey = {
+    id: 21,
+    keyHash: hashKey(LIVE_KEY),
+    prefix: LIVE_KEY.slice(0, 12),
+    name: "owner key",
+    environment: "production",
+    scopes: "full",
+    userId: 42,
+    revokedAt: null,
+    expiresAt: null,
+    lastUsedAt: null,
+    lastUsedIp: null,
+    createdAt: new Date(),
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("NODE_ENV", "production");
+    findUniqueMock.mockReset();
+    findUniqueMock.mockResolvedValue({ ...baseKey });
+    userFindUniqueMock.mockReset();
+    userFindUniqueMock.mockResolvedValue({ lockedReason: null, lockedUntil: null });
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("allows the key when the owning account is unlocked", async () => {
+    userFindUniqueMock.mockResolvedValue({ lockedReason: null, lockedUntil: null });
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects the key when the owner is under an ACTIVE brute-force lock (temporary)", async () => {
+    userFindUniqueMock.mockResolvedValue({
+      lockedReason: "brute_force",
+      lockedUntil: new Date(Date.now() + 15 * 60 * 1000),
+    });
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("account_locked");
+  });
+
+  it("rejects the key when the owner has a PERMANENT admin lock (lockedUntil=null)", async () => {
+    userFindUniqueMock.mockResolvedValue({
+      lockedReason: "admin",
+      lockedUntil: null,
+    });
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("account_locked");
+  });
+
+  it("allows the key when an old brute-force lock has EXPIRED (auto-unlock semantics)", async () => {
+    userFindUniqueMock.mockResolvedValue({
+      lockedReason: "brute_force",
+      lockedUntil: new Date(Date.now() - 1000),
+    });
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(true);
+  });
+
+  it("fails CLOSED when the owning user no longer exists (orphan credential → revoked)", async () => {
+    userFindUniqueMock.mockResolvedValue(null);
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("revoked");
+  });
+
+  it("does NOT load owner state for ownerless system keys (userId=null)", async () => {
+    findUniqueMock.mockResolvedValue({ ...baseKey, userId: null });
+    const result = await verifyApiKey(LIVE_KEY, "1.2.3.4");
+    expect(result.ok).toBe(true);
+    expect(userFindUniqueMock).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync, existsSync } from "fs";
+import { execSync } from "child_process";
 import { resolve } from "path";
 
 const ROOT = resolve(__dirname, "../../..");
@@ -399,6 +400,35 @@ describe("production deployment safety", () => {
         .filter((l) => !l.trim().startsWith("#"))
         .filter((l) => /^\s*(bunx |bun run )?prisma (db push|migrate reset|migrate dev)\b/.test(l) || /^\s*bun run (db:push|db:reset|db:seed|seed)\b/.test(l));
       expect(execLines, `prepare-vercel.sh must not execute forbidden commands — found: ${JSON.stringify(execLines)}`).toEqual([]);
+    });
+  });
+
+  describe("Caddyfile / reverse-proxy configs (deep-audit H4)", () => {
+    it("the repo ships NO Caddyfile and no config exposing an arbitrary-port localhost proxy", () => {
+      // H4: the old repo-root Caddyfile exposed `?XTransformPort=*` →
+      // `reverse_proxy localhost:{query.XTransformPort}` on :81 — an
+      // unauthenticated SSRF / internal port scanner for anyone who could
+      // reach the host. No bundled script ever deployed it, so the safe fix
+      // is removal + this guard: the repo must not ship any config that
+      // proxies to a query-parameter-selected localhost port.
+      const repoFiles = execSync("git ls-files", { cwd: process.cwd(), encoding: "utf8" })
+        .split("\n")
+        .map((f) => f.trim())
+        .filter(Boolean);
+      expect(
+        repoFiles.filter((f) => /(^|\/)Caddyfile(\..*)?$/i.test(f)),
+        "the repo must not ship a Caddyfile (the :81 ?XTransformPort proxy was an unauthenticated SSRF)",
+      ).toEqual([]);
+      const proxyConfigs = repoFiles.filter((f) =>
+        /(^|\/)(Caddyfile|.*\.conf|nginx\..*|.*reverse[-_]?proxy.*)$/i.test(f) && !f.startsWith("docs/"),
+      );
+      for (const f of proxyConfigs) {
+        const content = read(f);
+        expect(
+          content,
+          `${f} must not contain a query-driven localhost port proxy (XTransformPort-style SSRF)`,
+        ).not.toMatch(/XTransformPort|reverse_proxy\s+localhost:\{query\./i);
+      }
     });
   });
 });

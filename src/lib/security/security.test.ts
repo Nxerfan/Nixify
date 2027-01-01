@@ -19,9 +19,11 @@ import {
   checkAccountLock,
   adminLockAccount,
   adminUnlockAccount,
+  getClientIp,
   logEvent,
   SECURITY_CONFIG,
 } from "./index";
+import { registerLoginFailure } from "@/lib/auth/login-throttle";
 import { db } from "@/lib/db";
 
 /**
@@ -419,6 +421,80 @@ describe("§9 Temporary Account Lock", () => {
     await adminUnlockAccount(email);
     const lock = await checkAccountLock(email);
     expect(lock.locked).toBe(false);
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  // ─── Deep-audit H2: brute-force must NEVER downgrade an admin lock ───
+
+  it("H2: 10 wrong passwords (registerLoginFailure) do NOT convert a permanent admin lock into a brute-force lock", async () => {
+    const email = "h2-lock-a@test.com";
+    await db.user.create({ data: { email, passwordHash: "x", failedLoginAttempts: 10 } });
+    await adminLockAccount(email);
+    // Brute force fires AFTER the permanent admin lock exists.
+    const locked = await registerLoginFailure(email);
+    expect(locked).toBe(true); // the threshold WAS crossed (log only)
+    const user = await db.user.findUnique({ where: { email } });
+    // The permanent admin lock is untouched — no downgrade to brute_force.
+    expect(user?.lockedReason).toBe("admin");
+    expect(user?.lockedUntil).toBeNull();
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  it("H2: lockAccountForBruteForce (OTP path) skips a permanently admin-locked account", async () => {
+    const email = "h2-lock-b@test.com";
+    await db.user.create({ data: { email, passwordHash: "x" } });
+    await adminLockAccount(email);
+    await lockAccountForBruteForce(email);
+    const user = await db.user.findUnique({ where: { email } });
+    expect(user?.lockedReason).toBe("admin");
+    expect(user?.lockedUntil).toBeNull();
+    // Auto-unlock can never clear it either.
+    const lock = await checkAccountLock(email);
+    expect(lock.locked).toBe(true);
+    expect(lock.reason).toBe("admin");
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  it("H2 (order race): admin lock applied WHILE a brute-force lock is already active keeps the permanent admin lock", async () => {
+    const email = "h2-lock-c@test.com";
+    await db.user.create({ data: { email, passwordHash: "x" } });
+    await lockAccountForBruteForce(email); // temporary brute-force lock first
+    await adminLockAccount(email); // admin locks permanently afterwards
+    // A later brute-force event must not downgrade back.
+    await lockAccountForBruteForce(email);
+    const user = await db.user.findUnique({ where: { email } });
+    expect(user?.lockedReason).toBe("admin");
+    expect(user?.lockedUntil).toBeNull();
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  it("H2: brute-force lock on a NORMAL account still works (regression guard — no over-blocking)", async () => {
+    const email = "h2-lock-d@test.com";
+    await db.user.create({ data: { email, passwordHash: "x" } });
+    await lockAccountForBruteForce(email);
+    const user = await db.user.findUnique({ where: { email } });
+    expect(user?.lockedReason).toBe("brute_force");
+    expect(user?.lockedUntil).not.toBeNull();
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  // ─── Deep-audit H3: admin lock + password reset revoke API keys ───
+
+  it("H3: adminLockAccount revokes all the owner's active API keys", async () => {
+    const email = "h3-lock-a@test.com";
+    const u = await db.user.create({ data: { email, passwordHash: "x" } });
+    await db.apiKey.create({
+      data: { keyHash: "h3-hash-1", prefix: "mg_live_h3", name: "k1", environment: "production", scopes: "full", userId: u.id },
+    });
+    await db.apiKey.create({
+      data: { keyHash: "h3-hash-2", prefix: "mg_live_h3", name: "k2", environment: "production", scopes: "full", userId: u.id, revokedAt: new Date() },
+    });
+    await adminLockAccount(email);
+    const k1 = await db.apiKey.findUnique({ where: { keyHash: "h3-hash-1" } });
+    const k2 = await db.apiKey.findUnique({ where: { keyHash: "h3-hash-2" } });
+    expect(k1?.revokedAt).not.toBeNull(); // revoked by the admin lock
+    expect(k2?.revokedAt).not.toBeNull(); // still revoked (idempotent)
+    await db.apiKey.deleteMany({ where: { userId: u.id } });
     await db.user.deleteMany({ where: { email } });
   });
 });

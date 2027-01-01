@@ -4,6 +4,13 @@ import { parseBody } from "@/lib/http";
 import { verifyEmailSchema } from "@/lib/validation";
 import { consumeOtp } from "@/lib/otp/verifier";
 import { setSessionCookie } from "@/lib/auth/session";
+import {
+  clearSignupFlowCookie,
+  consumeSignupFlow,
+  readSignupFlowCookieFromRequest,
+  resolveSignupFlowForVerify,
+  verifyFlowToken,
+} from "@/lib/auth/signup-flow";
 import { preflightOtpVerify } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
 import { logger } from "@/lib/logger";
@@ -89,15 +96,45 @@ export async function POST(req: Request) {
         );
     }
 
+    // ─── SAFE CLAIMING (deep-audit H1) ─────────────────────────────────────
+    // The consumed OTP proves the caller controls this email inbox. The
+    // credentials to apply come from the `signup_flow` httpOnly cookie the
+    // SIGNUP route set on the browser that SUBMITTED them — an attacker's
+    // signup stores credentials on the attacker's browser and can therefore
+    // never be applied by the victim's verification. No cookie / no matching
+    // record → activation-only (no credential write).
+    const flowCookie = readSignupFlowCookieFromRequest(req);
+    const flow = await resolveSignupFlowForVerify({
+      cookieValue: flowCookie,
+      userId: user.id,
+    });
+
     // Mark the user verified AND select the authoritative sessionVersion from
     // the SAME update result — so the session is issued from current DB state,
     // not a stale lookup. This is the issuance contract: the JWT's
     // sessionVersion must equal the DB value at the moment of issuance.
+    // Flow credentials (when resolved) are applied in the SAME atomic update.
     const updated = await db.user.update({
       where: { id: user.id },
-      data: { emailVerified: true },
+      data: {
+        emailVerified: true,
+        ...(flow
+          ? {
+              passwordHash: flow.passwordHash,
+              ...(flow.fullName !== null ? { fullName: flow.fullName } : {}),
+            }
+          : {}),
+      },
       select: { id: true, email: true, sessionVersion: true },
     });
+
+    // One-time apply: mark the consumed flow record so it can never be
+    // re-applied (e.g. by a later verification replay).
+    let verifyRes: ReturnType<typeof apiOk>;
+    if (flow) {
+      const consumedId = verifyFlowToken(flowCookie);
+      if (consumedId) await consumeSignupFlow(consumedId);
+    }
 
     await setSessionCookie({
       sub: updated.id.toString(),
@@ -106,7 +143,9 @@ export async function POST(req: Request) {
       sessionVersion: updated.sessionVersion,
     });
 
-    return apiOk({ message: "Email verified. Welcome!" });
+    verifyRes = apiOk({ message: "Email verified. Welcome!" });
+    if (flow) clearSignupFlowCookie(verifyRes as unknown as import("next/server").NextResponse);
+    return verifyRes;
 
   } catch (err) {
     // Safe logging: use the centralized logger + bounded safeErrorRep — never

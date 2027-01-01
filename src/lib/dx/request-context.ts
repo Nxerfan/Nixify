@@ -1,9 +1,19 @@
+import { getClientIp } from "@/lib/security";
 import { NextRequest, NextResponse } from "next/server";
 import { createHash } from "crypto";
 import { db } from "@/lib/db";
 import { verifyApiKey, hasScope, newRequestId, type VerifiedKey } from "./api-keys";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
+
+/**
+ * SYSTEM-KEY budgets (deep-audit M-Auth-5) — ownerless admin-managed keys
+ * are bounded per key per time window (shared DB buckets) instead of being
+ * truly unlimited. Generous enough for legit platform integrations, far
+ * below "unbounded OTP mail".
+ */
+export const SYSTEM_KEY_PER_MINUTE = 300;
+export const SYSTEM_KEY_PER_HOUR = 6_000;
 
 /**
  * v1 API request context — handles API key auth, request ID generation, and
@@ -48,10 +58,14 @@ export function extractBearer(req: NextRequest): string | null {
   return m ? m[1].trim() : null;
 }
 
-export function getClientIpV1(req: NextRequest): string {
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim();
-  return req.headers.get("x-real-ip") ?? "unknown";
+export /**
+ * TRUSTED-PROXY-AWARE v1 IP extraction (deep-audit M-Auth-4) — delegates to
+ * the shared parser (right-most non-private XFF hop / platform x-real-ip).
+ * The old left-most rule let clients forge a fresh per-IP bucket and poison
+ * the v1 request logs + IP block list.
+ */
+function getClientIpV1(req: NextRequest): string {
+  return getClientIp(req as unknown as Request);
 }
 
 /**
@@ -127,8 +141,41 @@ export function withApiKey(
     if (apiKey.userId) {
       entitlement = await checkUsage(apiKey.userId, FEATURE_KEYS.API_MESSAGES);
     } else {
-      // System key (no owner) — allow, but flag as unlimited so we don't lie in headers.
-      entitlement = { allowed: true, remaining: "unlimited", resetAt: null };
+      // SYSTEM KEY (no owner) — M-Auth-5 (deep audit): previously these keys
+      // were TRULY unlimited (no plan, no quota, no per-key budget) — an
+      // admin-created platform key could send unbounded OTP mail up to the
+      // per-IP limiter. Least-privilege fix: a bounded per-KEY budget
+      // (burst + hourly ceiling via the shared DB-backed rate limiter, shared
+      // across serverless invocations) + distinct audit logging. Per-email
+      // OTP limits and lockouts still apply downstream.
+      const { rateLimit } = await import("@/lib/ratelimit");
+      const burst = await rateLimit(`syskey_min:${apiKey.keyId}`, SYSTEM_KEY_PER_MINUTE, 60_000);
+      if (!burst.allowed) {
+        logger.warn("system_key_rate_limited", { component: "dx", keyId: apiKey.keyId, window: "minute" });
+        return errorResponse(
+          requestId,
+          429,
+          "rate_limited",
+          "System key rate limit exceeded. Please slow down.",
+          req,
+          apiKey.keyId,
+        );
+      }
+      const hourly = await rateLimit(`syskey_hour:${apiKey.keyId}`, SYSTEM_KEY_PER_HOUR, 3_600_000);
+      if (!hourly.allowed) {
+        logger.warn("system_key_rate_limited", { component: "dx", keyId: apiKey.keyId, window: "hour" });
+        return errorResponse(
+          requestId,
+          429,
+          "rate_limited",
+          "System key hourly limit exceeded.",
+          req,
+          apiKey.keyId,
+        );
+      }
+      // Bounded budget consumed — entitlement surfaces as allowed with the
+      // rate headers below carrying the live limits.
+      entitlement = { allowed: true };
     }
     if (!entitlement.allowed) {
       const status = entitlement.reason === "rate_limited" ? 429 : 402;

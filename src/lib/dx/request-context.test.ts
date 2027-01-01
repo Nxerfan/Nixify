@@ -41,6 +41,9 @@ vi.mock("@/lib/security", () => ({
   isIpBlocked: vi.fn(() => Promise.resolve({ blocked: false })),
   enforceIpSendLimit: vi.fn(() => Promise.resolve({ allowed: true })),
   enforceIpVerifyLimit: vi.fn(() => Promise.resolve({ allowed: true })),
+  // M-Auth-4: getClientIpV1 now delegates to the shared trusted-proxy-aware
+  // parser. Deterministic test double (no headers in these tests).
+  getClientIp: vi.fn(() => "127.0.0.1"),
 }));
 
 vi.mock("@/lib/db", () => ({

@@ -88,7 +88,7 @@ export interface VerifiedKey {
   userId?: number | null;
   environment?: string;
   scopes?: string;
-  reason?: "not_found" | "revoked" | "expired" | "invalid_format" | "env_mismatch";
+  reason?: "not_found" | "revoked" | "expired" | "invalid_format" | "env_mismatch" | "account_locked";
 }
 
 /**
@@ -120,6 +120,29 @@ export async function verifyApiKey(rawKey: string, ip?: string): Promise<Verifie
   // item 5.)
   if (record.environment === "development" && isProductionLikeRuntime()) {
     return { ok: false, reason: "env_mismatch", keyId: record.id };
+  }
+  // ACCOUNT-STATE ENFORCEMENT (deep-audit H3): every API-key request must
+  // honor the owning user's account state. A locked account (brute-force OR
+  // admin permanent lock) loses programmatic access immediately — keys are
+  // not a side door around the lock. Load only the lock fields (one extra
+  // indexed PK lookup). Ownerless system keys (userId = null) have no user
+  // state to enforce here and are quota-gated in the request context.
+  if (record.userId !== null && record.userId !== undefined) {
+    const owner = await db.user.findUnique({
+      where: { id: record.userId },
+      select: { lockedReason: true, lockedUntil: true },
+    });
+    if (owner) {
+      const permanentlyLocked = owner.lockedReason === "admin" && owner.lockedUntil === null;
+      const temporarilyLocked =
+        owner.lockedUntil !== null && owner.lockedUntil.getTime() > Date.now();
+      if (permanentlyLocked || temporarilyLocked) {
+        return { ok: false, reason: "account_locked", keyId: record.id };
+      }
+    } else {
+      // Owner deleted — the key is an orphan credential. Fail closed.
+      return { ok: false, reason: "revoked", keyId: record.id };
+    }
   }
   // Update last-used (best-effort, non-blocking).
   db.apiKey.update({

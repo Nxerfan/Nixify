@@ -80,14 +80,25 @@ export type SeedGuardResult =
   | { ok: true }
   | { ok: false; code: string; message: string };
 
-/** True when the runtime context is a production or preview deployment. */
+/**
+ * True when the runtime context is a production or preview deployment.
+ *
+ * FAIL-CLOSED (deep-audit M-Auth-2): the ONLY non-production contexts are an
+ * EXPLICIT NODE_ENV of "development" or "test". Anything else — including a
+ * self-hosted server with NODE_ENV unset — is production, so seeding a
+ * default-credential admin there fails closed.
+ */
 export function isProductionSeedContext(env: {
   NODE_ENV?: string;
   VERCEL_ENV?: string;
 }): boolean {
-  if ((env.NODE_ENV ?? "").trim() === "production") return true;
+  const nodeEnv = (env.NODE_ENV ?? "").trim().toLowerCase();
+  if (nodeEnv === "development" || nodeEnv === "test") return false;
+  if (nodeEnv === "production") return true;
   const v = (env.VERCEL_ENV ?? "").trim().toLowerCase();
-  return v === "production" || v === "preview";
+  if (v === "production" || v === "preview") return true;
+  // Unknown/missing runtime context → assume production (fail closed).
+  return true;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
