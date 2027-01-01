@@ -7,7 +7,11 @@
  *
  * Commands:
  *   nixify version                                                Print the version.
- *   nixify login <api-key>                                        Save the API key locally.
+ *   nixify login [<api-key>]                                      Save the API key locally. With no
+ *                                                                  argument the key is prompted with
+ *                                                                  HIDDEN input; passing it as an argv
+ *                                                                  value works but prints a warning
+ *                                                                  (argv is visible in `ps`/history).
  *   nixify logout                                                 Delete the local config.
  *   nixify config                                                 Print current config (redacted).
  *   nixify config set baseUrl <url>                               Set the base URL.
@@ -111,9 +115,62 @@ function getConfigFile() {
 
 // ---- Config helpers ---------------------------------------------------------
 
+/**
+ * deep-audit M-SC-6 — refuse to touch the config through a symlink. lstat's
+ * (they do NOT follow symlinks) the config FILE and every parent directory up
+ * to (and including) the home dir root of the config path. A planted symlink
+ * at any of those points could redirect where the API key is written (or feed
+ * a forged config on read), so the CLI refuses instead of following it.
+ *
+ * @param {string} file    Absolute config file path.
+ * @param {"read"|"write"} action  Used in the error message.
+ * @throws {Error} descriptive error when a symlink (or unexpected lstat
+ *   failure) is detected. A missing component is NOT an error (the write path
+ *   creates the directory; the read path just means "no config yet").
+ */
+function assertConfigPathIsSafe(file, action) {
+  const homeRoot = os.homedir();
+  const lstatOrNull = (p) => {
+    try {
+      return fs.lstatSync(p);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return null; // missing is fine
+      throw err;
+    }
+  };
+  // The config file itself must not be a symlink.
+  const fileStat = lstatOrNull(file);
+  if (fileStat && fileStat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to ${action} the config: "${file}" is a symlink. Remove the symlink first — a planted symlink could redirect your API key anywhere.`,
+    );
+  }
+  // Every parent directory, up to the home dir root, must not be a symlink.
+  let current = path.dirname(file);
+  for (let guard = 0; guard < 128; guard++) {
+    const dirStat = lstatOrNull(current);
+    if (dirStat && dirStat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to ${action} the config: "${current}" is a symlink. Remove the symlink first — a planted symlink could redirect your API key anywhere.`,
+      );
+    }
+    if (current === homeRoot || current === path.parse(current).root) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 function loadConfig() {
+  const file = getConfigFile();
   try {
-    const raw = fs.readFileSync(getConfigFile(), "utf-8");
+    assertConfigPathIsSafe(file, "read");
+  } catch (e) {
+    process.stderr.write(`Error: ${e.message}\n`);
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(file, "utf-8");
     return JSON.parse(raw);
   } catch {
     return null;
@@ -122,8 +179,16 @@ function loadConfig() {
 
 function saveConfig(cfg) {
   const dir = getConfigDir();
+  const file = getConfigFile();
+  // deep-audit M-SC-6 (a) — refuse (throw) BEFORE any write if the file or any
+  // parent directory up to the home root is a symlink.
+  assertConfigPathIsSafe(file, "write");
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(getConfigFile(), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  // deep-audit M-SC-6 (b) — writeFileSync's `mode` only applies at file
+  // CREATION, so a pre-existing 0o644 file kept its loose mode. chmod
+  // explicitly to tighten it on every save.
+  fs.chmodSync(file, 0o600);
 }
 
 function deleteConfig() {
@@ -158,6 +223,108 @@ function resolveIdempotencyKey(explicitKey) {
     return envKey.trim();
   }
   return randomUUID();
+}
+
+// ---- Interactive prompts (deep-audit M-SC-5) ---------------------------------
+
+/**
+ * deep-audit M-SC-5 — muted (no-echo) prompt for secrets such as the API key.
+ *
+ * When input is a TTY: switch to raw mode, capture keystrokes one by one,
+ * echo only asterisks (backspace supported), resolve on Enter / Ctrl-D, and
+ * resolve `null` on Ctrl-C (cancelled). The typed value is NEVER echoed.
+ *
+ * When input is NOT a TTY (pipe / script / test): fall back to a plain
+ * readline question — there is no local echo to suppress in that mode.
+ * EOF resolves "" (never leaves the caller hanging).
+ *
+ * @param {string} question            Prompt text shown to the user.
+ * @param {object} [opts]
+ * @param {NodeJS.ReadableStream} [opts.input]   Default: process.stdin.
+ * @param {NodeJS.WritableStream} [opts.output] Default: process.stdout.
+ * @returns {Promise<string|null>} The entered value, or null on Ctrl-C.
+ */
+function promptMuted(question, opts = {}) {
+  const input = opts.input || process.stdin;
+  const output = opts.output || process.stdout;
+  return new Promise((resolve) => {
+    const useRawMode = Boolean(input.isTTY) && typeof input.setRawMode === "function";
+    if (!useRawMode) {
+      // Non-TTY fallback — plain readline question (no local echo to hide).
+      const rl = readline.createInterface({ input, output });
+      let settled = false;
+      const settle = (answer) => {
+        if (settled) return;
+        settled = true;
+        try { rl.close(); } catch { /* already closed */ }
+        resolve(answer);
+      };
+      rl.question(question, (answer) => settle(answer));
+      rl.on("close", () => settle("")); // EOF — never leave the caller hanging
+      return;
+    }
+
+    // TTY path — raw mode, keystroke capture, asterisk echo only.
+    input.setRawMode(true);
+    input.resume();
+    output.write(question);
+    let value = "";
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      input.removeListener("data", onData);
+      try { input.setRawMode(false); } catch { /* already restored */ }
+      try { input.pause(); } catch { /* ignore */ }
+      output.write("\n");
+      resolve(val);
+    };
+    const onData = (chunk) => {
+      const s = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      for (const ch of s) {
+        if (ch === "\r" || ch === "\n" || ch === "\u0004") {
+          finish(value); // Enter / Ctrl-D — submit
+          return;
+        }
+        if (ch === "\u0003") {
+          finish(null); // Ctrl-C — cancelled
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          // Backspace — remove the last char and erase its asterisk.
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            output.write("\b \b");
+          }
+          continue;
+        }
+        if (ch >= " ") {
+          // Printable character — record it, echo only an asterisk.
+          value += ch;
+          output.write("*");
+        }
+      }
+    };
+    input.on("data", onData);
+  });
+}
+
+/** Plain (echoing) question — for non-secret input such as the base URL. */
+function promptQuestion(question, opts = {}) {
+  const input = opts.input || process.stdin;
+  const output = opts.output || process.stdout;
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input, output });
+    let settled = false;
+    const settle = (answer) => {
+      if (settled) return;
+      settled = true;
+      try { rl.close(); } catch { /* already closed */ }
+      resolve(answer);
+    };
+    rl.question(question, (answer) => settle(answer));
+    rl.on("close", () => settle(""));
+  });
 }
 
 // ---- API helpers ------------------------------------------------------------
@@ -272,14 +439,46 @@ function cmdVersion() {
   return 0;
 }
 
+/**
+ * deep-audit M-SC-5 — `nixify login <api-key>` puts the key in argv, where it
+ * is visible to every process on the machine (`ps`) and preserved in shell
+ * history. Behavior:
+ *   - key via argv: STILL ACCEPTED (backward compat), but a warning is
+ *     printed to STDERR recommending NIXIFY_API_KEY or the hidden-input
+ *     prompt. The key itself is NEVER echoed anywhere.
+ *   - no key on argv: prompt for it with the muted (no-echo) prompt. This
+ *     branch returns a Promise; the argv branch stays synchronous.
+ */
 function cmdLogin(args) {
-  const apiKey = args[0];
+  const apiKey = args && args[0];
   if (!apiKey) {
-    process.stderr.write("Usage: nixify login <api-key>\n");
+    return promptMuted("Enter your Nixify API key (mg_live_* or mg_test_*) — input hidden: ").then((answered) => {
+      const key = (answered || "").trim();
+      if (!key) {
+        process.stderr.write("No API key provided. Aborting.\n");
+        return 1;
+      }
+      return persistLogin(key);
+    });
+  }
+  process.stderr.write(
+    "Warning: the API key was passed as a command-line argument — it is visible to other processes (ps) and stored in your shell history.\n" +
+      "Prefer the NIXIFY_API_KEY environment variable, or run `nixify login` with no argument / `nixify init` for a hidden-input prompt.\n",
+  );
+  return persistLogin(apiKey);
+}
+
+/** Shared login persistence: save the key, report, return the exit code. */
+function persistLogin(apiKey) {
+  const existing = loadConfig() || {};
+  try {
+    saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
+  } catch (e) {
+    // deep-audit M-SC-6 — refused write (e.g. planted symlink): clear error,
+    // nothing was written.
+    process.stderr.write(`Error: ${e.message}\n`);
     return 1;
   }
-  const existing = loadConfig() || {};
-  saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
   process.stdout.write(`Logged in. API key saved to ${getConfigFile()}\n`);
   process.stdout.write(`Try: nixify send-otp user@example.com\n`);
   return 0;
@@ -310,7 +509,13 @@ function cmdConfig(args) {
     }
     const cfg = loadConfig() || { apiKey: null };
     cfg.baseUrl = url;
-    saveConfig(cfg);
+    try {
+      saveConfig(cfg);
+    } catch (e) {
+      // deep-audit M-SC-6 — refused write (e.g. planted symlink).
+      process.stderr.write(`Error: ${e.message}\n`);
+      return 1;
+    }
     process.stdout.write(`Base URL set to: ${url}\n`);
     return 0;
   }
@@ -428,33 +633,31 @@ async function cmdSendMessage(args) {
 }
 
 async function cmdInit() {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question("Enter your Nixify API key (mg_live_* or mg_test_*): ", (apiKey) => {
-      const key = (apiKey || "").trim();
-      if (!key) {
-        rl.close();
-        process.stderr.write("No API key provided. Aborting.\n");
-        resolve(1);
-        return;
-      }
-      rl.question(`Base URL (default: ${DEFAULT_BASE_URL}): `, (baseUrlInput) => {
-        const baseUrl = (baseUrlInput || "").trim() || DEFAULT_BASE_URL;
-        const check = validateBaseUrl(baseUrl);
-        if (!check.ok) {
-          rl.close();
-          process.stderr.write(`Error: ${check.error}\n`);
-          resolve(1);
-          return;
-        }
-        rl.close();
-        saveConfig({ apiKey: key, baseUrl });
-        process.stdout.write("\nConfigured!\n");
-        process.stdout.write(`Try: nixify send-otp user@example.com\n`);
-        resolve(0);
-      });
-    });
-  });
+  // deep-audit M-SC-5 — the API key is captured with a muted (no-echo)
+  // prompt; it is never echoed by the CLI and never taken from argv.
+  const apiKey = await promptMuted("Enter your Nixify API key (mg_live_* or mg_test_*) — input hidden: ");
+  const key = (apiKey || "").trim();
+  if (!key) {
+    process.stderr.write("No API key provided. Aborting.\n");
+    return 1;
+  }
+  const baseUrlInput = await promptQuestion(`Base URL (default: ${DEFAULT_BASE_URL}): `);
+  const baseUrl = (baseUrlInput || "").trim() || DEFAULT_BASE_URL;
+  const check = validateBaseUrl(baseUrl);
+  if (!check.ok) {
+    process.stderr.write(`Error: ${check.error}\n`);
+    return 1;
+  }
+  try {
+    saveConfig({ apiKey: key, baseUrl });
+  } catch (e) {
+    // deep-audit M-SC-6 — refused write (e.g. planted symlink).
+    process.stderr.write(`Error: ${e.message}\n`);
+    return 1;
+  }
+  process.stdout.write("\nConfigured!\n");
+  process.stdout.write(`Try: nixify send-otp user@example.com\n`);
+  return 0;
 }
 
 function cmdHelp() {
@@ -462,7 +665,11 @@ function cmdHelp() {
 
 Commands:
   version                                    Print the CLI version.
-  login <api-key>                            Save your API key locally.
+  login [<api-key>]                          Save your API key locally. With no argument the
+                                             key is prompted with HIDDEN input. Passing it as
+                                             an argument works but warns: argv is visible in
+                                             the process list and shell history — prefer
+                                             NIXIFY_API_KEY or the hidden prompt.
   logout                                     Delete the local config.
   config                                     Print the current config (key redacted).
   config set baseUrl <url>                   Set the base URL (default: ${DEFAULT_BASE_URL}).
@@ -475,7 +682,7 @@ Commands:
   send-message <to> <template-slug> [--var key=value]...
                                              Send a transactional email from one of your
                                              templates. Repeat --var for each variable.
-  init                                       Interactive setup (prompts for API key).
+  init                                       Interactive setup (API key prompt is hidden).
   help                                       Show this usage message.
 
 Idempotency-Key (send flows):
@@ -559,6 +766,8 @@ module.exports = {
   loadConfig,
   saveConfig,
   deleteConfig,
+  promptMuted,
+  promptQuestion,
   redactKey,
   getConfigDir,
   getConfigFile,

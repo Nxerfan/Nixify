@@ -3,6 +3,12 @@
 A small, dependency-free Node.js SDK for the [Nixify](https://nixify.ir) email
 OTP platform. Send, verify, and resend one-time passwords over the v1 REST API.
 
+**Scope — OTP only.** This SDK intentionally wraps ONLY the three OTP
+endpoints (`/api/v1/otp/send`, `/api/v1/otp/verify`, `/api/v1/otp/resend`).
+It does **not** cover the rest of the v1 API (transactional messages,
+suppressions, contacts, groups, webhooks, ...). For those, call the REST API
+directly.
+
 > **Availability — repository-only.** This SDK ships **inside the Nixify
 > repository** at [`sdk/nodejs/`](.) and is **not published to npm**. The
 > `package.json` is marked `"private": true`. To use it, copy this folder into
@@ -118,6 +124,9 @@ timeout): it throws a `NixifyError` rather than silently resolving to a
 not-verified result, because an unknown server state must never be treated as a
 legitimate verification failure.
 
+The `timeout` budget covers the **whole** request — headers **and** body: a
+server that resolves the headers but stalls the body still hits the timeout.
+
 `maxRetries` (default `2`) applies **only** to `429` responses.
 
 ## Errors
@@ -131,6 +140,11 @@ Every non-2xx response (and every network/timeout failure) throws a
 | `status`     | HTTP status code (`0` for network/timeout errors).         |
 | `requestId`  | The `X-Request-Id` / `request_id` from the response.        |
 | `docUrl`     | Doc URL for the error code, if the API provided one.        |
+
+A **2xx** response whose body is not valid JSON (wrong `content-type` or an
+unparseable body) throws a `NixifyError` with `code: "invalid_response"` and
+the HTTP status set — it never silently resolves to `{}`. The message includes
+a truncated (~120 chars) body snippet, never the full body.
 
 The API key is **never** included in the error object, its properties, or log
 entries.
@@ -149,7 +163,7 @@ try {
 
 | Option       | Type                          | Default             | Description                       |
 | ------------ | ----------------------------- | ------------------- | --------------------------------- |
-| `baseUrl`    | `string`                      | `https://nixify.ir` | API base URL.                     |
+| `baseUrl`    | `string`                      | `https://nixify.ir` | API base URL. Must be `https://`; plain `http://` is allowed only for `localhost` / `127.0.0.1` / `[::1]` (local dev, any port) — anything else throws `NixifyError` (`code: "invalid_base_url"`) at construction. |
 | `timeout`    | `number`                      | `30000`             | Per-request timeout in ms.        |
 | `maxRetries` | `number`                      | `2`                 | Retries on HTTP 429 only.         |
 | `logger`     | `function` or `{info\|log\|debug}` | noop               | Receives a `LogEntry` per request. |
@@ -158,7 +172,8 @@ try {
 
 You do not need this SDK — the API is plain REST. See the public docs at
 [/docs](https://nixify.ir/docs) for `curl` and `fetch` examples. This SDK is a
-thin convenience layer over the same endpoints.
+thin convenience layer over the **OTP endpoints only**; it does not wrap the
+rest of the v1 API.
 
 ## Tests
 
