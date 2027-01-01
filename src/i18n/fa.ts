@@ -415,6 +415,9 @@ export const fa: Dict = {
     },
     overview: {
       title: "داشبورد",
+      // deep-audit M-DUI-4 — fetch-failure banner + Retry button.
+      loadError: "داده‌های داشبورد شما بارگذاری نشد.",
+      retry: "تلاش دوباره",
       subtitle: "به داشبورد Nixify خود خوش آمدید.",
       welcome: "خوش آمدید",
       yourWidgets: "ابزارک‌های شما",

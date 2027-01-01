@@ -409,6 +409,9 @@ export const en = {
     },
     overview: {
       title: "Dashboard",
+      // deep-audit M-DUI-4 — fetch-failure banner + Retry button.
+      loadError: "Could not load your dashboard data.",
+      retry: "Retry",
       subtitle: "Welcome back to your Nixify dashboard.",
       welcome: "Welcome back",
       yourWidgets: "Your Widgets",

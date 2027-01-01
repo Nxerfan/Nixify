@@ -46,6 +46,14 @@ export interface UserProfile {
   initials: string;
 }
 
+/**
+ * deep-audit M-DUI-4 — error codes surfaced by the hook (previously every
+ * non-OK response silently rendered zeros):
+ *   - "fetch_failed": a dashboard endpoint answered non-OK (non-401/403).
+ *   - "network_error": the request itself threw (offline / network failure).
+ */
+export type DashboardErrorCode = "fetch_failed" | "network_error";
+
 /** Parse the /api/dashboard/stats payload defensively (defaults on absence). */
 function parseStats(data: Record<string, unknown>): DashboardStats {
   return {
@@ -66,7 +74,12 @@ export function useDashboardData() {
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // deep-audit M-DUI-4 — errors are surfaced (with a code the page can
+  // localize) instead of silently rendering zeros.
+  const [error, setError] = useState<DashboardErrorCode | null>(null);
+  // deep-audit M-DUI-4 — 401/403 on any dashboard endpoint means the session
+  // expired: the page redirects to /auth instead of showing zeros.
+  const [authExpired, setAuthExpired] = useState(false);
 
   const fetchAll = useCallback(async () => {
     setLoading(true);
@@ -74,7 +87,9 @@ export function useDashboardData() {
     try {
       // 1. Fetch real user profile
       const profileRes = await fetch("/api/profile/me", { cache: "no-store" });
-      if (profileRes.ok) {
+      if (profileRes.status === 401 || profileRes.status === 403) {
+        setAuthExpired(true);
+      } else if (profileRes.ok) {
         const profileData = await profileRes.json();
         const user = profileData.user;
         if (user) {
@@ -98,23 +113,33 @@ export function useDashboardData() {
             initials,
           });
         }
+      } else {
+        setError("fetch_failed");
       }
 
       // 2. Fetch real stats (user-scoped, no admin required)
       const statsRes = await fetch("/api/dashboard/stats", { cache: "no-store" });
-      if (statsRes.ok) {
+      if (statsRes.status === 401 || statsRes.status === 403) {
+        setAuthExpired(true);
+      } else if (statsRes.ok) {
         const statsData = await statsRes.json();
         setStats(parseStats(statsData));
+      } else {
+        setError("fetch_failed");
       }
 
       // 3. Fetch real activity (user-scoped)
       const activityRes = await fetch("/api/dashboard/activity", { cache: "no-store" });
-      if (activityRes.ok) {
+      if (activityRes.status === 401 || activityRes.status === 403) {
+        setAuthExpired(true);
+      } else if (activityRes.ok) {
         const activityData = await activityRes.json();
         setActivity(activityData.activities || []);
+      } else {
+        setError("fetch_failed");
       }
     } catch {
-      setError("Failed to load dashboard data.");
+      setError("network_error");
     } finally {
       setLoading(false);
     }
@@ -140,5 +165,5 @@ export function useDashboardData() {
     return () => clearInterval(interval);
   }, []);
 
-  return { stats, activity, profile, loading, error, refetch: fetchAll };
+  return { stats, activity, profile, loading, error, authExpired, refetch: fetchAll };
 }
