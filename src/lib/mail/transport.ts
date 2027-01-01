@@ -154,8 +154,17 @@ export class SmtpMailTransport implements MailTransport, MailSender {
 }
 
 /**
- * Development-only transport. Writes the full email to stdout.
- * NEVER selected in production.
+ * Development-only transport. Writes a BOUNDED SUMMARY of the message to
+ * stdout — NEVER the body. NEVER selected in production.
+ *
+ * deep-audit M-SMTP-3 — this transport used to print the FULL text/plain
+ * body to stdout. For OTP mail that body contains the one-time code itself,
+ * and dev-server stdout is captured by CI logs, terminal history and shared
+ * tooling with far weaker access control than the recipient's mailbox.
+ * Now only the envelope metadata is logged: to, subject, body LENGTHS and a
+ * messageId-ish token — the text and html bodies are never printed.
+ * (The production gate that refuses MAIL_TRANSPORT=console in production is
+ * unchanged — this remains a dev-only transport.)
  */
 export class ConsoleMailTransport implements MailTransport, MailSender {
   async send(arg: MailMessage | string, subject?: string, text?: string, html?: string) {
@@ -163,17 +172,21 @@ export class ConsoleMailTransport implements MailTransport, MailSender {
       typeof arg === "string"
         ? { to: arg, subject: subject ?? "", text: text ?? "", html: html ?? "" }
         : arg;
+    const messageId = `console-${Date.now()}`;
+    // Bounded fields — even a hostile dev payload cannot blow up the log line.
+    const bound = (s: string, max: number) =>
+      s.length <= max ? s : `${s.slice(0, max)}…`;
     console.log(
       [
-        "--------------------  DEV MAIL (console transport)  --------------------",
-        `To:      ${message.to}`,
-        `Subject: ${message.subject}`,
-        "---- text/plain ----",
-        message.text,
-        "-----------------------------------------------------------------------",
-      ].join("\n"),
+        "DEV MAIL (console transport) — body suppressed",
+        `To: ${bound(message.to, 254)}`,
+        `Subject: ${bound(message.subject, 200)}`,
+        `Text: ${message.text.length} chars`,
+        `Html: ${message.html.length} chars`,
+        `MessageId: ${messageId}`,
+      ].join(" | "),
     );
-    return { messageId: `console-${Date.now()}` };
+    return { messageId };
   }
 }
 
