@@ -77,6 +77,15 @@ import {
 
 const RUN = process.env.RUN_DELIVERABILITY_INTEGRATION === "1";
 
+// STRICT-RECHECK ITEM 19 — this suite launches real broadcasts (marketing
+// mail), so the fail-closed postal-address gate must see a configured
+// address. The gate itself (refusal without it) stays covered by
+// src/lib/broadcasts/marketing-compliance.test.ts and the two explicit
+// unset-env tests in the broadcast suite.
+if (RUN && !process.env.MARKETING_POSTAL_ADDRESS) {
+  process.env.MARKETING_POSTAL_ADDRESS = "Nixify Test HQ, 123 Test St, Tehran, Iran";
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Fake provider for deterministic test sends (mirror of messaging/service.test.ts).
@@ -2678,10 +2687,16 @@ describe.skipIf(!RUN)("Deliverability — DB integration (Phase 11)", () => {
     // Arm the fault: the BroadcastRecipient terminal CAS throws.
     __setDeliverabilityTestFault("post-provider-recipient-cas-fail");
 
-    // processBroadcast will throw during the recipient's finalization.
-    await expect(
-      processBroadcast(broadcast!.id, fakeProvider),
-    ).rejects.toThrow("post-provider-recipient-cas-fail");
+    // STRICT-RECHECK ITEM 20 — a post-provider per-recipient exception is
+    // CONTAINED by error isolation: the tick resolves (batch survives) and
+    // the recipient stays stuck in DISPATCHING — the ambiguity machinery
+    // below (recoverAbandonedDispatches) resolves it terminally, never by
+    // auto-re-dispatch. (Pre-item-20 this fault rejected the whole
+    // processBroadcast call — the stale expectation this test corrected.)
+    const isolated = await processBroadcast(broadcast!.id, fakeProvider);
+    expect(isolated.processed).toBe(1);
+    expect(isolated.sent).toBe(0);
+    expect(isolated.failed).toBe(0);
 
     __clearDeliverabilityTestFault();
 

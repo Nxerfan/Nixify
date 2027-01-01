@@ -510,6 +510,101 @@ export async function createDelivery(opts: CreateDeliveryInput): Promise<CreateD
   };
 }
 
+
+/**
+ * STRICT-RECHECK ITEM 20/21 — delivery-row REUSE + RE-ARM (CI fix).
+ *
+ * Migration 20260922000000_add_provider_deliverability enforces (BLOCKER #4
+ * partial unique indexes) at most ONE EmailDelivery row per
+ * (userId, broadcastRecipientId) and per (userId, emailMessageId) when
+ * non-null. A bounded re-attempt — a re-queued broadcast recipient (item 20)
+ * or a re-claimed/adopted EmailMessage (items 21/22) — reaches delivery
+ * creation a SECOND time for the same source row, so it must REUSE the
+ * existing delivery row and RE-ARM it for the new attempt (terminal
+ * `failed`/`deferred` → `queued`, fresh provider name) instead of inserting
+ * a second row, which the partial unique index rejects (P2002).
+ *
+ * Rows in any other state (`provider_accepted`, `delivered`, `bounced`,
+ * `complained`, `rejected`, `unknown`) are NEVER re-armed — those outcomes
+ * are not provably-not-sent, and re-sending could duplicate mail.
+ */
+export async function acquireDelivery(opts: CreateDeliveryInput): Promise<CreateDeliveryResult> {
+  const where =
+    opts.broadcastRecipientId != null
+      ? { userId: opts.userId, broadcastRecipientId: opts.broadcastRecipientId }
+      : opts.emailMessageId != null
+        ? { userId: opts.userId, emailMessageId: opts.emailMessageId }
+        : null;
+
+  if (where) {
+    const rearm = await db.emailDelivery.updateMany({
+      where: {
+        ...where,
+        currentStatus: { in: [DELIVERY_STATUSES.FAILED, DELIVERY_STATUSES.DEFERRED] },
+      },
+      data: {
+        currentStatus: DELIVERY_STATUSES.QUEUED,
+        lastErrorCode: null,
+        provider: opts.provider,
+      },
+    });
+    if (rearm.count === 1) {
+      const row = await db.emailDelivery.findFirstOrThrow({
+        where,
+        select: { id: true, deliveryId: true },
+      });
+      return { id: row.id, deliveryId: row.deliveryId, currentStatus: DELIVERY_STATUSES.QUEUED };
+    }
+    if (rearm.count > 1) {
+      // Impossible under the partial unique indexes — fail loud, never guess.
+      throw new Error("delivery_reuse_conflict");
+    }
+  }
+
+  // No re-armable row — first attempt (or no correlation key): create fresh.
+  // A P2002 here means a row exists in a NON-re-armable state (or a
+  // concurrent insert raced us): re-read, and re-arm only if provably
+  // re-armable; otherwise surface the conflict so callers never blindly
+  // double-insert.
+  try {
+    return await createDelivery(opts);
+  } catch (err: any) {
+    if (err?.code === "P2002" && where) {
+      const existing = await db.emailDelivery.findFirst({
+        where,
+        orderBy: { id: "asc" },
+        select: { id: true, deliveryId: true, currentStatus: true },
+      });
+      if (
+        existing &&
+        (existing.currentStatus === DELIVERY_STATUSES.FAILED ||
+          existing.currentStatus === DELIVERY_STATUSES.DEFERRED)
+      ) {
+        const rearm = await db.emailDelivery.updateMany({
+          where: {
+            ...where,
+            id: existing.id,
+            currentStatus: { in: [DELIVERY_STATUSES.FAILED, DELIVERY_STATUSES.DEFERRED] },
+          },
+          data: {
+            currentStatus: DELIVERY_STATUSES.QUEUED,
+            lastErrorCode: null,
+            provider: opts.provider,
+          },
+        });
+        if (rearm.count === 1) {
+          return {
+            id: existing.id,
+            deliveryId: existing.deliveryId,
+            currentStatus: DELIVERY_STATUSES.QUEUED,
+          };
+        }
+      }
+    }
+    throw err;
+  }
+}
+
 /**
  * Update a delivery row after the provider.send() call returned.
  *

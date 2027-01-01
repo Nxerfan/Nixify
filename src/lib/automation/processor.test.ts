@@ -964,9 +964,56 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     });
     expect(events.length).toBe(1);
 
-    // Job is retried (pending) — NOT completed, NOT failed.
+    // Job is terminally FAILED — provider_error is the AMBIGUOUS bucket
+    // (mid-session socket death: the mail MAY have been delivered), so it is
+    // NEVER auto-retried (STRICT-RECHECK ITEM 21/22; the transient codes that
+    // DO retry are covered by the sibling test below and by
+    // processor-error.test.ts "send returns failed + provider_error →
+    // failJob (ambiguous — the old retry was a fake)").
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("failed");
+    expect(fresh!.failedAt).not.toBeNull();
+    expect(fresh!.completedAt).toBeNull();
+  });
+
+  it("TRANSIENT messaging failure (provider_retryable — provably not sent) → job RETRIED (pending)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "transient-retry-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, {
+      enabled: true,
+      templateId: tmpl.id,
+    });
+
+    vi.mocked(sendTransactionalEmail).mockResolvedValue({
+      messageId: "msg-transient-retry",
+      status: "failed",
+      replay: false,
+      created: true,
+      errorCode: "provider_retryable",
+      errorMessage: "Email provider delivery failed.",
+    });
+
+    const email = "transient-retry@example.com";
+    const payload = buildPayload({ email });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+
+    await processOtpVerifiedJob(queuedJob);
+
+    // Same permanence contract: contact + event survive the failure.
+    const contact = await db.contact.findUnique({
+      where: { userId_email: { userId: userA, email } },
+    });
+    expect(contact).not.toBeNull();
+    expect(
+      await db.contactEvent.count({ where: { contactId: contact!.id, type: "otp.verified" } }),
+    ).toBe(1);
+
+    // Provably-not-sent → retried with backoff, NOT completed, NOT failed.
     const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
     expect(fresh!.status).toBe("pending");
+    expect(fresh!.failedAt).toBeNull();
+    expect(fresh!.completedAt).toBeNull();
   });
 
   it("messaging quota exhaustion (MessagingQuotaError thrown) → job RETRIED (transient — resets next period)", async () => {

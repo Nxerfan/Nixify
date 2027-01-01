@@ -71,6 +71,7 @@ import type { EmailProvider } from "@/lib/messaging/providers/provider";
 import { ProviderError } from "@/lib/messaging/providers/provider";
 import {
   createDelivery,
+  acquireDelivery,
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
   markDeliveryUnknown,
@@ -1427,7 +1428,12 @@ async function processRecipient(
   // (provider, providerMessageId) and update its state. For SMTP
   // (deliveryWebhooks=false) the row stays in `provider_accepted` — there is
   // no upstream feedback loop to advance it.
-  const delivery = await createDelivery({
+  //
+  // STRICT-RECHECK ITEM 20 — acquireDelivery() REUSES + RE-ARMS the existing
+  // delivery row on a bounded re-attempt (the DB's partial unique index
+  // allows only ONE row per (userId, broadcastRecipientId); a re-queued
+  // recipient re-entering dispatch must not insert a second one).
+  const delivery = await acquireDelivery({
     userId: recipient.userId,
     sourceType: DELIVERY_SOURCES.BROADCAST,
     broadcastRecipientId: recipient.id,

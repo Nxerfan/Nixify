@@ -43,6 +43,7 @@ import type { EmailProvider } from "./providers/provider";
 import { ProviderError } from "./providers/provider";
 import {
   createDelivery,
+  acquireDelivery,
   updateDeliveryAfterProviderSend,
   markDeliveryFailed,
   markDeliveryUnknown,
@@ -584,7 +585,13 @@ export async function sendTransactionalEmail(
   // sourceType="transactional" + emailMessageId correlation lets future
   // provider webhooks (when a webhook-capable provider is configured) resolve
   // the delivery row by (provider, providerMessageId). For SMTP, no webhooks.
-  const delivery = await createDelivery({
+  //
+  // STRICT-RECHECK ITEM 21/22 — a re-claimed (provably-not-sent FAILED) or
+  // adopted (stale pending) row re-enters this creation step on its genuine
+  // re-send: acquireDelivery() REUSES + RE-ARMS the existing delivery row
+  // (the DB's partial unique index allows only ONE row per
+  // (userId, emailMessageId)) instead of inserting a second one.
+  const delivery = await acquireDelivery({
     userId: req.userId,
     sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
     emailMessageId: messageRow.messageId,

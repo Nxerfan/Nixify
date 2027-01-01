@@ -5,6 +5,14 @@ import { resolve } from "path";
 
 const RUN = process.env.RUN_BILLING_INTEGRATION === "1";
 
+// STRICT-RECHECK ITEM 19 — the launch-route tests POST real broadcast
+// launches (marketing mail), so the fail-closed postal-address gate must see
+// a configured address. Refusal without it is covered by
+// src/lib/broadcasts/marketing-compliance.test.ts.
+if (RUN && !process.env.MARKETING_POSTAL_ADDRESS) {
+  process.env.MARKETING_POSTAL_ADDRESS = "Nixify Test HQ, 123 Test St, Tehran, Iran";
+}
+
 /**
  * PHASE 14 — Plans, Pricing & Billing tests.
  *
