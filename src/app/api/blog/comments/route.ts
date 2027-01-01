@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { z } from "zod";
 import { parseBody } from "@/lib/http";
@@ -12,7 +12,6 @@ import {
   isValidArticleSlug,
 } from "@/lib/blog/comments";
 import { isSupportedLocale, type Locale } from "@/lib/i18n/locales";
-import { safeDb } from "@/lib/blog/safe-db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -30,6 +29,11 @@ const listSchema = z.object({
  * and FA threads do not mix.
  *
  * Anonymous users can read.
+ *
+ * deep-audit L9 — on a DB failure this returns 503 service_unavailable,
+ * NOT 200-with-empty-list: a 200-empty during an outage made the blog look
+ * like every article had zero comments (and cached that lie). Blog PAGES may
+ * keep graceful degradation; APIs must tell the truth.
  */
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
@@ -41,15 +45,24 @@ export async function GET(req: NextRequest) {
   }
   const locale = localeRaw as Locale;
   const page = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
-  // Degrade gracefully when the DB is unavailable (e.g. during build without
-  // DATABASE_URL) — return an empty list rather than 500.
-  const result = await safeDb(() => listComments(slug, locale, page), {
-    comments: [],
-    topLevelCount: 0,
-    totalVisibleCount: 0,
-    hasMore: false,
-  });
-  return apiOk(result);
+  try {
+    const result = await listComments(slug, locale, page);
+    return apiOk(result);
+  } catch (err) {
+    console.warn(
+      "[blog] comments list failed (service_unavailable). Cause:",
+      err instanceof Error ? err.message : String(err).slice(0, 200),
+    );
+    return NextResponse.json(
+      {
+        error: {
+          code: "service_unavailable",
+          message: "Comments are temporarily unavailable. Please try again shortly.",
+        },
+      },
+      { status: 503 },
+    );
+  }
 }
 
 const createSchema = z.object({
