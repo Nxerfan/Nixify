@@ -71,8 +71,10 @@ describe("health endpoint semantics", () => {
   // ─── /api/readyz — DB readiness ─────────────────────────────────────────
 
   describe("GET /api/readyz", () => {
-    it("returns 200 with database: ok when SELECT 1 succeeds", async () => {
-      (db.$queryRaw as ReturnType<typeof vi.fn>).mockResolvedValueOnce([{ "?column?": 1 }]);
+    it("returns 200 with database: ok when SELECT 1 succeeds and the ledger probe is clean", async () => {
+      (db.$queryRaw as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce([{ "?column?": 1 }])
+        .mockResolvedValueOnce([{ unfinished: 0, unresolved_rollbacks: 0 }]);
       const res = await readyzGET();
       const body = await res.json();
       expect(res.status).toBe(200);
@@ -204,7 +206,7 @@ describe("STRICT-RECHECK ITEM 29 — schema compatibility (health + readyz)", ()
   it("unfinished _prisma_migrations rows → /api/health 503 (degraded is NON-200)", async () => {
     vi.mocked(db.$queryRaw)
       .mockResolvedValueOnce([{ "?column?": 1 }]) // SELECT 1 — DB reachable
-      .mockResolvedValueOnce([{ count: 2 }]); // 2 unfinished migrations
+      .mockResolvedValueOnce([{ unfinished: 2, unresolved_rollbacks: 0 }]); // 2 unfinished migrations
     const { GET } = await import("@/app/api/health/route");
     const res = await GET();
     expect(res.status).toBe(503);
@@ -238,7 +240,7 @@ describe("STRICT-RECHECK ITEM 29 — schema compatibility (health + readyz)", ()
   it("unfinished migrations → /api/readyz 503 with a schema-incompatible error", async () => {
     vi.mocked(db.$queryRaw)
       .mockResolvedValueOnce([{ "?column?": 1 }])
-      .mockResolvedValueOnce([{ count: 1 }]);
+      .mockResolvedValueOnce([{ unfinished: 1, unresolved_rollbacks: 0 }]);
     const { GET } = await import("@/app/api/readyz/route");
     const res = await GET();
     expect(res.status).toBe(503);
@@ -254,6 +256,91 @@ describe("STRICT-RECHECK ITEM 29 — schema compatibility (health + readyz)", ()
     const body = await res.json();
     // apiOk(data) wraps nothing — the data IS the JSON body.
     expect(body.schema).toBe("operational");
+    expect(body.status).toBe("ready");
+  });
+});
+
+// ─── DEEP-AUDIT H19 — schema-health fail-closed upgrade ────────────────────
+// Two states the item-29 probe could NOT see:
+//   1. rolled-back migrations that were never successfully re-applied
+//      (the schema quietly regressed) — previously invisible → 200;
+//   2. probe failures — previously "unknown" → ready 200 (fail-open).
+// Fail-old: against the pre-H19 code every assertion in this block fails
+// because the probe returned operational/unknown for both states.
+
+describe("DEEP-AUDIT H19 — schema-health fail-closed (rolled-back + probe failure)", () => {
+  it("rolled-back migration never re-applied → /api/readyz 503 (fail-old: old probe ignored rollbacks → 200)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ unfinished: 0, unresolved_rollbacks: 1 }]);
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(JSON.stringify(body)).toContain("unfinished migrations");
+  });
+
+  it("rolled-back migration later re-applied successfully → /api/readyz 200 (no false positive)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ unfinished: 0, unresolved_rollbacks: 0 }]);
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.schema).toBe("operational");
+    expect(body.status).toBe("ready");
+  });
+
+  it("rolled-back migration never re-applied → /api/health 503 with the bounded reason (fail-old: old probe → operational → 200)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockResolvedValueOnce([{ unfinished: 0, unresolved_rollbacks: 2 }]);
+    process.env.SMTP_USER = "set";
+    process.env.SMTP_PASS = "set";
+    const { GET } = await import("@/app/api/health/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.data.services.schema.status).toBe("degraded");
+    expect(body.data.services.schema.detail).toContain("unresolved_rolled_back_migrations");
+  });
+
+  it("schema probe FAILURE → /api/readyz 503 — an unproven schema is NOT ready (fail-old: old code returned 200 schema unknown)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      // NOT the missing-ledger case: a permissions/driver failure.
+      .mockRejectedValueOnce(Object.assign(new Error("permission denied for table _prisma_migrations"), { code: "P3006" }));
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(JSON.stringify(body)).toContain("Schema status unavailable");
+  });
+
+  it("schema probe FAILURE → /api/health 503 with schema degraded (fail-old: old code omitted schema → 200)", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockRejectedValueOnce(new Error("insufficient_privilege: cannot query _prisma_migrations"));
+    process.env.SMTP_USER = "set";
+    process.env.SMTP_PASS = "set";
+    const { GET } = await import("@/app/api/health/route");
+    const res = await GET();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.data.services.schema.status).toBe("degraded");
+    expect(body.data.services.schema.detail).toBe("schema_probe_failed");
+  });
+
+  it("missing ledger via P2021 stays the documented dev case: /api/readyz 200 schema unknown", async () => {
+    vi.mocked(db.$queryRaw)
+      .mockResolvedValueOnce([{ "?column?": 1 }])
+      .mockRejectedValueOnce(Object.assign(new Error("The table `public._prisma_migrations` does not exist in the current database."), { code: "P2021" }));
+    const { GET } = await import("@/app/api/readyz/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.schema).toBe("unknown");
     expect(body.status).toBe("ready");
   });
 });

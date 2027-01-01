@@ -68,16 +68,19 @@ export async function GET() {
     });
   }
 
-  // ---- Schema compatibility (CRITICAL for routing — STRICT-RECHECK ITEM 29)
-  // A reachable DB with a half-applied migration set is NOT a healthy app:
-  // every feature touching the missing structures fails while SELECT 1
-  // keeps passing. Unfinished _prisma_migrations rows → incompatible →
-  // HTTP 503 (non-200 for a degraded-but-alive database — the old contract
-  // returned 200 for EVERY degraded state, hiding it from monitors). A
-  // missing _prisma_migrations table (dev/test DB) is "unknown" and does
-  // NOT degrade health.
+  // ---- Schema compatibility (CRITICAL — STRICT-RECHECK ITEM 29 + H19) ----
+  // A reachable DB with a half-applied or rolled-back migration set is NOT a
+  // healthy app: every feature touching the missing structures fails while
+  // SELECT 1 keeps passing. Unfinished OR rolled-back-never-re-applied
+  // _prisma_migrations rows → incompatible → HTTP 503. A schema state that
+  // CANNOT be proven (probe failure) is likewise NOT healthy (H19 fail-
+  // closed). Only a missing _prisma_migrations table (dev/test DB) is
+  // "unknown" and does NOT degrade health.
   const schemaHealth = await checkSchemaCompatibility();
-  if (schemaHealth.status !== "unknown") {
+  const schemaNotHealthy =
+    schemaHealth.status === "incompatible" ||
+    (schemaHealth.status === "unknown" && schemaHealth.probeFailed === true);
+  if (schemaHealth.status !== "unknown" || schemaNotHealthy) {
     services.schema = {
       status: schemaHealth.status === "operational" ? "operational" : "degraded",
       detail: schemaHealth.detail,

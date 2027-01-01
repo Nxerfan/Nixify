@@ -7,9 +7,11 @@ import { checkSchemaCompatibility } from "@/lib/deployment/schema-health";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// 200 only if the DB is reachable AND the schema is compatible (STRICT-RECHECK
-// ITEM 29): a half-applied migration set leaves the app unusable for every
-// feature it touches — readiness must be non-200, not a SELECT-1 green light.
+// 200 only if the DB is reachable AND the schema is provably compatible
+// (STRICT-RECHECK ITEM 29 + DEEP-AUDIT H19): a half-applied migration set —
+// or a schema whose state CANNOT be proven (probe failure) — must never get
+// a SELECT-1 green light. Only the documented dev case (migration ledger
+// table absent) is tolerated as "unknown".
 export async function GET() {
   try {
     await db.$queryRaw`SELECT 1`;
@@ -21,6 +23,15 @@ export async function GET() {
         diagnostic: schema.detail ?? "schema_incompatible",
       });
       return apiError(ERROR_CODES.INTERNAL, "Schema incompatible (unfinished migrations)", 503);
+    }
+    // H19 fail-closed: an unproven schema state (probe error) is NOT ready.
+    if (schema.status === "unknown" && schema.probeFailed) {
+      logger.error("readyz schema probe failed", {
+        component: "readyz",
+        route: "/api/readyz",
+        diagnostic: schema.detail ?? "schema_probe_failed",
+      });
+      return apiError(ERROR_CODES.INTERNAL, "Schema status unavailable", 503);
     }
     return apiOk({ status: "ready", database: "ok", schema: schema.status });
   } catch (err) {
