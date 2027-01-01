@@ -110,10 +110,20 @@ describe("AdminUser.id is never used as a User.id (tenant ownership)", () => {
           const src = stripComments(readFileSync(full, "utf-8"));
           if (src.includes("Number(admin.sub)")) {
             const rel = full.slice(REPO_ROOT.length + 1);
+            // H16 adds one legitimate acting-admin site: the admin plan
+            // grant/revoke route passes AdminUser.id as `adminId` (the
+            // audit-trail identity persisted on the user row) —
+            // adminSetUserPlan(adminId, userId, ...) never resolves a tenant
+            // resource from it. Allowlisted by EXACT path (not a directory
+            // prefix) so future users/* routes stay guarded.
+            const actingAdminSites = new Set([
+              "src/app/api/admin/users/[userId]/plan/route.ts",
+            ]);
             const isAuditSite =
               rel.includes("comments") ||
               rel.includes("broadcasts") ||
-              rel.includes("payments");
+              rel.includes("payments") ||
+              actingAdminSites.has(rel);
             if (!isAuditSite) offenders.push(rel);
           }
         }

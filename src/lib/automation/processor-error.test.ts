@@ -83,6 +83,11 @@ vi.mock("@/lib/db", () => ({
     transactionalTemplate: {
       findFirst: vi.fn(),
     },
+    // H9 per-contact welcome dedupe — the processor pre-checks for an existing
+    // welcome message row before sending.
+    emailMessage: {
+      findFirst: vi.fn(),
+    },
   },
 }));
 
@@ -176,6 +181,7 @@ const mockedEventFindFirst = vi.mocked(db.contactEvent.findFirst);
 const mockedTemplateFindFirst = vi.mocked(db.transactionalTemplate.findFirst);
 const mockedCanAccess = vi.mocked(canAccess);
 const mockedEventCreate = vi.mocked(db.contactEvent.create);
+const mockedWelcomeFindFirst = vi.mocked(db.emailMessage.findFirst);
 
 // ---- helpers --------------------------------------------------------------
 
@@ -254,12 +260,28 @@ function makeSetting(overrides: Partial<Record<string, unknown>> = {}) {
 function setupHappyPath() {
   // Entitlement checks: both CONTACTS and AUTOMATIONS allowed by default.
   mockedCanAccess.mockResolvedValue({ allowed: true, plan: "PRO" } as any);
-  // The processor now uses find-or-create (not upsertContact).
-  mockedContactFindUnique.mockResolvedValue(makeContactResult().contact as any);
+  // H9 flow — the processor calls db.contact.findUnique TWICE on the happy
+  // path with DIFFERENT shapes: (1) the find-or-create pre-check
+  // (where userId_email, full row — null → db.contact.create), and (2) the
+  // H9 marketing-consent gate (where userId_id + select marketingStatus).
+  // A shape-aware implementation (not a Once queue — queues leak across
+  // tests when a path completes before consuming them) answers each call
+  // correctly regardless of order.
+  mockedContactFindUnique.mockImplementation(((args: {
+    select?: Record<string, unknown>;
+  }) => {
+    if (args?.select && "marketingStatus" in args.select) {
+      // H9 consent gate — the contact is positively opted in.
+      return Promise.resolve({ marketingStatus: "subscribed" } as any);
+    }
+    // Find-or-create pre-check — contact absent → processor creates it.
+    return Promise.resolve(null as any);
+  }) as unknown as typeof mockedContactFindUnique);
   mockedContactCreate.mockResolvedValue(makeContactResult().contact as any);
   // ContactEvent create: the processor uses db.contactEvent.create with dedupeKey.
   mockedEventCreate.mockResolvedValue({ id: 1 } as any);
   mockedEventFindFirst.mockResolvedValue(null); // no existing event (legacy)
+  mockedWelcomeFindFirst.mockResolvedValue(null); // H9 dedupe — no prior welcome
   mockedAddEvent.mockResolvedValue(undefined);
   mockedGetSetting.mockResolvedValue(makeSetting() as any);
   mockedTemplateFindFirst.mockResolvedValue({ slug: "welcome" } as any);
@@ -269,7 +291,6 @@ function setupHappyPath() {
     replay: false,
     created: true,
   } as any);
-  mockedContactFindUnique.mockResolvedValue(null);
   mockedComplete.mockResolvedValue(undefined);
   mockedFail.mockResolvedValue(undefined);
   mockedRetry.mockResolvedValue(undefined);
@@ -453,17 +474,22 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
     expect(mockedFail).not.toHaveBeenCalled();
   });
 
-  it("send uses derived idempotency key + correct SendRequest shape", async () => {
+  it("send uses the H9 per-contact welcome idempotency key + correct SendRequest shape", async () => {
     await processOtpVerifiedJob(makeJob());
 
     expect(mockedSend).toHaveBeenCalledTimes(1);
     const sendReq = mockedSend.mock.calls[0][0];
-    // Idempotency key derived from otpCodeId (deterministic — safe for retry).
-    expect(sendReq.idempotencyKey).toBe("automation:otp_verified_welcome:100");
+    // H9 (deep audit): the idempotency key is bound to the CONTACT, not the
+    // otpCodeId — repeated verified OTP purposes (login → signup → reset)
+    // must send at most ONE welcome per contact. The old per-OTP key
+    // (automation:otp_verified_welcome:<otpCodeId>) is exactly the duplicate
+    // welcome behavior H9 removed.
+    expect(sendReq.idempotencyKey).toBe("automation:welcome:contact:5");
     expect(sendReq.userId).toBe(42);
     expect(sendReq.to).toBe("user@test.com");
     expect(sendReq.templateSlug).toBe("welcome");
     expect(sendReq.source).toBe("api_v1");
+    expect(sendReq.mailClass).toBe("marketing");
     // email variable always provided.
     expect(sendReq.variables.email).toBe("user@test.com");
   });
@@ -733,8 +759,10 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
   });
 
   it("uses Contact.name (when present) as the `name` variable", async () => {
+    // A FOUND contact (no create) that is ALSO positively opted in — the H9
+    // consent gate reads marketingStatus off the same mock row.
     mockedContactFindUnique.mockResolvedValue(makeContactResult({
-      contact: { name: "Alice" },
+      contact: { name: "Alice", marketingStatus: "subscribed", marketingConsentSource: "signup" },
     }).contact as any);
 
     await processOtpVerifiedJob(makeJob());
@@ -745,7 +773,7 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
 
   it("omits `name` variable when Contact has empty name", async () => {
     mockedContactFindUnique.mockResolvedValue(makeContactResult({
-      contact: { name: "  " },
+      contact: { name: "  ", marketingStatus: "subscribed", marketingConsentSource: "signup" },
     }).contact as any);
 
     await processOtpVerifiedJob(makeJob());

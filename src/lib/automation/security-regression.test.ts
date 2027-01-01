@@ -27,7 +27,8 @@ vi.mock("@/lib/entitlements/config", async (importOriginal) => {
 });
 
 // Mock the DB — the processor uses db.contact.findUnique/create,
-// db.contactEvent.create (with dedupeKey), db.transactionalTemplate.findFirst.
+// db.contactEvent.create (with dedupeKey), db.transactionalTemplate.findFirst,
+// and (H9) db.emailMessage.findFirst for the per-contact welcome dedupe.
 vi.mock("@/lib/db", () => ({
   db: {
     contact: {
@@ -39,6 +40,9 @@ vi.mock("@/lib/db", () => ({
       create: vi.fn(),
     },
     transactionalTemplate: {
+      findFirst: vi.fn(),
+    },
+    emailMessage: {
       findFirst: vi.fn(),
     },
   },
@@ -156,8 +160,12 @@ interface QueuedJobLike {
 function makeContact() {
   return {
     id: 5, userId: 42, email: "user@test.com", name: null,
-    attributes: {}, source: "otp", marketingStatus: "unknown",
-    marketingConsentSource: null, marketingConsentAt: null,
+    attributes: {}, source: "otp",
+    // H9 (deep audit): the welcome automation is MARKETING-class mail — the
+    // consent gate refuses to send to contacts without POSITIVE consent, so
+    // the default fixture is a positively opted-in contact.
+    marketingStatus: "subscribed",
+    marketingConsentSource: "signup", marketingConsentAt: new Date(),
     createdAt: new Date(), updatedAt: new Date(),
   };
 }
@@ -172,11 +180,24 @@ function makeSetting(enabled = true, compatible = true) {
 
 function setupHappyPath() {
   mockedCanAccess.mockResolvedValue({ allowed: true, plan: "PRO" } as any);
-  mockedContactFindUnique.mockResolvedValue(makeContact() as any);
+  // H9 flow — shape-aware findUnique: the consent gate (userId_id where +
+  // marketingStatus select) must see a subscribed contact; the find-or-create
+  // pre-check (userId_email where) finds the existing row.
+  mockedContactFindUnique.mockImplementation(((args: {
+    where?: Record<string, unknown>;
+    select?: Record<string, unknown>;
+  }) => {
+    if (args?.select && "marketingStatus" in args.select) {
+      return Promise.resolve({ marketingStatus: "subscribed" } as any);
+    }
+    return Promise.resolve(makeContact() as any);
+  }) as unknown as typeof mockedContactFindUnique);
   mockedContactCreate.mockResolvedValue(makeContact() as any);
   mockedEventCreate.mockResolvedValue({ id: 1 } as any);
   mockedGetSetting.mockResolvedValue(makeSetting() as any);
   mockedTemplateFindFirst.mockResolvedValue({ slug: "welcome" } as any);
+  // H9 per-contact welcome dedupe — no prior welcome row exists.
+  vi.mocked(db.emailMessage.findFirst).mockResolvedValue(null as any);
   mockedSend.mockResolvedValue({
     messageId: "msg_1", status: "sent", replay: false, created: true,
   } as any);

@@ -86,11 +86,21 @@ vi.mock("@/lib/db", () => ({
     // so the lookup runs and needs the model in the mock.
     suppressionEntry: {
       findFirst: vi.fn(async () => null), // no active complaint
+      // Item 18 shared-domain cross-tenant deliverability suppression —
+      // issueOtp also queries the ledger with findMany (none active here).
+      findMany: vi.fn(async () => []),
     },
   },
 }));
 
 vi.mock("@/lib/mail/transport", () => ({
+  // The verifier builds the transport via createMailTransportForService("otp")
+  // (the per-service SMTP config refactor). The legacy createMailTransport /
+  // assertMailConfig exports are mocked for compatibility with any other
+  // importers.
+  createMailTransportForService: vi.fn(() => {
+    throw new Error("Missing required env var: SMTP_HOST");
+  }),
   createMailTransport: vi.fn(() => {
     throw new Error("Missing required env var: SMTP_HOST");
   }),

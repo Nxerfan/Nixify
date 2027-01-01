@@ -46,8 +46,15 @@ describe("isProductionSeedContext", () => {
   it("local development is not production", () => {
     expect(isProductionSeedContext({ NODE_ENV: "development" })).toBe(false);
     expect(isProductionSeedContext({ NODE_ENV: "test" })).toBe(false);
-    expect(isProductionSeedContext({})).toBe(false);
-    expect(isProductionSeedContext({ VERCEL_ENV: "" })).toBe(false);
+  });
+
+  it("M-Auth-2 fail-closed: unknown runtime context is production (a self-hosted server with NODE_ENV unset must not be seedable)", () => {
+    // The pre-M-Auth-2 contract returned false for {} — the deep-audit fix
+    // deliberately inverts it: ONLY an explicit "development"/"test" is
+    // non-production; anything unknown/missing fails closed.
+    expect(isProductionSeedContext({})).toBe(true);
+    expect(isProductionSeedContext({ VERCEL_ENV: "" })).toBe(true);
+    expect(isProductionSeedContext({ NODE_ENV: "staging" })).toBe(true);
   });
 });
 

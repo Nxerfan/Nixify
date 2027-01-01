@@ -31,6 +31,9 @@ vi.mock("@/lib/db", () => ({
     // STRICT-RECHECK ITEM 22 — issueOtp's complaint lookup (no active complaint).
     suppressionEntry: {
       findFirst: vi.fn().mockResolvedValue(null),
+      // Item 18 shared-domain cross-tenant deliverability suppression —
+      // issueOtp also queries the ledger with findMany (none active here).
+      findMany: vi.fn().mockResolvedValue([]),
     },
     emailTheme: {
       findFirst: vi.fn().mockResolvedValue(null), // no custom theme → system fallback
