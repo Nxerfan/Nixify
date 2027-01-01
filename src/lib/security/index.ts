@@ -607,7 +607,20 @@ export async function lockAccountForBruteForce(email: string): Promise<void> {
     where: {
       email,
       // Only rows that are NOT permanently admin-locked.
+      //
+      // DEEP-AUDIT M-OTP-4 (H18-exposed latent bug): the previous clause was
+      // `OR: [{ lockedReason: { not: "admin" } }, { lockedUntil: { not: null } }]`
+      // — SQL `<>` semantics exclude NULL, so a user with NULL lock fields
+      // (i.e. EVERY normal account) matched NEITHER arm and the lock updated
+      // ZERO rows: the first-ever brute-force lockout silently failed open.
+      // Inclusion is written POSITIVELY (SQL three-valued logic makes
+      // NOT(A AND B) NULL-filtered when A is NULL): a row qualifies when its
+      // reason is NULL, or a non-admin reason, or it has an expiring (soft)
+      // lock. Only the exact PERMANENT admin lock (reason="admin" AND
+      // lockedUntil=NULL) is excluded — preserving the deep-audit H2
+      // no-downgrade guard.
       OR: [
+        { lockedReason: null },
         { lockedReason: { not: "admin" } },
         { lockedUntil: { not: null } },
       ],

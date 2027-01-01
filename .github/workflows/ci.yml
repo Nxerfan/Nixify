@@ -151,6 +151,9 @@ jobs:
       JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
       TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
       RUN_MESSAGING_INTEGRATION: "1"
+      # H18 — the suppression-enforcement / suppression-toctou suites build
+      # absolute unsubscribe URLs via getAppOrigin() (fails closed when unset).
+      NEXT_PUBLIC_APP_URL: "https://test.example.com"
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 # digest-pinned
@@ -442,6 +445,9 @@ jobs:
       # Required by getAppOrigin() — broadcast tests require absolute HTTPS
       # unsubscribe URLs. Fails closed in production if missing/non-HTTPS.
       NEXT_PUBLIC_APP_URL: "https://test.example.com"
+      # H18 — the scheduling suite exercises quota-paused marketing dispatch,
+      # which is refused without a configured physical postal address.
+      MARKETING_POSTAL_ADDRESS: "Nixify SRL, Test Street 1, Tehran, Tehran 1234567890, Iran"
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 # digest-pinned
@@ -675,6 +681,86 @@ jobs:
         run: bun run test:billing
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+
+  entitlements-http-integration:
+    name: Entitlement HTTP Integration Tests
+    runs-on: ubuntu-latest
+    env:
+      OTP_PEPPER: "ci-vitest-otp-pepper-a1b2c3d4e5f6-not-for-production"
+      JWT_SECRET: "ci-vitest-jwt-secret-a1b2c3d4e5f6-not-for-production"
+      TEST_DATABASE_URL: "postgresql://nixify_test:nixify_test@localhost:5432/nixify_test"
+      # H18 — the entitlement HTTP suite signs USER session JWTs and calls the
+      # REAL route handlers over HTTP against a running app server.
+      NEXT_PUBLIC_APP_URL: "http://localhost:3000"
+      ENTITLEMENTS_HTTP_BASE: "http://localhost:3000"
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 # digest-pinned
+        env:
+          POSTGRES_USER: nixify_test
+          POSTGRES_PASSWORD: nixify_test
+          POSTGRES_DB: nixify_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (digest-pinned)
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0 (digest-pinned)
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: |
+          for i in 1 2 3; do
+            if bun install --frozen-lockfile; then exit 0; fi
+            echo "Install attempt $i failed, retrying in 5s..."
+            sleep 5
+          done
+          echo "Install failed after 3 attempts"
+          exit 1
+
+      - name: Apply migrations to test DB
+        run: DATABASE_URL="$TEST_DATABASE_URL" bunx prisma migrate deploy
+
+      # H18 — this suite used to skip silently in every environment (no server
+      # + no DB = skipped), so the entitlement HTTP gates were never actually
+      # proven. It now runs fail-closed: the server is REQUIRED, and an
+      # unreachable server or DB makes the job RED, never a silent skip.
+      - name: Start the app server (next dev) against the test DB
+        run: |
+          DATABASE_URL="$TEST_DATABASE_URL" \
+          JWT_SECRET="$JWT_SECRET" \
+          OTP_PEPPER="$OTP_PEPPER" \
+          NEXT_PUBLIC_APP_URL="$NEXT_PUBLIC_APP_URL" \
+          nohup bunx next dev -p 3000 > /tmp/app-server.log 2>&1 &
+          echo $! > /tmp/app-server.pid
+
+      - name: Wait for the app server to become reachable (fail-closed)
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://localhost:3000/api/healthz || true)
+            if [ "$code" = "200" ]; then echo "App server ready (attempt $i)."; exit 0; fi
+            sleep 5
+          done
+          echo "::error::App server did not become reachable on :3000 — entitlement HTTP gates cannot be verified."
+          tail -50 /tmp/app-server.log || true
+          exit 1
+
+      - name: Run Entitlement HTTP integration tests (fail-closed)
+        run: bun run test:entitlements-http
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+
+      - name: Always stop the app server
+        if: always()
+        run: |
+          if [ -f /tmp/app-server.pid ]; then kill "$(cat /tmp/app-server.pid)" 2>/dev/null || true; fi
 
   content-tests:
     name: Content Tests
@@ -1133,7 +1219,7 @@ jobs:
   build:
     name: Production Build
     runs-on: ubuntu-latest
-    needs: [quality, contacts-integration, templates-integration, messaging-integration, automation-integration, events-integration, webhooks-integration, groups-import-integration, consent-suppression-integration, broadcasts-integration, deliverability-integration, localization-integration, otp-localization-integration, billing-integration, content-tests, seo-tests, polish-tests, account-deletion-integration, signup-integration, blog-integration, onboarding-integration, security-invariants, sdk-tests, cli, schema-drift, secret-scan, dependency-scan]
+    needs: [quality, contacts-integration, templates-integration, messaging-integration, automation-integration, events-integration, webhooks-integration, groups-import-integration, consent-suppression-integration, broadcasts-integration, deliverability-integration, localization-integration, otp-localization-integration, billing-integration, entitlements-http-integration, content-tests, seo-tests, polish-tests, account-deletion-integration, signup-integration, blog-integration, onboarding-integration, security-invariants, sdk-tests, cli, schema-drift, secret-scan, dependency-scan]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (digest-pinned)
 
