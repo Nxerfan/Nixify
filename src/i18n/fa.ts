@@ -2030,6 +2030,10 @@ source_broadcast: "ارسال انبوه",
       replyCount: "پاسخ",
       viewReplies: "نمایش پاسخ‌ها",
       hideReplies: "پنهان کردن پاسخ‌ها",
+      // deep-audit M-BI-2 — load-more for replies beyond the first page
+      // (previously everything past REPLIES_MAX_FETCH was invisible).
+      moreReplies: "+{count} پاسخ دیگر",
+      loadingMoreReplies: "بارگذاری پاسخ‌های بیشتر…",
       empty: "هنوز نظری ثبت نشده. اولین نفر باشید.",
       confirmDelete: "این نظر حذف شود؟ پاسخ‌ها نیز حذف خواهند شد.",
       errorRateLimited: "نظر بیشتری ارسال کردید. لطفاً کمی صبر کنید و دوباره امتحان کنید.",

@@ -251,29 +251,56 @@ export async function listComments(
   };
 }
 
+/** Result of listReplies — deep-audit M-BI-2: the silent 50-cap is GONE. */
+export interface ReplyListResult {
+  replies: CommentDTO[];
+  /** Total visible replies for the parent (all pages). */
+  total: number;
+  /** true when more pages exist beyond the returned page. */
+  hasMore: boolean;
+}
+
 /**
  * List direct replies to a parent comment — locale-scoped, hidden excluded,
  * subtree-policy applied (replies under a hidden parent are not fetched).
- * Bounded by REPLIES_MAX_FETCH (no unlimited lists — Blocker 4).
+ * Bounded by REPLIES_MAX_FETCH per page (no unlimited lists — Blocker 4).
+ *
+ * deep-audit M-BI-2 — the old implementation capped at REPLIES_MAX_FETCH
+ * SILENTLY: a parent with 80 replies rendered 50 and the remaining 30 were
+ * invisible forever. It now returns {replies, total, hasMore} so the client
+ * can page through and show "+N more replies" / a load-more control.
+ *
+ * @param page  1-based reply page (each page is up to REPLIES_MAX_FETCH).
  */
 export async function listReplies(
   parentId: number,
-): Promise<CommentDTO[]> {
+  page = 1,
+): Promise<ReplyListResult> {
   // Verify the parent is visible (not hidden). If the parent is hidden, the
   // entire subtree is suppressed (Blocker 6).
   const parent = await db.blogComment.findUnique({
     where: { id: parentId },
     select: { hidden: true, locale: true, slug: true },
   });
-  if (!parent || parent.hidden) return [];
-  const rows = await db.blogComment.findMany({
-    where: { parentId, hidden: false },
-    orderBy: { createdAt: "asc" },
-    take: REPLIES_MAX_FETCH,
-  });
+  if (!parent || parent.hidden) return { replies: [], total: 0, hasMore: false };
+  const safePage = Math.max(1, Math.trunc(page));
+  const skip = (safePage - 1) * REPLIES_MAX_FETCH;
+  const [rows, total] = await Promise.all([
+    db.blogComment.findMany({
+      where: { parentId, hidden: false },
+      orderBy: { createdAt: "asc" },
+      skip,
+      take: REPLIES_MAX_FETCH,
+    }),
+    db.blogComment.count({ where: { parentId, hidden: false } }),
+  ]);
   const ids = rows.map(r => r.id);
   const replyCounts = await getReplyCounts(ids);
-  return rows.map(r => toDTO(r, replyCounts.get(r.id) ?? 0));
+  return {
+    replies: rows.map(r => toDTO(r, replyCounts.get(r.id) ?? 0)),
+    total,
+    hasMore: skip + rows.length < total,
+  };
 }
 
 /** Get reply counts for a set of comment ids. Returns Map<id, count>. */
@@ -472,7 +499,7 @@ export async function deleteComment(opts: {
   userId: number;
 }): Promise<{ hardDeleted: boolean; softDeleted: boolean }> {
   const { commentId, userId } = opts;
-  // First, verify ownership AND fetch the authoritative locale + reply count.
+  // First, verify ownership AND fetch the authoritative locale.
   const comment = await db.blogComment.findUnique({
     where: { id: commentId },
     select: { userId: true, deleted: true, locale: true },
@@ -480,30 +507,39 @@ export async function deleteComment(opts: {
   if (!comment || comment.userId !== userId) {
     return { hardDeleted: false, softDeleted: false };
   }
-  // Count direct replies (any user). If > 0 → tombstone. If 0 → hard delete.
-  const replyCount = await db.blogComment.count({
-    where: { parentId: commentId },
-  });
-  if (replyCount > 0) {
-    // Soft-delete: preserve the thread, clear content + identity.
-    // Blocker 4: the tombstone label uses the comment's authoritative DB
-    // locale — NOT a client-supplied value.
-    await db.blogComment.update({
-      where: { id: commentId },
-      data: {
-        deleted: true,
-        deletedAt: new Date(),
-        body: "",
-        authorName: tombstoneLabel(comment.locale as Locale),
-        userId: null,
-      },
+  // deep-audit M-BI-2 — the reply count and the delete/tombstone decision
+  // happen in ONE transaction. The old code read the count, then wrote
+  // separately: a reply landing between the read and the hard-delete got
+  // silently promoted to top-level (ON DELETE SET NULL). Inside the tx the
+  // re-read is atomic with the write, so the tombstone-vs-hard-delete
+  // decision is always made against the CURRENT reply set.
+  return db.$transaction(async (tx) => {
+    // Re-read the reply count INSIDE the transaction (any user). If > 0 →
+    // tombstone. If 0 → hard delete.
+    const replyCount = await tx.blogComment.count({
+      where: { parentId: commentId },
     });
-    return { hardDeleted: false, softDeleted: true };
-  }
-  // Leaf: hard-delete. Replies would have been preserved by SET NULL FK if
-  // any existed, but there are none, so a clean delete is safe.
-  await db.blogComment.delete({ where: { id: commentId } });
-  return { hardDeleted: true, softDeleted: false };
+    if (replyCount > 0) {
+      // Soft-delete: preserve the thread, clear content + identity.
+      // Blocker 4: the tombstone label uses the comment's authoritative DB
+      // locale — NOT a client-supplied value.
+      await tx.blogComment.update({
+        where: { id: commentId },
+        data: {
+          deleted: true,
+          deletedAt: new Date(),
+          body: "",
+          authorName: tombstoneLabel(comment.locale as Locale),
+          userId: null,
+        },
+      });
+      return { hardDeleted: false, softDeleted: true };
+    }
+    // Leaf: hard-delete. No replies exist (verified inside the tx), so a
+    // clean delete is safe — no reply can be orphaned/promoted.
+    await tx.blogComment.delete({ where: { id: commentId } });
+    return { hardDeleted: true, softDeleted: false };
+  });
 }
 
 // ─── Admin moderation ─────────────────────────────────────────────────────

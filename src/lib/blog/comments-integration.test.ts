@@ -37,6 +37,7 @@ import {
   enforceCommentPostLimits,
   COMMENT_RATE_LIMITS,
   COMMENT_PAGE_SIZE,
+  REPLIES_MAX_FETCH,
   CommentError,
 } from "@/lib/blog/comments";
 
@@ -426,14 +427,77 @@ describe.skipIf(!RUN_BLOG_TESTS)("Blog Comments DB Integration", () => {
     expect(page2.hasMore).toBe(false);
   });
 
-  it("replies are bounded (REPLIES_MAX_FETCH)", async () => {
+  it("replies are bounded per page and report hasMore (REPLIES_MAX_FETCH)", async () => {
     const parent = await createComment({ slug: REAL_SLUG, locale: "en", userId: userA.id, authorName: "A", body: "parent" });
     // The bound is 50 — create fewer than that and verify they all come back.
     for (let i = 0; i < 3; i++) {
       await createComment({ slug: REAL_SLUG, locale: "en", userId: userB.id, authorName: "B", body: `r-${i}`, parentId: parent.id });
     }
-    const replies = await listReplies(parent.id);
-    expect(replies.length).toBe(3);
+    // deep-audit M-BI-2 — corrected contract: listReplies returns
+    // {replies, total, hasMore} (the silent cap is gone).
+    const result = await listReplies(parent.id);
+    expect(result.replies.length).toBe(3);
+    expect(result.total).toBe(3);
+    expect(result.hasMore).toBe(false);
+  });
+
+  // ─── deep-audit M-BI-2 — replies pagination hasMore ──────────────────────
+
+  it("a parent with MORE than REPLIES_MAX_FETCH replies pages through them (hasMore + total, no silent loss)", async () => {
+    const parent = await createComment({ slug: REAL_SLUG, locale: "en", userId: userA.id, authorName: "A", body: "parent" });
+    // Seed 52 replies directly (bypassing createComment's rate limits) —
+    // 50 fill page 1, 2 land on page 2. The OLD behavior returned 50 and
+    // silently dropped the last 2.
+    for (let i = 0; i < REPLIES_MAX_FETCH + 2; i++) {
+      await db.blogComment.create({
+        data: {
+          slug: REAL_SLUG,
+          locale: "en",
+          userId: userB.id,
+          authorName: "B",
+          body: `seeded-reply-${i}`,
+          parentId: parent.id,
+        },
+      });
+    }
+
+    const page1 = await listReplies(parent.id, 1);
+    expect(page1.replies).toHaveLength(REPLIES_MAX_FETCH);
+    expect(page1.total).toBe(REPLIES_MAX_FETCH + 2);
+    expect(page1.hasMore).toBe(true);
+    // Ascending order within the page.
+    expect(page1.replies[0].body).toBe("seeded-reply-0");
+    expect(page1.replies[REPLIES_MAX_FETCH - 1].body).toBe(`seeded-reply-${REPLIES_MAX_FETCH - 1}`);
+
+    const page2 = await listReplies(parent.id, 2);
+    expect(page2.replies).toHaveLength(2);
+    expect(page2.total).toBe(REPLIES_MAX_FETCH + 2);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.replies[0].body).toBe(`seeded-reply-${REPLIES_MAX_FETCH}`);
+    expect(page2.replies[1].body).toBe(`seeded-reply-${REPLIES_MAX_FETCH + 1}`);
+
+    // Page 3 is empty but well-formed.
+    const page3 = await listReplies(parent.id, 3);
+    expect(page3.replies).toHaveLength(0);
+    expect(page3.hasMore).toBe(false);
+  });
+
+  it("deleteComment tombstone-vs-hard-delete is decided INSIDE a transaction (real DB)", async () => {
+    // Happy path on the real DB: a parent with a reply is tombstoned, a
+    // leaf is hard-deleted. (The race itself is unit-tested with a mocked
+    // transaction in comments-delete-tx.test.ts.)
+    const parent = await createComment({ slug: REAL_SLUG, locale: "en", userId: userA.id, authorName: "A", body: "parent" });
+    await createComment({ slug: REAL_SLUG, locale: "en", userId: userB.id, authorName: "B", body: "reply", parentId: parent.id });
+    const r = await deleteComment({ commentId: parent.id, userId: userA.id });
+    expect(r).toEqual({ hardDeleted: false, softDeleted: true });
+    // The reply is STILL a reply (not promoted to top-level).
+    const after = await db.blogComment.findFirst({ where: { parentId: parent.id } });
+    expect(after).not.toBeNull();
+    expect(after!.parentId).toBe(parent.id);
+
+    const leaf = await createComment({ slug: REAL_SLUG, locale: "en", userId: userA.id, authorName: "A", body: "leaf" });
+    const r2 = await deleteComment({ commentId: leaf.id, userId: userA.id });
+    expect(r2).toEqual({ hardDeleted: true, softDeleted: false });
   });
 
   // ─── Rate limiting ───────────────────────────────────────────────────────
@@ -483,10 +547,13 @@ describe.skipIf(!RUN_BLOG_TESTS)("Blog Comments DB Integration", () => {
     expect(tombstone!.replyCount).toBe(1);
 
     // The reply is STILL fetchable via listReplies.
-    const replies = await listReplies(parent.id);
-    expect(replies.length).toBe(1);
-    expect(replies[0].body).toBe("reply by userB");
-    expect(replies[0].userId).toBe(userB.id);
+    // deep-audit M-BI-2 — corrected contract: {replies, total, hasMore}.
+    const repliesResult = await listReplies(parent.id);
+    expect(repliesResult.replies.length).toBe(1);
+    expect(repliesResult.replies[0].body).toBe("reply by userB");
+    expect(repliesResult.replies[0].userId).toBe(userB.id);
+    expect(repliesResult.total).toBe(1);
+    expect(repliesResult.hasMore).toBe(false);
   });
 
   // ─── Blocker 2 — total visible count includes replies ───────────────────

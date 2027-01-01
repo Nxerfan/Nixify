@@ -2030,6 +2030,10 @@ source_broadcast: "Broadcast",
       replyCount: "replies",
       viewReplies: "View replies",
       hideReplies: "Hide replies",
+      // deep-audit M-BI-2 — load-more for replies beyond the first page
+      // (previously everything past REPLIES_MAX_FETCH was invisible).
+      moreReplies: "+{count} more replies",
+      loadingMoreReplies: "Loading more replies…",
       empty: "No comments yet. Be the first to share your thoughts.",
       confirmDelete: "Delete this comment? Replies will also be removed.",
       errorRateLimited: "Too many comments. Please wait and try again.",
