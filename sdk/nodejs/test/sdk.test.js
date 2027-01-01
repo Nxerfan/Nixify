@@ -754,3 +754,168 @@ describe("Nixify SDK", () => {
     expect(logEntries[0].attempt).toBe(0);
   });
 });
+
+// ============================================================================
+// deep-audit M-SC-2 — a 2xx response whose body is not valid JSON is a
+// contract violation. The old code silently resolved to {} ; the corrected
+// contract throws NixifyError with code "invalid_response" and the HTTP
+// status included (body snippet truncated to ~120 chars).
+// ============================================================================
+
+describe("M-SC-2 — 2xx non-JSON body throws invalid_response (never silent {})", () => {
+  it("2xx with content-type text/html rejects with invalid_response and the HTTP status", async () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    const mock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (name.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : null) },
+      json: async () => {
+        throw new Error("not JSON");
+      },
+      text: async () => "<html><body>Login page</body></html>",
+    }));
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey");
+    try {
+      await nixify.otp.send({ email: "user@example.com" });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NixifyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.status).toBe(200); // the HTTP status is included
+      expect(err.message).toContain("200");
+      expect(err.message).toContain("text/html"); // names the actual content-type
+      expect(err.message).toContain("Login page"); // truncated body snippet
+    }
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
+  it("2xx with content-type application/json but an unparseable body rejects with invalid_response", async () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    const mock = vi.fn(async () => ({
+      ok: true,
+      status: 201,
+      headers: { get: (name) => (name.toLowerCase() === "content-type" ? "application/json" : null) },
+      json: async () => {
+        throw new SyntaxError("Unexpected token < in JSON");
+      },
+    }));
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey");
+    try {
+      await nixify.otp.send({ email: "user@example.com" });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NixifyError);
+      expect(err.code).toBe("invalid_response");
+      expect(err.status).toBe(201);
+      expect(err.message).toContain("did not parse as JSON");
+    }
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
+  it("the invalid_response message NEVER dumps the whole body (truncated to ~120 chars)", async () => {
+    const { Nixify } = require("../index.js");
+    const body = "<html>" + "A".repeat(500) + "</html>";
+    const mock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/html" },
+      json: async () => {
+        throw new Error("not JSON");
+      },
+      text: async () => body,
+    }));
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey");
+    try {
+      await nixify.otp.send({ email: "user@example.com" });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err.code).toBe("invalid_response");
+      expect(err.message).toContain("A".repeat(100)); // the truncated prefix
+      expect(err.message).not.toContain("A".repeat(118)); // no wholesale dump
+      expect(err.message.length).toBeLessThan(300);
+    }
+  });
+
+  it("2xx with a valid JSON body still resolves as before", async () => {
+    const { Nixify } = require("../index.js");
+    const mock = mockFetch([
+      { status: 200, body: { otp_request_id: "otp-1", request_id: "r1", message: "OTP sent", expires_at: "2026-01-01T00:00:00Z" } },
+    ]);
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey");
+    const result = await nixify.otp.send({ email: "user@example.com" });
+    expect(result.otp_request_id).toBe("otp-1");
+    expect(result.request_id).toBe("r1");
+    expect(result.message).toBe("OTP sent");
+    expect(mock.calls).toHaveLength(1);
+  });
+
+  it("non-2xx with a non-JSON body still degrades gracefully (http_error, NOT invalid_response)", async () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    const mock = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      headers: { get: () => "text/html" },
+      json: async () => {
+        throw new Error("not JSON");
+      },
+      text: async () => "<html>404</html>",
+    }));
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey");
+    try {
+      await nixify.otp.send({ email: "user@example.com" });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NixifyError);
+      expect(err.code).toBe("http_error");
+      expect(err.status).toBe(404);
+    }
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ============================================================================
+// deep-audit M-SC-3 — the abort timer stays armed through body consumption
+// (cleared in a finally AFTER the body parse). A server that resolves headers
+// but stalls the body must hit the configured timeout, not hang forever.
+// ============================================================================
+
+describe("M-SC-3 — a stalled body still hits the configured timeout (no infinite hang)", () => {
+  it("json() that never resolves rejects with a timeout within the configured budget", async () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    const mock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (name.toLowerCase() === "content-type" ? "application/json" : null) },
+      // Headers arrive, but the body never does — res.json() never settles.
+      json: () => new Promise(() => {}),
+    }));
+    globalThis.fetch = mock;
+
+    const nixify = new Nixify("mg_live_mykey", { timeout: 50, maxRetries: 2 });
+    const startedAt = Date.now();
+    try {
+      await nixify.otp.send({ email: "user@example.com" });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NixifyError);
+      expect(err.code).toBe("timeout");
+      expect(err.status).toBe(0);
+    }
+    const elapsed = Date.now() - startedAt;
+    // Rejected BY the 50ms timer — not earlier, and definitely not "never".
+    expect(elapsed).toBeGreaterThanOrEqual(45);
+    expect(elapsed).toBeLessThan(2000);
+    // Timeouts are NEVER retried — exactly one outbound request.
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+});

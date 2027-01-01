@@ -32,10 +32,15 @@
  *                    returns a "verified: false" on an ambiguous outcome.
  *
  * Errors: any non-2xx response throws a `NixifyError` with `code`, `status`,
- * `requestId`, and `docUrl` populated from the API error shape:
+ *   `requestId`, and `docUrl` populated from the API error shape:
  *   { error: { code, message, doc_url }, request_id }
  *   Network failures and timeouts surface as `NixifyError` with code
  *   `"network_error"` or `"timeout"` respectively.
+ *   A 2xx response whose body is not valid JSON (wrong content-type or
+ *   unparseable body) throws `NixifyError` with code `"invalid_response"`
+ *   and the HTTP status set — it never silently resolves to `{}`.
+ *   The configured `timeout` covers fetch AND body consumption: a server
+ *   that stalls the body hits the timeout instead of hanging forever.
  */
 
 "use strict";
@@ -83,7 +88,8 @@ class NixifyError extends Error {
  *
  * Options:
  *   - baseUrl:     API base URL (default: https://nixify.ir)
- *   - timeout:     per-request timeout in ms (default: 30000)
+ *   - timeout:     per-request timeout in ms (default: 30000). Covers fetch
+ *                  AND body consumption.
  *   - maxRetries:  number of retries on HTTP 429 only (default: 2). 5xx,
  *                  network errors, timeouts, and non-429 4xx are NEVER
  *                  retried automatically — see the file header for why.
@@ -129,6 +135,10 @@ class Nixify {
    *   - 5xx: never retry (OTP mutations may have already side-effected state).
    *   - network error / timeout: never retry (ambiguous server state).
    *
+   * Timeout policy (deep-audit M-SC-3): the abort timer stays armed through
+   * body consumption — a server that resolves headers but stalls the body
+   * still hits the configured timeout.
+   *
    * @param {string} method  HTTP method ("POST", "GET", ...)
    * @param {string} path    Path beginning with "/api/v1/..."
    * @param {object} [body]  JSON-serializable request body.
@@ -149,101 +159,177 @@ class Nixify {
         "User-Agent": "@nixify/nodejs/1.0.0",
       };
 
-      let res;
+      // deep-audit M-SC-3 — the abort timer stays armed through body
+      // consumption and is cleared ONLY in the `finally` below, AFTER the
+      // body parse completes (success, failure, or throw). The same total
+      // timeout budget covers fetch + body: a server that stalls the body
+      // (headers resolve, body never arrives) hits the configured timeout
+      // instead of hanging forever.
+      let result; // set on 2xx-with-valid-JSON success
+      let retryDelayMs = null; // set when a 429 should be retried after the finally
       try {
-        res = await fetch(url, {
-          method,
-          headers,
-          body: body !== undefined ? JSON.stringify(body) : undefined,
-          signal: controller.signal,
-        });
-      } catch (err) {
-        clearTimeout(timer);
-        const isAbort = err && (err.name === "AbortError" || controller.signal.aborted);
-        const errorObj = isAbort
-          ? new NixifyError(`Request timed out after ${this.timeout}ms`, { code: "timeout", status: 0 })
-          : new NixifyError(err && err.message ? err.message : "Network error", {
-              code: "network_error",
-              status: 0,
-            });
-        this._log({ method, path, status: 0, durationMs: Date.now() - start, attempt, error: errorObj });
-        // Network errors and timeouts are NEVER retried. A timeout or network
-        // failure means we do not know whether the request reached the server,
-        // so retrying an OTP mutation (send/resend/verify) is unsafe — it could
-        // issue a second OTP or consume a code that the first request already
-        // consumed. Fail closed by throwing.
-        throw errorObj;
-      }
-      clearTimeout(timer);
-
-      const durationMs = Date.now() - start;
-      const requestId = res.headers.get("X-Request-Id");
-      const contentType = res.headers.get("content-type") || "";
-
-      // Parse the body. The Nixify API always returns JSON, but if a proxy
-      // returns HTML (e.g. 404 from a misconfigured base URL), we degrade
-      // gracefully.
-      let json = null;
-      if (contentType.includes("application/json")) {
+        let res;
         try {
-          json = await res.json();
-        } catch {
-          json = null;
+          res = await fetch(url, {
+            method,
+            headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          const isAbort = err && (err.name === "AbortError" || controller.signal.aborted);
+          const errorObj = isAbort
+            ? new NixifyError(`Request timed out after ${this.timeout}ms`, { code: "timeout", status: 0 })
+            : new NixifyError(err && err.message ? err.message : "Network error", {
+                code: "network_error",
+                status: 0,
+              });
+          this._log({ method, path, status: 0, durationMs: Date.now() - start, attempt, error: errorObj });
+          // Network errors and timeouts are NEVER retried. A timeout or network
+          // failure means we do not know whether the request reached the server,
+          // so retrying an OTP mutation (send/resend/verify) is unsafe — it could
+          // issue a second OTP or consume a code that the first request already
+          // consumed. Fail closed by throwing.
+          throw errorObj;
         }
-      }
 
-      // 2xx — success.
-      if (res.ok) {
-        this._log({ method, path, status: res.status, durationMs, attempt, requestId });
-        return json ?? {};
-      }
+        const durationMs = Date.now() - start;
+        const requestId = res.headers.get("X-Request-Id");
+        const contentType = res.headers.get("content-type") || "";
+        const isJsonContentType = contentType.includes("application/json");
 
-      // Build the error from the API error shape:
-      // { error: { code, message, doc_url }, request_id }
-      const errShape = (json && json.error) || {};
-      const errorObj = new NixifyError(errShape.message || `HTTP ${res.status}`, {
-        code: errShape.code || "http_error",
-        status: res.status,
-        requestId: requestId || (json && json.request_id) || null,
-        docUrl: errShape.doc_url || null,
-      });
-
-      // Retry ONLY on 429 (and only if attempts remain). 5xx and non-429 4xx
-      // are never retried — see file header. verify also fails closed here: on
-      // any non-2xx it throws rather than returning a falsy result.
-      const shouldRetry = res.status === 429 && attempt < this.maxRetries;
-      this._log({ method, path, status: res.status, durationMs, attempt, requestId, error: errorObj, willRetry: shouldRetry });
-      if (shouldRetry) {
-        lastError = errorObj;
-        // Honor Retry-After for 429s (seconds only — HTTP-date not supported).
-        // STRICT-RECHECK ITEM 30 — a Retry-After of 60s or more means the
-        // server is demanding a wait longer than any in-call retry should
-        // block for. The old code IGNORED such values and fell through to the
-        // aggressive 500ms fallback backoff — hammering a rate-limited server
-        // that just said "wait a minute". Now: >= 60s → do NOT retry; surface
-        // the demanded wait on the error so callers can schedule properly.
-        const retryAfter = res.headers.get("Retry-After");
-        if (retryAfter) {
-          const retryMs = parseInt(retryAfter, 10) * 1000;
-          if (!isNaN(retryMs) && retryMs >= 0) {
-            if (retryMs >= 60_000) {
-              const waitSeconds = parseInt(retryAfter, 10);
-              const longWait = new NixifyError(
-                `Rate limited — server demands a ${waitSeconds}s wait; not retrying in-call`,
-                { code: "rate_limited", status: 429, requestId: requestId || null },
-              );
-              longWait.retryAfterSeconds = waitSeconds;
-              throw longWait;
+        // Parse the body. The Nixify API always returns JSON. Every body read
+        // is raced against the (still-armed) abort signal so a stalled body
+        // cannot outlive the timeout (deep-audit M-SC-3).
+        const abortBody = abortRejection(controller.signal);
+        abortBody.catch(() => {}); // never an unhandled rejection on the loser
+        let json = null;
+        let jsonParsed = false;
+        if (isJsonContentType) {
+          try {
+            json = await Promise.race([res.json(), abortBody]);
+            jsonParsed = true;
+          } catch (err) {
+            if (err && (err.name === "AbortError" || controller.signal.aborted)) {
+              const timeoutObj = new NixifyError(`Request timed out after ${this.timeout}ms`, {
+                code: "timeout",
+                status: 0,
+              });
+              this._log({
+                method,
+                path,
+                status: 0,
+                durationMs: Date.now() - start,
+                attempt,
+                error: timeoutObj,
+              });
+              throw timeoutObj;
             }
-            await sleep(retryMs);
-            continue;
+            jsonParsed = false;
+            json = null;
           }
         }
-        await sleep(BACKOFF_MS[attempt] ?? BACKOFF_MS[BACKOFF_MS.length - 1]);
-        continue;
+
+        // 2xx — success REQUIRES a JSON body (deep-audit M-SC-2). A 2xx with
+        // a non-JSON content-type or an unparseable body is a contract
+        // violation and used to silently resolve to {} — it now throws
+        // `invalid_response` with the HTTP status included. The body snippet
+        // in the message is truncated so the whole body is never dumped.
+        if (res.ok) {
+          if (!jsonParsed) {
+            let snippet = "";
+            if (!isJsonContentType) {
+              // The body was not consumed by res.json() — grab a short
+              // snippet, still raced against the armed abort timer.
+              try {
+                const text = await Promise.race([res.text(), abortBody]);
+                snippet = truncateBodySnippet(text);
+              } catch {
+                snippet = "";
+              }
+            }
+            const reason = isJsonContentType
+              ? "the body did not parse as JSON"
+              : `content-type is ${contentType || "(none)"}`;
+            const errorObj = new NixifyError(
+              `Invalid response from the Nixify API: HTTP ${res.status} without a valid JSON body (${reason})${
+                snippet ? ` — body: ${snippet}` : ""
+              }`,
+              { code: "invalid_response", status: res.status, requestId },
+            );
+            this._log({ method, path, status: res.status, durationMs, attempt, requestId, error: errorObj });
+            throw errorObj;
+          }
+          this._log({ method, path, status: res.status, durationMs, attempt, requestId });
+          result = json ?? {};
+        } else {
+          // Build the error from the API error shape:
+          // { error: { code, message, doc_url }, request_id }
+          const errShape = (json && json.error) || {};
+          const errorObj = new NixifyError(errShape.message || `HTTP ${res.status}`, {
+            code: errShape.code || "http_error",
+            status: res.status,
+            requestId: requestId || (json && json.request_id) || null,
+            docUrl: errShape.doc_url || null,
+          });
+
+          // Retry ONLY on 429 (and only if attempts remain). 5xx and non-429 4xx
+          // are never retried — see file header. verify also fails closed here: on
+          // any non-2xx it throws rather than returning a falsy result.
+          const shouldRetry = res.status === 429 && attempt < this.maxRetries;
+          this._log({
+            method,
+            path,
+            status: res.status,
+            durationMs,
+            attempt,
+            requestId,
+            error: errorObj,
+            willRetry: shouldRetry,
+          });
+          if (shouldRetry) {
+            lastError = errorObj;
+            // Honor Retry-After for 429s (seconds only — HTTP-date not supported).
+            // STRICT-RECHECK ITEM 30 — a Retry-After of 60s or more means the
+            // server is demanding a wait longer than any in-call retry should
+            // block for. The old code IGNORED such values and fell through to the
+            // aggressive 500ms fallback backoff — hammering a rate-limited server
+            // that just said "wait a minute". Now: >= 60s → do NOT retry; surface
+            // the demanded wait on the error so callers can schedule properly.
+            const retryAfter = res.headers.get("Retry-After");
+            if (retryAfter) {
+              const retryMs = parseInt(retryAfter, 10) * 1000;
+              if (!isNaN(retryMs) && retryMs >= 0) {
+                if (retryMs >= 60_000) {
+                  const waitSeconds = parseInt(retryAfter, 10);
+                  const longWait = new NixifyError(
+                    `Rate limited — server demands a ${waitSeconds}s wait; not retrying in-call`,
+                    { code: "rate_limited", status: 429, requestId: requestId || null },
+                  );
+                  longWait.retryAfterSeconds = waitSeconds;
+                  throw longWait;
+                }
+                retryDelayMs = retryMs;
+              }
+            }
+            if (retryDelayMs === null) {
+              retryDelayMs = BACKOFF_MS[attempt] ?? BACKOFF_MS[BACKOFF_MS.length - 1];
+            }
+          } else {
+            throw errorObj;
+          }
+        }
+      } finally {
+        // deep-audit M-SC-3 — cleared only AFTER fetch + body parse complete.
+        // The backoff sleep (if any) happens outside the armed-timer region.
+        clearTimeout(timer);
       }
 
-      throw errorObj;
+      if (result !== undefined) return result;
+      if (retryDelayMs !== null) {
+        await sleep(retryDelayMs);
+        continue;
+      }
     }
 
     // We only get here if all 429 retries were exhausted.
@@ -320,6 +406,36 @@ class Nixify {
 }
 
 // ---- Helpers ----------------------------------------------------------------
+
+/**
+ * deep-audit M-SC-3 — a promise that rejects with an AbortError as soon as the
+ * given AbortSignal fires. Body reads are raced against it so a server that
+ * stalls the body cannot outlive the request timeout.
+ */
+function abortRejection(signal) {
+  return new Promise((_, reject) => {
+    const onAbort = () => {
+      const err = new Error("The operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * deep-audit M-SC-2 — collapse a response body into a short (<= ~120 chars)
+ * single-line snippet for error messages. The full body is NEVER dumped.
+ */
+function truncateBodySnippet(body, max = 120) {
+  const s = String(body == null ? "" : body).replace(/\s+/g, " ").trim();
+  if (s.length <= max) return s;
+  return `${s.slice(0, max)}…`;
+}
 
 /** Coerce the user-provided logger option into a single function. */
 function normalizeLogger(logger) {
