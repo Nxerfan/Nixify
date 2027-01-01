@@ -2,6 +2,7 @@ import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { getAdmin } from "@/lib/auth/admin";
 import { FEATURE_LIMITS, FEATURE_KEYS, type Plan } from "@/lib/entitlements/config";
+import { purgeStaleImportRows } from "@/lib/imports/service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,6 +64,10 @@ export async function POST() {
       otpEvents: 0,
       requestLogs: 0,
       webhookDeliveries: 0,
+      // deep-audit M-TCI-5 — staged import PII rows (ContactImportRow) purged
+      // by age: abandoned non-terminal imports (> 7 days) and terminal
+      // imports older than 30 days. See purgeStaleImportRows().
+      staleImportRows: 0,
     },
     skipped: [
       "DeviceRequest (no userId — not plan-scoped; left to dedicated TTL process)",
@@ -76,6 +81,14 @@ export async function POST() {
       where: { windowStart: { lt: new Date(Date.now() - 2 * 60 * 60 * 1000) } },
     })
   ).count;
+
+  // deep-audit M-TCI-5 — staged import PII never expired before: the
+  // ContactImportRow table (email/name/attributes from uploaded files) was
+  // NOT pruned by this route, so abandoned imports kept their staged PII
+  // forever. Age-based (not plan-based) — abandonment is not a per-plan
+  // property, and 7/30-day bounds are safe for every plan.
+  const importPurge = await purgeStaleImportRows();
+  results.deleted.staleImportRows = importPurge.rowsDeleted;
 
   const now = Date.now();
 

@@ -302,3 +302,129 @@ async function recoverStaleRows(): Promise<number> {
 function toSummary(imp: { importId: string; status: string; format: string; totalRows: number; validRows: number; invalidRows: number; duplicateRows: number; existingRows: number; importedRows: number; failedRows: number; targetGroupId: number | null; createdAt: Date; confirmedAt: Date | null; completedAt: Date | null; }, newContacts?: number, existingContacts?: number): ImportSummary {
   return { importId: imp.importId, status: imp.status, format: imp.format, totalRows: imp.totalRows, validRows: imp.validRows, invalidRows: imp.invalidRows, duplicateRows: imp.duplicateRows, existingRows: imp.existingRows, importedRows: imp.importedRows, failedRows: imp.failedRows, newContacts: newContacts ?? 0, existingContacts: existingContacts ?? imp.existingRows, targetGroupId: imp.targetGroupId, createdAt: imp.createdAt, confirmedAt: imp.confirmedAt, completedAt: imp.completedAt };
 }
+
+// ---- Stale staged-PII purge (deep-audit M-TCI-5) -----------------------------
+
+/**
+ * Import lifecycle statuses that are NOT terminal. An import stuck in one of
+ * these statuses is mid-flight: its staged ContactImportRow rows (email,
+ * name, attributes — raw PII from the uploaded file) are still expected to
+ * either be processed or abandoned.
+ */
+const NON_TERMINAL_IMPORT_STATUSES = ["parsing", "preview_ready", "queued", "processing"] as const;
+
+/** Terminal import statuses — the lifecycle is finished. */
+const TERMINAL_IMPORT_STATUSES = ["completed", "failed", "cancelled"] as const;
+
+/** Rows of NON-TERMINAL (abandoned) imports are purged after this many days. */
+export const STALE_IMPORT_ROWS_MAX_AGE_DAYS = 7;
+
+/** Rows of TERMINAL imports (an audit record, not pending work) are purged after this many days. */
+export const TERMINAL_IMPORT_ROWS_RETENTION_DAYS = 30;
+
+export interface PurgeStaleImportRowsResult {
+  /** ContactImportRow rows deleted from abandoned NON-TERMINAL imports (> 7 days stale). */
+  staleNonTerminalRows: number;
+  /** ContactImportRow rows deleted from TERMINAL imports older than the retention window. */
+  terminalRows: number;
+  /** Total ContactImportRow rows deleted (both categories). */
+  rowsDeleted: number;
+  /** Abandoned non-terminal imports marked failed with lastError="expired_stale". */
+  importsExpired: number;
+}
+
+/**
+ * deep-audit M-TCI-5 — staged import PII expiration.
+ *
+ * ContactImportRow carries the raw PII of every uploaded file row (email,
+ * name, attributes). Before this fix NOTHING ever deleted those rows for
+ * imports that were never confirmed/processed: a user who uploaded a file
+ * and walked away left that PII staged in the database FOREVER (the admin
+ * cleanup route pruned OtpCode/OtpEvent/RequestLog/WebhookDelivery/
+ * RateLimitBucket but not ContactImportRow).
+ *
+ * Purge rules (age-based, not plan-based — abandonment is not a per-plan
+ * property):
+ *   1. NON-TERMINAL imports (parsing|preview_ready|queued|processing) that
+ *      have been stale for more than STALE_IMPORT_ROWS_MAX_AGE_DAYS (7) have
+ *      ALL their staged rows deleted and are marked failed with
+ *      lastError="expired_stale". ContactImport has no updatedAt column, so
+ *      the last-activity timestamp is lockedAt while a worker holds the
+ *      import, and createdAt otherwise (a fresh lock means a worker is alive
+ *      and the import is NOT abandoned even if it was created long ago).
+ *   2. Rows of TERMINAL imports (completed|failed|cancelled) are deleted
+ *      after TERMINAL_IMPORT_ROWS_RETENTION_DAYS (30), using completedAt /
+ *      failedAt (falling back to createdAt for cancelled imports, which have
+ *      no dedicated timestamp).
+ *
+ * The ContactImport record itself is kept (audit metadata: counts, filename,
+ * status transitions) — only the row-level PII is purged.
+ */
+export async function purgeStaleImportRows(): Promise<PurgeStaleImportRowsResult> {
+  const staleNonTerminalCutoff = new Date(
+    Date.now() - STALE_IMPORT_ROWS_MAX_AGE_DAYS * 24 * 60 * 60 * 1000,
+  );
+  const terminalCutoff = new Date(
+    Date.now() - TERMINAL_IMPORT_ROWS_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+  );
+
+  // 1. Abandoned non-terminal imports (> 7 days with no live worker).
+  const staleImports = await db.contactImport.findMany({
+    where: {
+      status: { in: [...NON_TERMINAL_IMPORT_STATUSES] },
+      OR: [
+        { lockedAt: { lt: staleNonTerminalCutoff } },
+        { lockedAt: null, createdAt: { lt: staleNonTerminalCutoff } },
+      ],
+    },
+    select: { id: true },
+  });
+
+  let staleNonTerminalRows = 0;
+  let importsExpired = 0;
+  if (staleImports.length > 0) {
+    const staleIds = staleImports.map((imp) => imp.id);
+    // Delete the staged PII first — the purge converges even if the status
+    // transition below races with a concurrent state change (the next run
+    // would re-mark the import failed; its rows are already gone).
+    staleNonTerminalRows = (
+      await db.contactImportRow.deleteMany({
+        where: { importId: { in: staleIds } },
+      })
+    ).count;
+
+    for (const imp of staleImports) {
+      // CAS on the non-terminal status: an import that a live worker
+      // completed between the findMany and now is NOT overwritten.
+      const marked = await db.contactImport.updateMany({
+        where: { id: imp.id, status: { in: [...NON_TERMINAL_IMPORT_STATUSES] } },
+        data: { status: "failed", lastError: "expired_stale", failedAt: new Date() },
+      });
+      if (marked.count === 1) importsExpired++;
+    }
+  }
+
+  // 2. Terminal-import rows older than the retention window.
+  const terminalRows = (
+    await db.contactImportRow.deleteMany({
+      where: {
+        import: {
+          status: { in: [...TERMINAL_IMPORT_STATUSES] },
+          OR: [
+            { completedAt: { lt: terminalCutoff } },
+            { failedAt: { lt: terminalCutoff } },
+            // cancelled imports have no dedicated timestamp — fall back to createdAt.
+            { completedAt: null, failedAt: null, createdAt: { lt: terminalCutoff } },
+          ],
+        },
+      },
+    })
+  ).count;
+
+  return {
+    staleNonTerminalRows,
+    terminalRows,
+    rowsDeleted: staleNonTerminalRows + terminalRows,
+    importsExpired,
+  };
+}
