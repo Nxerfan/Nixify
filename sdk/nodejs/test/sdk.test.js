@@ -919,3 +919,60 @@ describe("M-SC-3 — a stalled body still hits the configured timeout (no infini
     expect(mock).toHaveBeenCalledTimes(1);
   });
 });
+
+// ============================================================================
+// deep-audit M-SC-4 — the constructor validates baseUrl BEFORE any request
+// can send the Bearer key. https:// is required; plain http:// is allowed
+// only for localhost / 127.0.0.1 / [::1] (any port, local dev). Malformed
+// URLs and other schemes throw NixifyError with code "invalid_base_url".
+// ============================================================================
+
+describe("M-SC-4 — constructor validates baseUrl (https only; localhost for dev)", () => {
+  it("http:// for a remote host is rejected with code invalid_base_url (key would travel in cleartext)", () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    let thrown = null;
+    try {
+      new Nixify("mg_live_test123", { baseUrl: "http://example.com" });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(NixifyError);
+    expect(thrown.code).toBe("invalid_base_url");
+    expect(thrown.status).toBe(0);
+    expect(thrown.message).toMatch(/cleartext/);
+  });
+
+  it("http://attacker is rejected — the Bearer key must never be sent over plain HTTP", () => {
+    const { Nixify } = require("../index.js");
+    expect(() => new Nixify("mg_live_test123", { baseUrl: "http://attacker.example" })).toThrow(/Invalid baseUrl/);
+  });
+
+  it("https:// base URLs are accepted (custom + default + trailing slash)", () => {
+    const { Nixify } = require("../index.js");
+    expect(new Nixify("mg_live_test123", { baseUrl: "https://api.nixify.ir" }).baseUrl).toBe("https://api.nixify.ir");
+    expect(new Nixify("mg_live_test123", { baseUrl: "https://nixify.ir/" }).baseUrl).toBe("https://nixify.ir");
+    expect(new Nixify("mg_live_test123").baseUrl).toBe("https://nixify.ir"); // default is valid
+  });
+
+  it("http://localhost / 127.0.0.1 / [::1] (any port) are allowed for local dev", () => {
+    const { Nixify } = require("../index.js");
+    expect(new Nixify("mg_live_test123", { baseUrl: "http://localhost:3000" }).baseUrl).toBe("http://localhost:3000");
+    expect(new Nixify("mg_live_test123", { baseUrl: "http://127.0.0.1:3000" }).baseUrl).toBe("http://127.0.0.1:3000");
+    expect(new Nixify("mg_live_test123", { baseUrl: "http://[::1]:3000" }).baseUrl).toBe("http://[::1]:3000");
+    expect(new Nixify("mg_live_test123", { baseUrl: "http://localhost" }).baseUrl).toBe("http://localhost");
+  });
+
+  it("malformed / non-http(s) base URLs are rejected with invalid_base_url", () => {
+    const { Nixify, NixifyError } = require("../index.js");
+    for (const bad of ["not a url", "nixify.ir", "ftp://nixify.ir", "javascript:alert(1)"]) {
+      let thrown = null;
+      try {
+        new Nixify("mg_live_test123", { baseUrl: bad });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown).toBeInstanceOf(NixifyError);
+      expect(thrown.code).toBe("invalid_base_url");
+    }
+  });
+});

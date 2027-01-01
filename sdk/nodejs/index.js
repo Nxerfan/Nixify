@@ -87,7 +87,10 @@ class NixifyError extends Error {
  * Nixify SDK client.
  *
  * Options:
- *   - baseUrl:     API base URL (default: https://nixify.ir)
+ *   - baseUrl:     API base URL (default: https://nixify.ir). MUST be https://;
+ *                  plain http:// is allowed only for localhost/127.0.0.1/[::1]
+ *                  (any port, local dev) — otherwise the constructor throws
+ *                  `NixifyError` with code "invalid_base_url".
  *   - timeout:     per-request timeout in ms (default: 30000). Covers fetch
  *                  AND body consumption.
  *   - maxRetries:  number of retries on HTTP 429 only (default: 2). 5xx,
@@ -102,7 +105,8 @@ class Nixify {
   /**
    * @param {string} apiKey  Nixify API key (mg_live_* or mg_test_*)
    * @param {object} [options]
-   * @param {string} [options.baseUrl]     Default: https://nixify.ir
+   * @param {string} [options.baseUrl]     Default: https://nixify.ir (https://
+   *     required; http:// allowed only for localhost/127.0.0.1/[::1]).
    * @param {number} [options.timeout]
    * @param {number} [options.maxRetries]
    * @param {object|function} [options.logger]
@@ -116,7 +120,19 @@ class Nixify {
     }
     this.apiKey = apiKey;
     // Normalize trailing slash safely
-    this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    const baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    // deep-audit M-SC-4 — validate the base URL BEFORE the first request can
+    // send the Bearer key anywhere. https:// is required; plain http:// is
+    // accepted only for local dev loops (localhost / 127.0.0.1 / [::1], any
+    // port). Malformed URLs and other schemes are rejected up front.
+    const baseCheck = validateBaseUrl(baseUrl);
+    if (!baseCheck.ok) {
+      throw new NixifyError(`Invalid baseUrl "${baseUrl}": ${baseCheck.error}`, {
+        code: "invalid_base_url",
+        status: 0,
+      });
+    }
+    this.baseUrl = baseUrl;
     this.timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.logger = normalizeLogger(options.logger);
@@ -406,6 +422,34 @@ class Nixify {
 }
 
 // ---- Helpers ----------------------------------------------------------------
+
+/**
+ * deep-audit M-SC-4 — validate the API base URL. The API key is sent as a
+ * Bearer token on every request, so a plain-HTTP remote base URL would leak
+ * it in cleartext. https:// is required; http:// is allowed ONLY for local
+ * dev loops (localhost / 127.0.0.1 / [::1], any port).
+ * @returns {{ ok: boolean, error?: string }}
+ */
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function validateBaseUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { ok: false, error: "not a valid absolute URL (expected https://host[:port])" };
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    return { ok: false, error: `unsupported protocol ${u.protocol} — use https://` };
+  }
+  if (u.protocol === "http:" && !LOCAL_HOSTNAMES.has(u.hostname)) {
+    return {
+      ok: false,
+      error: "plain http:// would send your API key in cleartext — use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1])",
+    };
+  }
+  return { ok: true };
+}
 
 /**
  * deep-audit M-SC-3 — a promise that rejects with an AbortError as soon as the
