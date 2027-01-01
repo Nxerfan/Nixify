@@ -46,6 +46,9 @@ const mockState = vi.hoisted(() => ({
   } as Record<string, Array<{ id: number }>>,
   cleanupDeleteCalls: [] as Array<{ table: string; where: unknown }>,
   rateLimitDeleteCalls: [] as Array<{ where: unknown }>,
+  // deep-audit M-TCI-5 — the cleanup route now also purges stale staged
+  // import PII (ContactImportRow) via purgeStaleImportRows().
+  importRowDeleteCalls: [] as Array<{ where: unknown }>,
 
   // --- lockout tests ---
   lockoutFindFirstResult: null as null | {
@@ -127,6 +130,18 @@ vi.mock("@/lib/db", () => ({
     webhookDelivery: {
       deleteMany: vi.fn(async (args: { where: unknown }) => {
         mockState.cleanupDeleteCalls.push({ table: "webhookDelivery", where: args.where });
+        return { count: 0 };
+      }),
+    },
+    // deep-audit M-TCI-5 — models touched by purgeStaleImportRows(), which
+    // the admin cleanup route now calls alongside the plan-scoped purges.
+    contactImport: {
+      findMany: vi.fn(async () => [] as Array<{ id: number }>),
+      updateMany: vi.fn(async () => ({ count: 0 })),
+    },
+    contactImportRow: {
+      deleteMany: vi.fn(async (args: { where: unknown }) => {
+        mockState.importRowDeleteCalls.push({ where: args.where });
         return { count: 0 };
       }),
     },
@@ -236,6 +251,7 @@ describe("Phase 17 FINAL — multi-tenant cleanup retention", () => {
     mockState.admin = { sub: "1" };
     mockState.cleanupDeleteCalls = [];
     mockState.rateLimitDeleteCalls = [];
+    mockState.importRowDeleteCalls = [];
     vi.clearAllMocks();
   });
 
@@ -352,6 +368,28 @@ describe("Phase 17 FINAL — multi-tenant cleanup retention", () => {
       windowStart: { lt: Date };
     };
     expect(where.windowStart.lt).toBeInstanceOf(Date);
+  });
+
+  it("deep-audit M-TCI-5 — purges stale import PII rows alongside the other tables", async () => {
+    const mod = await import("@/app/api/admin/cleanup/route");
+    const res = await mod.POST();
+    expect(res.status).toBe(200);
+
+    // The terminal-import retention purge ALWAYS runs (age-based, not
+    // plan-scoped): rows of terminal imports older than 30 days.
+    expect(mockState.importRowDeleteCalls.length).toBeGreaterThanOrEqual(1);
+    const terminalWhere = mockState.importRowDeleteCalls[0].where as {
+      import: { status: { in: string[] }; OR: unknown[] };
+    };
+    expect(terminalWhere.import.status.in).toContain("completed");
+    expect(terminalWhere.import.status.in).toContain("cancelled");
+
+    // The response reports its own count for the purge.
+    const body = (await res.json()) as {
+      deleted: Record<string, number>;
+    };
+    expect(body.deleted).toHaveProperty("staleImportRows");
+    expect(body.deleted.staleImportRows).toBe(0); // empty mock DB
   });
 
   it("comment no longer claims 'Called by Vercel Cron' (no cron exists)", async () => {
