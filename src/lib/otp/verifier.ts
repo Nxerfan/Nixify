@@ -229,7 +229,7 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
       environment: opts.environment ?? null,
     },
   });
-  const appName = opts.appName ?? process.env.APP_NAME ?? "Nixify";
+  const appName = sanitizeAppNameForEmail(opts.appName);
 
   // Phase 13: ONE canonical rendering pipeline.
   //
@@ -687,6 +687,29 @@ function getPepper(): string {
 //
 // See docs/EMAIL-DELIVERABILITY.md for the full strategy.
 
+/**
+ * H12 (deep audit) — sanitize the BrandKit/app-name string AT THE RENDER
+ * BOUNDARY. The brand-kit API validates control characters at the SAVE
+ * boundary, but the DB may still hold legacy rows written before that
+ * validation (or rows written by other paths), and internal callers may pass
+ * non-string values. The appName is interpolated into the EMAIL SUBJECT
+ * (`${appName}: ${heading}`) and the body — a legacy value containing CR/LF
+ * or other control characters must never reach the transport, regardless of
+ * what the save boundary does (defense in depth, fail closed to the system
+ * name).
+ */
+export function sanitizeAppNameForEmail(value: unknown): string {
+  const fallback = process.env.APP_NAME ?? "Nixify";
+  if (typeof value !== "string") return fallback;
+  // Strip ALL control characters (CR/LF/TAB/NUL…), collapse whitespace, bound.
+  const stripped = value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!stripped) return fallback;
+  return stripped.slice(0, 100);
+}
+
 function renderDefaultOtpEmail(opts: {
   appName: string;
   code: string;
@@ -835,27 +858,31 @@ async function renderEmailForPurpose(opts: {
   /** Phase 13: locale for the system fallback renderer. Required. */
   locale: Locale;
 }): Promise<{ subject: string; text: string; html: string }> {
-  // ---- 1. Resolve effective appName based on user's plan ----
-  let effectiveAppName = opts.appName;
+  // ---- 1. Resolve effective appName based on the user's ENTITLEMENT ----
+  // H12 (deep audit): the gate is the CANONICAL BRAND_KIT entitlement — the
+  // SAME key the brand-kit SAVE route enforces via canAccess — never the raw
+  // User.plan string. Reading the plan string directly let the render gate
+  // and the entitlement config drift apart (a plan-string change or a legacy
+  // row would leak tenant branding to plans that must not have it — the
+  // "FREE bypass"). canAccess is the single source of truth and fails
+  // CLOSED (system name) when the entitlement layer is unavailable.
+  let effectiveAppName = sanitizeAppNameForEmail(opts.appName);
   if (opts.userId) {
     try {
-      const { getUserPlan } = await import("@/lib/entitlements/engine");
-      const plan = await getUserPlan(opts.userId);
-      if (plan === "FREE") {
-        // FREE users always see the system app name
-        effectiveAppName = process.env.APP_NAME ?? "Nixify";
-      } else {
-        // PRO/MAX users can use their Brand Kit's appName
+      const { canAccess } = await import("@/lib/entitlements/engine");
+      const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
+      const branding = await canAccess(opts.userId, FK.BRAND_KIT);
+      if (branding.allowed) {
         const { db } = await import("@/lib/db");
         const brandKit = await db.brandKit.findUnique({
           where: { userId: opts.userId },
         });
         if (brandKit?.appName && brandKit.appName.trim() !== "") {
-          effectiveAppName = brandKit.appName;
+          effectiveAppName = sanitizeAppNameForEmail(brandKit.appName);
         }
       }
     } catch {
-      // best-effort: fall back to the passed appName
+      // best-effort: keep the (already sanitized) passed/system appName
     }
   }
 

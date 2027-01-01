@@ -1137,6 +1137,137 @@ describe.skipIf(!RUN)("Account-deletion email never looks like sign-in (BLOCKER 
   });
 });
 
+
+// ─── H12 (deep audit): OTP subject injection + entitlement gate ------------
+//
+// The BrandKit appName is interpolated into the OTP email subject
+// (`${appName}: ${heading}`) on the custom-theme path. Legacy DB rows (or
+// other write paths) can carry control characters the save-boundary schema
+ // rejects today — the renderer must sanitize at the RENDER boundary
+// (defense in depth), and the branding gate must be the CANONICAL
+// BRAND_KIT entitlement (canAccess), never the raw plan string.
+
+describe.skipIf(!RUN)("OTP appName sanitization + entitlement gate (H12)", () => {
+  const testUserIds: number[] = [];
+
+  function makeTestTransport() {
+    const calls: MailMessage[] = [];
+    const transport = {
+      send: async (msg: MailMessage): Promise<{ messageId: string; accepted: string[]; rejected: Array<{ recipient: string; response?: string }> }> => {
+        calls.push(msg);
+        return { messageId: "test-" + (calls.length + 1), accepted: [String(msg.to ?? "").toLowerCase()], rejected: [] };
+      },
+    };
+    return { transport, calls };
+  }
+
+  async function makeUser(prefix: string, plan: "FREE" | "PRO"): Promise<number> {
+    const { hashPassword } = await import("@/lib/auth/password");
+    const user = await db.user.create({
+      data: {
+        email: `otp-h12-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`,
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan,
+        preferredLocale: "en",
+      },
+    });
+    testUserIds.push(user.id);
+    return user.id;
+  }
+
+  afterAll(async () => {
+    if (testUserIds.length > 0) {
+      await db.otpCode.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.brandKit.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.emailTheme.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.usageTracking.deleteMany({ where: { userId: { in: testUserIds } } });
+      await db.user.deleteMany({ where: { id: { in: testUserIds } } });
+    }
+    await db.$disconnect();
+  });
+
+  it("H12: a legacy BrandKit appName with CR/LF cannot inject into the OTP subject (render-boundary sanitization)", async () => {
+    const userId = await makeUser("inject", "PRO");
+    // Written DIRECTLY to the DB — bypasses the brand-kit API's save-boundary
+    // validation (legacy row / other write path).
+    await db.brandKit.create({
+      data: { userId, appName: "Evil Brand\r\nBCC: victim@evil.example" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-inject-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    const subject = calls[0].subject ?? "";
+    // The subject is a single line with NO control characters, and the
+    // injection payload never reaches the transport.
+    expect(subject).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(calls[0].text ?? "").not.toContain("victim@evil.example\r");
+    expect(calls[0].text ?? "").not.toMatch(/[\r]/);
+    // The sanitized name (control chars collapsed to spaces) is displayed.
+    expect(calls[0].text).toContain("Evil Brand");
+    // 100-char bound.
+    expect(calls[0].text!.split("\n")[0].length).toBeLessThanOrEqual(110);
+  });
+
+  it("H12: a FREE user with a legacy BrandKit row does NOT get tenant branding (canonical BRAND_KIT entitlement gate)", async () => {
+    const userId = await makeUser("free", "FREE");
+    // A legacy BrandKit row exists (saved while the user was PRO, or via an
+    // ungated path). The OLD render gate read the plan STRING — this test
+    // pins the gate to canAccess(BRAND_KIT), which FREE fails.
+    await db.brandKit.create({
+      data: { userId, appName: "FreeUserBrand" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-free-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).not.toContain("FreeUserBrand");
+    expect(calls[0].text).toContain("Nixify");
+  });
+
+  it("H12: a PRO user with a LEGITIMATE appName still gets branded email (no false positive)", async () => {
+    const userId = await makeUser("pro", "PRO");
+    await db.brandKit.create({
+      data: { userId, appName: "AcmeCorp" },
+    });
+
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-pro-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).toContain("AcmeCorp");
+    expect(calls[0].subject ?? "").not.toMatch(/[\u0000-\u001f\u007f]/);
+  });
+
+  it("H12: a non-string appName passed by an internal caller is coerced to the system name (no '[object Object]')", async () => {
+    const userId = await makeUser("nonstring", "PRO");
+    const { transport, calls } = makeTestTransport();
+    await issueOtp({
+      email: `otp-h12-nonstring-${Date.now()}@example.com`, purpose: "login",
+      userId, locale: "en", transport, skipEmailRateLimit: true, ip: null,
+      // Old code interpolated the raw value: an object would render
+      // "[object Object]" into the subject/body.
+      appName: { evil: true } as unknown as string,
+    });
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].text).not.toContain("object Object");
+    expect(calls[0].text).toContain("Nixify");
+  });
+});
+
 // ─── Import db for afterAll cleanup ──────────────────────────────────────
 import { db } from "@/lib/db";
 
