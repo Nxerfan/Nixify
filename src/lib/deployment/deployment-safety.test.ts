@@ -432,3 +432,25 @@ describe("production deployment safety", () => {
     });
   });
 });
+
+// ─── DEEP-AUDIT H17 — CD wait-for-Ready ordering ──────────────────────────
+// The /api/health probe (ITEM 27) MUST come AFTER the exact-SHA deployment
+// reached READY, never before. Fail-old: the pre-H17 cd.yml ran the health
+// probe FIRST — it verified the PREVIOUS deployment (false-pass) or failed
+// while our build was still running (false-fail).
+
+describe("DEEP-AUDIT H17 — cd.yml probes production only AFTER the exact-SHA deployment is Ready", () => {
+  const cd = read(".github/workflows/cd.yml");
+
+  it("the deployment-Ready wait step precedes the /api/health probe step", () => {
+    const waitAt = cd.indexOf("- name: Wait for the Vercel production deployment to become Ready");
+    const healthAt = cd.indexOf("- name: Verify the production app is actually healthy (/api/health)");
+    expect(waitAt, "cd.yml must have a deployment-Ready wait step").toBeGreaterThanOrEqual(0);
+    expect(healthAt, "cd.yml must have an /api/health verification step").toBeGreaterThanOrEqual(0);
+    expect(waitAt, "READY-wait must come BEFORE the health probe (H17 ordering)").toBeLessThan(healthAt);
+  });
+
+  it("documents the H17 ordering rationale", () => {
+    expect(cd).toContain("DEEP-AUDIT H17");
+  });
+});
