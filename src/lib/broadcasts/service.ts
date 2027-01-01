@@ -1189,7 +1189,8 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
   // configures the address.
   assertMarketingPostalAddress();
 
-  for (const recipientId of recipientIds) {
+  for (let idx = 0; idx < recipientIds.length; idx++) {
+    const recipientId = recipientIds[idx];
     result.processed++;
     // STRICT-RECHECK ITEM 20 — ERROR ISOLATION: one recipient's unexpected
     // exception must NEVER abort the remaining batch (previously a single
@@ -1207,13 +1208,34 @@ export async function processBroadcast(broadcastId: number, provider?: EmailProv
         recipientId,
       });
     }
-    // Quota exhausted mid-batch: STOP. The campaign is paused, every claimed
-    // but unprocessed recipient has been safely re-pended by the pause path —
-    // but the remaining claimed recipients in THIS batch must not each burn
-    // contact reads + eligibility + JWE mint + render + quota transactions
-    // just to be denied again. Break with a clear resume condition
-    // (quotaResumeAt) instead of churning through the rest of the batch.
-    if (result.quotaPaused) break;
+    // Quota exhausted mid-batch: STOP. The campaign is paused and the pause
+    // path has re-pended the triggering recipient — but the REMAINING
+    // claimed recipients of THIS batch are still `processing`/locked by this
+    // worker. They must be re-pended too (deep-audit M-BA-3: the old code
+    // left them claimed until the 10-minute stale-recovery sweep — invisible
+    // in-flight state during the pause; the campaign could never finalize
+    // cleanly after quota reset). Then break with a clear resume condition
+    // (quotaResumeAt) instead of churning the rest of the batch through
+    // contact reads + eligibility + mint + render + quota transactions just
+    // to be denied again.
+    if (result.quotaPaused) {
+      const remaining = recipientIds.slice(idx + 1);
+      if (remaining.length > 0) {
+        await db.broadcastRecipient.updateMany({
+          where: {
+            id: { in: remaining },
+            status: RECIPIENT_STATUSES.PROCESSING,
+            lockedBy: workerId,
+          },
+          data: {
+            status: RECIPIENT_STATUSES.PENDING,
+            lockedBy: null,
+            lockedAt: null,
+          },
+        });
+      }
+      break;
+    }
   }
 
   // Try to finalize after the batch.
