@@ -581,3 +581,89 @@ describe("M-SC-5 — argv key exposure + muted (hidden-input) prompt", () => {
     }
   });
 });
+
+// ---- deep-audit M-SC-6 — config file symlink safety ---------------------------
+
+/** Create a planted-symlink setup: realTarget <- symlink at the config file. */
+function plantConfigSymlink() {
+  const realDir = fs.mkdtempSync(path.join(os.tmpdir(), "nixify-real-target-"));
+  const realFile = path.join(realDir, "config.json");
+  fs.writeFileSync(realFile, JSON.stringify({ apiKey: "mg_live_original" }));
+  fs.mkdirSync(path.dirname(cli.getConfigFile()), { recursive: true });
+  fs.symlinkSync(realFile, cli.getConfigFile());
+  return { realDir, realFile };
+}
+
+describe("M-SC-6 — config file symlink safety + 0o600 tightening", () => {
+  it("saveConfig REFUSES to write through a symlinked config.json (no write, clear error)", () => {
+    const { realFile } = plantConfigSymlink();
+    const original = fs.readFileSync(realFile, "utf-8");
+
+    let threw = null;
+    try {
+      cli.saveConfig({ apiKey: "mg_live_new_key_1234567890", baseUrl: "https://nixify.ir" });
+    } catch (e) {
+      threw = e;
+    }
+    expect(threw).toBeTruthy();
+    expect(threw.message).toMatch(/symlink/);
+
+    // Nothing was written through the symlink — the target is untouched.
+    expect(fs.readFileSync(realFile, "utf-8")).toBe(original);
+    expect(fs.lstatSync(cli.getConfigFile()).isSymbolicLink()).toBe(true);
+  });
+
+  it("cmdLogin exits 1 with a clear error when the config file is a planted symlink", () => {
+    plantConfigSymlink();
+    const cap = captureStderr(() => cli.cmdLogin(["mg_live_testkey_1234567890"]));
+    expect(cap.result).toBe(1);
+    expect(cap.out).toMatch(/symlink/);
+    // Still nothing persisted through the link.
+    expect(cli.loadConfig()).toBe(null);
+  });
+
+  it("saveConfig REFUSES when the .nixify directory itself is a symlink", () => {
+    const realDir = fs.mkdtempSync(path.join(os.tmpdir(), "nixify-real-dir-"));
+    fs.symlinkSync(realDir, cli.getConfigDir());
+
+    let threw = null;
+    try {
+      cli.saveConfig({ apiKey: "mg_live_new_key_1234567890", baseUrl: "https://nixify.ir" });
+    } catch (e) {
+      threw = e;
+    }
+    expect(threw).toBeTruthy();
+    expect(threw.message).toMatch(/symlink/);
+    expect(fs.readdirSync(realDir)).toEqual([]); // nothing written through the link
+  });
+
+  it("loadConfig REFUSES to read through a symlinked config.json (clear error, returns null)", () => {
+    plantConfigSymlink();
+
+    const cap = captureStderr(() => cli.loadConfig());
+    expect(cap.result).toBe(null); // the config is not trusted / not read
+    expect(cap.out).toMatch(/symlink/);
+    expect(cap.out).toMatch(/read/);
+  });
+
+  it("save over a pre-existing 0o644 config file tightens the mode to 0o600", () => {
+    fs.mkdirSync(cli.getConfigDir(), { recursive: true });
+    fs.writeFileSync(cli.getConfigFile(), JSON.stringify({ apiKey: "old" }), { mode: 0o644 });
+    fs.chmodSync(cli.getConfigFile(), 0o644); // force the loose mode regardless of umask
+    expect(fs.statSync(cli.getConfigFile()).mode & 0o777).toBe(0o644);
+
+    cli.saveConfig({ apiKey: "mg_test_mode_fix_1234567890", baseUrl: "https://nixify.ir" });
+
+    expect(fs.statSync(cli.getConfigFile()).mode & 0o777).toBe(0o600);
+    expect(cli.loadConfig().apiKey).toBe("mg_test_mode_fix_1234567890");
+  });
+
+  it("a fresh save still lands on 0o600 and normal (non-symlink) paths keep working", () => {
+    const code = cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    expect(code).toBe(0);
+    expect(fs.statSync(cli.getConfigFile()).mode & 0o777).toBe(0o600);
+    const cfg = cli.loadConfig();
+    expect(cfg.apiKey).toBe("mg_live_testkey_1234567890");
+    expect(cfg.baseUrl).toBe("https://nixify.ir");
+  });
+});

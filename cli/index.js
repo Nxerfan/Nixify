@@ -115,9 +115,62 @@ function getConfigFile() {
 
 // ---- Config helpers ---------------------------------------------------------
 
+/**
+ * deep-audit M-SC-6 — refuse to touch the config through a symlink. lstat's
+ * (they do NOT follow symlinks) the config FILE and every parent directory up
+ * to (and including) the home dir root of the config path. A planted symlink
+ * at any of those points could redirect where the API key is written (or feed
+ * a forged config on read), so the CLI refuses instead of following it.
+ *
+ * @param {string} file    Absolute config file path.
+ * @param {"read"|"write"} action  Used in the error message.
+ * @throws {Error} descriptive error when a symlink (or unexpected lstat
+ *   failure) is detected. A missing component is NOT an error (the write path
+ *   creates the directory; the read path just means "no config yet").
+ */
+function assertConfigPathIsSafe(file, action) {
+  const homeRoot = os.homedir();
+  const lstatOrNull = (p) => {
+    try {
+      return fs.lstatSync(p);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return null; // missing is fine
+      throw err;
+    }
+  };
+  // The config file itself must not be a symlink.
+  const fileStat = lstatOrNull(file);
+  if (fileStat && fileStat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to ${action} the config: "${file}" is a symlink. Remove the symlink first — a planted symlink could redirect your API key anywhere.`,
+    );
+  }
+  // Every parent directory, up to the home dir root, must not be a symlink.
+  let current = path.dirname(file);
+  for (let guard = 0; guard < 128; guard++) {
+    const dirStat = lstatOrNull(current);
+    if (dirStat && dirStat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to ${action} the config: "${current}" is a symlink. Remove the symlink first — a planted symlink could redirect your API key anywhere.`,
+      );
+    }
+    if (current === homeRoot || current === path.parse(current).root) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 function loadConfig() {
+  const file = getConfigFile();
   try {
-    const raw = fs.readFileSync(getConfigFile(), "utf-8");
+    assertConfigPathIsSafe(file, "read");
+  } catch (e) {
+    process.stderr.write(`Error: ${e.message}\n`);
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(file, "utf-8");
     return JSON.parse(raw);
   } catch {
     return null;
@@ -126,8 +179,16 @@ function loadConfig() {
 
 function saveConfig(cfg) {
   const dir = getConfigDir();
+  const file = getConfigFile();
+  // deep-audit M-SC-6 (a) — refuse (throw) BEFORE any write if the file or any
+  // parent directory up to the home root is a symlink.
+  assertConfigPathIsSafe(file, "write");
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(getConfigFile(), JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  // deep-audit M-SC-6 (b) — writeFileSync's `mode` only applies at file
+  // CREATION, so a pre-existing 0o644 file kept its loose mode. chmod
+  // explicitly to tighten it on every save.
+  fs.chmodSync(file, 0o600);
 }
 
 function deleteConfig() {
@@ -410,7 +471,14 @@ function cmdLogin(args) {
 /** Shared login persistence: save the key, report, return the exit code. */
 function persistLogin(apiKey) {
   const existing = loadConfig() || {};
-  saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
+  try {
+    saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
+  } catch (e) {
+    // deep-audit M-SC-6 — refused write (e.g. planted symlink): clear error,
+    // nothing was written.
+    process.stderr.write(`Error: ${e.message}\n`);
+    return 1;
+  }
   process.stdout.write(`Logged in. API key saved to ${getConfigFile()}\n`);
   process.stdout.write(`Try: nixify send-otp user@example.com\n`);
   return 0;
@@ -441,7 +509,13 @@ function cmdConfig(args) {
     }
     const cfg = loadConfig() || { apiKey: null };
     cfg.baseUrl = url;
-    saveConfig(cfg);
+    try {
+      saveConfig(cfg);
+    } catch (e) {
+      // deep-audit M-SC-6 — refused write (e.g. planted symlink).
+      process.stderr.write(`Error: ${e.message}\n`);
+      return 1;
+    }
     process.stdout.write(`Base URL set to: ${url}\n`);
     return 0;
   }
@@ -574,7 +648,13 @@ async function cmdInit() {
     process.stderr.write(`Error: ${check.error}\n`);
     return 1;
   }
-  saveConfig({ apiKey: key, baseUrl });
+  try {
+    saveConfig({ apiKey: key, baseUrl });
+  } catch (e) {
+    // deep-audit M-SC-6 — refused write (e.g. planted symlink).
+    process.stderr.write(`Error: ${e.message}\n`);
+    return 1;
+  }
   process.stdout.write("\nConfigured!\n");
   process.stdout.write(`Try: nixify send-otp user@example.com\n`);
   return 0;
