@@ -3,6 +3,7 @@ import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
 import { resendOtpSchema } from "@/lib/validation";
 import { issueOtp } from "@/lib/otp/verifier";
+import { enforceOtpSendLimits } from "@/lib/ratelimit";
 import { resolveRequestUserLocale } from "@/lib/i18n/resolve";
 import { preflightOtpSend } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
@@ -39,7 +40,21 @@ export async function POST(req: Request) {
     // For signup resend: an unverified user may legitimately not exist yet if they
     // never completed signup — but our flow always creates the user first, so a
     // missing user means nothing to resend to. Return a soft 200 to avoid leaking.
+    //
+    // ENUMERATION PARITY (re-audit): the missing path now consumes the SAME
+    // per-email send limiter bucket that issueOtp uses for real accounts, so
+    // hammering a fake address starts answering the SAME 429 at the same
+    // request count as a real address (the pre-fix path never rate-limited —
+    // an existence oracle through rate-limit behavior).
     if (!user) {
+      const limit = await enforceOtpSendLimits(email);
+      if (!limit.allowed) {
+        return apiError(
+          ERROR_CODES.RATE_LIMITED,
+          "Too many codes requested. Please wait a minute and try again.",
+          429,
+        );
+      }
       return apiOk({ message: "If an account exists, a new code was sent." });
     }
 
@@ -75,11 +90,17 @@ export async function POST(req: Request) {
       await issueOtp({ email, purpose, userId: user.id, isResend: true, ip, locale, environment: null });
     } catch (e: any) {
       if (e?.message === "recipient_complained") {
-        return apiError(
-          ERROR_CODES.FORBIDDEN,
-          "This address has filed a spam complaint and cannot receive email, including login codes.",
-          403,
-        );
+        // ENUMERATION PARITY (re-audit): the complaint branch used to return
+        // a distinct 403 — reachable ONLY when the account exists (the
+        // missing-user path soft-200s before issueOtp), a free existence
+        // oracle. /forgot-password already normalizes complaints to a uniform
+        // soft 200; this route now does the same (the complaint is logged
+        // internally and every OTHER send path enforces suppression).
+        logger.warn("auth_resend_otp_recipient_complained", {
+          component: "auth",
+          route: "/api/auth/resend-otp",
+        });
+        return apiOk({ message: "If an account exists, a new code was sent." });
       }
       if (e?.message === "rate_limited") {
         return apiError(

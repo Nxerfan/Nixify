@@ -26,6 +26,18 @@ vi.mock("@/lib/otp/verifier", () => ({
   consumeOtp: consumeOtpMock,
 }));
 
+// RE-AUDIT (enumeration parity): the missing/unverified path consumes the
+// same per-email verify limiter as the real path. Mocked here so unit tests
+// control it; the parity behavior itself is covered in
+// enumeration-resistance.test.ts.
+const otpVerifyLimitState = { allowed: true };
+vi.mock("@/lib/ratelimit", () => ({
+  enforceOtpVerifyLimits: vi.fn(async () => ({
+    allowed: otpVerifyLimitState.allowed,
+    retryAfterSeconds: 60,
+  })),
+}));
+
 vi.mock("@/lib/security/gate", () => ({
   preflightOtpVerify: vi.fn(async () => null),
 }));
@@ -104,6 +116,7 @@ function consumeCall(consumeOtpMock: ReturnType<typeof vi.fn>) {
 beforeEach(() => {
   vi.clearAllMocks();
   dbState.user = makeUser();
+  otpVerifyLimitState.allowed = true;
   consumeOtpMock.mockResolvedValue({
     ok: true,
     decision: "valid",
@@ -374,6 +387,24 @@ describe("POST /api/auth/login-otp — account-enumeration resistance (BLOCKER)"
     const body = await res.json() as Record<string, unknown>;
     expect(res.status).toBe(400);
     expect(body.error).toBe("code_mismatch");
+  });
+
+  // RE-AUDIT (enumeration parity — exact bypass path): the pre-fix
+  // missing/unverified path NEVER consumed the per-email verify limiter, so
+  // hammering a fake address answered 400 forever while a real account began
+  // answering 429 after the same number of probes — an existence oracle
+  // through rate-limit behavior. The fixed path consumes the same bucket and
+  // returns the SAME 429 body as the real path when the bucket trips.
+  it("RE-AUDIT: limiter tripped + nonexistent account → the SAME 429 as a real account", async () => {
+    dbState.user = null;
+    otpVerifyLimitState.allowed = false;
+    const { POST } = await import("@/app/api/auth/login-otp/route");
+    const res = await POST(makeRequest({ email: "nobody@example.com", code: "123456" }));
+    const body = await res.json() as Record<string, unknown>;
+    expect(res.status).toBe(429);
+    expect(body.error).toBe("rate_limited");
+    expect(body.message).toBe("Too many attempts. Please wait a minute and try again.");
+    expect(consumeOtpMock).not.toHaveBeenCalled();
   });
 
   // CRITICAL: explicit indistinguishability comparison. The three responses

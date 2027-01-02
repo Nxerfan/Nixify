@@ -3,6 +3,7 @@ import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
 import { loginOtpSchema } from "@/lib/validation";
 import { consumeOtp } from "@/lib/otp/verifier";
+import { enforceOtpVerifyLimits } from "@/lib/ratelimit";
 import { setSessionCookie } from "@/lib/auth/session";
 import { preflightOtpVerify } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
@@ -109,7 +110,21 @@ export async function POST(req: Request) {
     // a verified account with a wrong OTP. The caller cannot distinguish
     // these three cases. consumeOtp() is NOT called. No session. No
     // emailVerified mutation.
+    //
+    // ENUMERATION PARITY (re-audit): the missing/unverified path consumes the
+    // SAME per-email verify limiter bucket as the real path — the pre-fix
+    // path never rate-limited, so hammering a fake address answered 400
+    // forever while a real account began answering 429 (existence oracle
+    // through rate-limit behavior).
     if (!user || !user.emailVerified) {
+      const limit = await enforceOtpVerifyLimits(email);
+      if (!limit.allowed) {
+        return apiError(
+          ERROR_CODES.RATE_LIMITED,
+          "Too many attempts. Please wait a minute and try again.",
+          429,
+        );
+      }
       return MISMATCH_RESPONSE();
     }
 

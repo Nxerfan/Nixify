@@ -35,6 +35,21 @@ vi.mock("@/lib/security/gate", () => ({
   preflightOtpSend: vi.fn(async () => null),
 }));
 
+// RE-AUDIT (enumeration parity): the missing-account paths now consume the
+// same per-email limiters as the real paths. The parity behavior itself is
+// asserted by the new tests below.
+const limitState = { verifyAllowed: true, sendAllowed: true };
+vi.mock("@/lib/ratelimit", () => ({
+  enforceOtpVerifyLimits: vi.fn(async () => ({
+    allowed: limitState.verifyAllowed,
+    retryAfterSeconds: 60,
+  })),
+  enforceOtpSendLimits: vi.fn(async () => ({
+    allowed: limitState.sendAllowed,
+    retryAfterSeconds: 60,
+  })),
+}));
+
 vi.mock("@/lib/security", () => ({
   getClientIp: vi.fn(() => null),
 }));
@@ -85,6 +100,8 @@ function makeRequest(url: string, body: unknown): NextRequest {
 describe("enumeration resistance: /api/auth/verify-email", () => {
   beforeEach(() => {
     dbState.user = null;
+    limitState.verifyAllowed = true;
+    limitState.sendAllowed = true;
     consumeOtpMock.mockReset();
   });
 
@@ -128,11 +145,34 @@ describe("enumeration resistance: /api/auth/verify-email", () => {
     );
     expect(consumeOtpMock).not.toHaveBeenCalled();
   });
+
+  // RE-AUDIT (enumeration parity — exact bypass path): the pre-fix
+  // missing-account path never consumed the per-email verify limiter, so
+  // hammering a fake address answered 400 forever while a real account began
+  // answering 429 after the same number of probes — an existence oracle
+  // through rate-limit behavior. The fixed path consumes the SAME bucket and
+  // returns the SAME 429 body as the real path when the bucket trips.
+  it("RE-AUDIT: limiter tripped + missing account → the SAME 429 as a real account", async () => {
+    limitState.verifyAllowed = false;
+    const res = await verifyEmailPost(
+      makeRequest("https://example.com/api/auth/verify-email", {
+        email: "ghost@example.com",
+        code: "123456",
+      }) as any,
+    );
+    const body = await res.json();
+    expect(res.status).toBe(429);
+    expect(body.error).toBe("rate_limited");
+    expect(body.message).toBe("Too many attempts. Please wait a minute and try again.");
+    expect(consumeOtpMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("enumeration resistance: /api/auth/reset-password", () => {
   beforeEach(() => {
     dbState.user = null;
+    limitState.verifyAllowed = true;
+    limitState.sendAllowed = true;
     consumeOtpMock.mockReset();
   });
 
@@ -177,11 +217,30 @@ describe("enumeration resistance: /api/auth/reset-password", () => {
     );
     expect(consumeOtpMock).not.toHaveBeenCalled();
   });
+
+  // RE-AUDIT (enumeration parity — exact bypass path): see verify-email.
+  it("RE-AUDIT: limiter tripped + missing account → the SAME 429 as a real account", async () => {
+    limitState.verifyAllowed = false;
+    const res = await resetPasswordPost(
+      makeRequest("https://example.com/api/auth/reset-password", {
+        email: "ghost@example.com",
+        code: "123456",
+        newPassword: "new-Strong-Pass-1",
+      }) as any,
+    );
+    const body = await res.json();
+    expect(res.status).toBe(429);
+    expect(body.error).toBe("rate_limited");
+    expect(body.message).toBe("Too many attempts. Please wait a minute and try again.");
+    expect(consumeOtpMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("enumeration resistance: /api/auth/resend-otp", () => {
   beforeEach(() => {
     dbState.user = null;
+    limitState.verifyAllowed = true;
+    limitState.sendAllowed = true;
     consumeOtpMock.mockReset();
   });
 
@@ -273,5 +332,42 @@ describe("enumeration resistance: /api/auth/resend-otp", () => {
     const body = await res.json();
     expect(res.status).toBe(200);
     expect(body.message).toBe("If an account exists, a new code was sent.");
+  });
+
+  // RE-AUDIT (exact bypass path): the complaint branch used to return a
+  // distinct 403 — reachable ONLY when the account exists (the missing-user
+  // path soft-200s before issueOtp), a free existence oracle. It now returns
+  // the SAME uniform soft 200 as every other path (mirroring
+  // /forgot-password), with the complaint logged internally.
+  it("RE-AUDIT: complaint-suppressed address returns the uniform soft 200 (403 oracle removed)", async () => {
+    dbState.user = { id: 5, email: "complained@example.com", emailVerified: true };
+    const { issueOtp } = await import("@/lib/otp/verifier");
+    vi.mocked(issueOtp).mockRejectedValue(new Error("recipient_complained"));
+    const res = await resendOtpPost(
+      makeRequest("https://example.com/api/auth/resend-otp", {
+        email: "complained@example.com",
+        purpose: "login",
+      }) as any,
+    );
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.message).toBe("If an account exists, a new code was sent.");
+  });
+
+  // RE-AUDIT (enumeration parity): the missing path consumes the SAME
+  // per-email send limiter bucket issueOtp uses, so hammering a fake address
+  // starts answering the SAME 429 at the same request count as a real one.
+  it("RE-AUDIT: limiter tripped + missing account → the SAME 429 as a real account", async () => {
+    limitState.sendAllowed = false;
+    const res = await resendOtpPost(
+      makeRequest("https://example.com/api/auth/resend-otp", {
+        email: "ghost@example.com",
+        purpose: "signup",
+      }) as any,
+    );
+    const body = await res.json();
+    expect(res.status).toBe(429);
+    expect(body.error).toBe("rate_limited");
+    expect(body.message).toBe("Too many codes requested. Please wait a minute and try again.");
   });
 });

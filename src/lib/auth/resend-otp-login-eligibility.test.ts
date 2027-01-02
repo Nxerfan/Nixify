@@ -27,6 +27,14 @@ vi.mock("@/lib/security/gate", () => ({
   preflightOtpSend: vi.fn(async () => null),
 }));
 
+// RE-AUDIT (enumeration parity): the missing-account path consumes the same
+// per-email send limiter as the real path. Mocked here (allowed) so the unit
+// environment never touches the real DB-backed limiter; the parity behavior
+// is covered in enumeration-resistance.test.ts.
+vi.mock("@/lib/ratelimit", () => ({
+  enforceOtpSendLimits: vi.fn(async () => ({ allowed: true, retryAfterSeconds: 60 })),
+}));
+
 vi.mock("@/lib/security", () => ({
   getClientIp: vi.fn(() => null),
 }));

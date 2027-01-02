@@ -3,6 +3,7 @@ import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
 import { resetPasswordSchema } from "@/lib/validation";
 import { consumeOtp } from "@/lib/otp/verifier";
+import { enforceOtpVerifyLimits } from "@/lib/ratelimit";
 import { hashPassword } from "@/lib/auth/password";
 import { preflightOtpVerify } from "@/lib/security/gate";
 import { getClientIp } from "@/lib/security";
@@ -50,6 +51,21 @@ export async function POST(req: Request) {
       select: { id: true },
     });
     if (!user) {
+      // ENUMERATION PARITY (re-audit): the pre-fix missing-account path
+      // returned the code_mismatch 400 WITHOUT consuming the per-email
+      // verify limiter — an attacker could probe a fake address forever
+      // (always 400) while a real account began answering 429 after the same
+      // number of probes, an existence oracle through rate-limit behavior.
+      // The missing path now consumes the SAME bucket and returns the SAME
+      // 429 body as the real path (consumeOtp's not_found retryAfter arm).
+      const limit = await enforceOtpVerifyLimits(email);
+      if (!limit.allowed) {
+        return apiError(
+          ERROR_CODES.RATE_LIMITED,
+          "Too many attempts. Please wait a minute and try again.",
+          429,
+        );
+      }
       return apiError(ERROR_CODES.CODE_MISMATCH, "That code didn't match. Please try again.", 400);
     }
 
