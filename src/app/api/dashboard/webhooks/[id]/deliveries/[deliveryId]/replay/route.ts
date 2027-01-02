@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
-import { scheduleReplayDelivery } from "@/lib/dx/webhooks";
+import { scheduleReplayDelivery, resolveOwnedDelivery } from "@/lib/dx/webhooks";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,13 +29,9 @@ export async function POST(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Webhooks are not available on your current account." } },
-      { status: 403 },
-    );
-  }
+  // RE-AUDIT L3: the WEBHOOK_ENDPOINTS plan gate moved BELOW the ownership
+  // resolution — a foreign/unknown id must answer 404 (uniform contract)
+  // before any entitlement signal (403) can leak the gate's existence.
 
   const { id: idStr, deliveryId } = await params;
   const endpointId = Number(idStr);
@@ -53,9 +49,34 @@ export async function POST(
   }
 
   try {
-    // scheduleReplayDelivery verifies ownership through the endpoint's userId
-    // (cross-tenant throws "endpoint_missing" — safe error, no leak).
-    const result = await scheduleReplayDelivery(deliveryId, user.id);
+    // RE-AUDIT L3 (404 ownership BEFORE entitlement) + L4 (bind replay
+    // parent): the pre-fix route checked the WEBHOOK_ENDPOINTS plan gate
+    // FIRST (any id → 403 feature_not_available, revealing the gate and
+    // defeating the uniform-404 contract) and DROPPED the [id] param (a
+    // delivery owned by endpoint 5 replayed under endpoint 999's URL).
+    // Ownership + parent binding now resolve FIRST (any mismatch = the same
+    // 404 delivery_not_found, no existence leak), THEN the plan gate.
+    let owned: Awaited<ReturnType<typeof resolveOwnedDelivery>>;
+    try {
+      owned = await resolveOwnedDelivery(deliveryId, user.id, endpointId);
+    } catch {
+      return NextResponse.json(
+        { error: { code: "delivery_not_found", message: "Delivery not found." } },
+        { status: 404 },
+      );
+    }
+
+    const access = await canAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+    if (!access.allowed) {
+      return NextResponse.json(
+        { error: { code: "feature_not_available", message: "Webhooks are not available on your current account." } },
+        { status: 403 },
+      );
+    }
+
+    // scheduleReplayDelivery re-verifies ownership + the L4 parent binding
+    // and enforces the M-Auth-7 operation limits.
+    const result = await scheduleReplayDelivery(deliveryId, user.id, endpointId);
     return NextResponse.json(
       { delivery_id: result.deliveryId },
       { status: 202 },
@@ -65,6 +86,12 @@ export async function POST(
       return NextResponse.json(
         { error: { code: "delivery_not_found", message: "Delivery not found." } },
         { status: 404 },
+      );
+    }
+    if (e?.message === "endpoint_inactive") {
+      return NextResponse.json(
+        { error: { code: "endpoint_inactive", message: "This endpoint is deactivated." } },
+        { status: 409 },
       );
     }
     // M-Auth-7: user-initiated operation limits (rate + pending backlog).

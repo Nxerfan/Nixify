@@ -373,6 +373,35 @@ export async function scheduleTestDelivery(
 }
 
 /**
+ * Resolve a delivery for replay, verifying ownership through its endpoint.
+ *
+ * RE-AUDIT L4 (bind replay parent): the [id] nested route accepted the
+ * endpoint id, validated it, then DROPPED it —
+ * POST /api/dashboard/webhooks/999/deliveries/<deliveryId-owned-by-endpoint-5>/replay
+ * replayed successfully with a URL that owns nothing. When
+ * `expectedEndpointId` is provided the delivery must belong to EXACTLY that
+ * endpoint; any mismatch is the same safe "endpoint_missing" (404, no leak).
+ */
+export async function resolveOwnedDelivery(
+  originalDeliveryId: string,
+  userId: number,
+  expectedEndpointId?: number,
+) {
+  const original = await db.webhookDelivery.findUnique({
+    where: { deliveryId: originalDeliveryId },
+    include: { endpoint: true },
+  });
+  if (!original || !original.endpoint) throw new Error("endpoint_missing");
+  if (original.endpoint.userId !== userId) throw new Error("endpoint_missing"); // cross-tenant = not found
+  if (expectedEndpointId !== undefined && original.endpointId !== expectedEndpointId) {
+    // Parent-binding mismatch: the URL's endpoint id does not own this
+    // delivery — indistinguishable from a missing delivery (no leak).
+    throw new Error("endpoint_missing");
+  }
+  return original;
+}
+
+/**
  * Schedule a manual replay of an existing delivery (section 24).
  * Creates a NEW auditable delivery with a fresh signature (current secret + fresh timestamp).
  * Does NOT mutate the original delivery.
@@ -380,14 +409,11 @@ export async function scheduleTestDelivery(
 export async function scheduleReplayDelivery(
   originalDeliveryId: string,
   userId: number,
+  expectedEndpointId?: number,
 ): Promise<{ deliveryId: string }> {
-  // Fetch the original delivery, verifying ownership through the endpoint.
-  const original = await db.webhookDelivery.findUnique({
-    where: { deliveryId: originalDeliveryId },
-    include: { endpoint: true },
-  });
-  if (!original || !original.endpoint) throw new Error("endpoint_missing");
-  if (original.endpoint.userId !== userId) throw new Error("endpoint_missing"); // cross-tenant = not found
+  // Fetch the original delivery, verifying ownership through the endpoint
+  // (+ the L4 parent binding when the URL carries an endpoint id).
+  const original = await resolveOwnedDelivery(originalDeliveryId, userId, expectedEndpointId);
   // STRICT-RECHECK ITEM 24b — replays are refused for deactivated endpoints
   // (same guard the queue worker enforces at attempt time).
   if (!original.endpoint.isActive) throw new Error("endpoint_inactive");

@@ -75,6 +75,10 @@ vi.mock("@/lib/dx/webhooks", () => ({
   generateWebhookSecret: vi.fn(),
   scheduleTestDelivery: vi.fn(),
   scheduleReplayDelivery: vi.fn(),
+  // RE-AUDIT L3/L4 — the nested replay route resolves ownership + the parent
+  // binding through this helper BEFORE the plan gate (the route catches any
+  // throw here as a 404 delivery_not_found).
+  resolveOwnedDelivery: vi.fn(),
   // STRICT-RECHECK ITEM 24c — the rotate route delegates to this helper
   // (grace-preserving, at-rest-encrypted rotation).
   rotateWebhookEndpointSecret: vi.fn(),
@@ -144,6 +148,7 @@ const {
   scheduleTestDelivery,
   scheduleReplayDelivery,
   rotateWebhookEndpointSecret,
+  resolveOwnedDelivery,
 } = await import("@/lib/dx/webhooks");
 const { db } = await import("@/lib/db");
 
@@ -406,16 +411,22 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
   });
 
   it("POST /webhooks/:id/deliveries/:deliveryId/replay for foreign delivery → 404", async () => {
-    vi.mocked(scheduleReplayDelivery).mockRejectedValue(new Error("endpoint_missing"));
+    // RE-AUDIT L3/L4: ownership (+ parent binding) resolves FIRST via
+    // resolveOwnedDelivery — a foreign/mismatched delivery 404s before the
+    // plan gate or the replay scheduler are ever consulted.
+    vi.mocked(resolveOwnedDelivery).mockRejectedValue(new Error("endpoint_missing"));
     const res = await replayPOST(
       mockReq("/api/dashboard/webhooks/1/deliveries/d-foreign/replay", { method: "POST" }),
       { params: mockParams("1", "d-foreign") },
     );
     expect(res.status).toBe(404);
-    // And it was called with the SESSION user's id.
-    const call = vi.mocked(scheduleReplayDelivery).mock.calls[0];
+    // And it was called with the SESSION user's id + the URL's endpoint id.
+    const call = vi.mocked(resolveOwnedDelivery).mock.calls[0];
     expect(call?.[0]).toBe("d-foreign");  // deliveryId
     expect(call?.[1]).toBe(1);             // userId — from session
+    expect(call?.[2]).toBe(1);             // RE-AUDIT L4: the [id] param is BINDING now
+    // Nothing else ran.
+    expect(scheduleReplayDelivery).not.toHaveBeenCalled();
   });
 
   it("GET /logs/events/:id for foreign user's event → 404", async () => {
@@ -556,7 +567,14 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
 
   // ---- replay: scheduleReplayDelivery called with correct userId ---------
 
-  it("POST /webhooks/:id/deliveries/:deliveryId/replay calls scheduleReplayDelivery(deliveryId, userId)", async () => {
+  it("POST /webhooks/:id/deliveries/:deliveryId/replay calls scheduleReplayDelivery(deliveryId, userId, endpointId)", async () => {
+    // RE-AUDIT L3/L4: ownership resolves first; the URL endpoint id is
+    // BINDING — passed into the scheduler so a delivery owned by endpoint 5
+    // can never replay under endpoint 999's URL.
+    vi.mocked(resolveOwnedDelivery).mockResolvedValue({
+      endpointId: 1,
+      endpoint: { userId: 1, isActive: true },
+    } as any);
     vi.mocked(scheduleReplayDelivery).mockResolvedValue({ deliveryId: "replay-uuid" });
     const res = await replayPOST(
       mockReq("/api/dashboard/webhooks/1/deliveries/d-abc/replay", { method: "POST" }),
@@ -565,7 +583,7 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
     expect(res.status).toBe(202);
     const data = await res.json();
     expect(data.delivery_id).toBe("replay-uuid");
-    expect(scheduleReplayDelivery).toHaveBeenCalledWith("d-abc", 1);
+    expect(scheduleReplayDelivery).toHaveBeenCalledWith("d-abc", 1, 1);
   });
 
   // ---- deliveries list: no secret/signature/payload ----------------------
