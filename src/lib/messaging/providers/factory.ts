@@ -75,8 +75,16 @@ export function getEmailProviderForService(service: EmailService): EmailProvider
   // provider instance froze the SMTP config inside its transport, so a
   // rotated SMTP_PASS / DKIM key had no effect until restart. The config
   // fingerprint (see transport.ts) invalidates on ANY resolved-config
-  // change; unchanged config keeps instance reuse.
-  const cacheKey = `${service}|${providerName}|${smtpConfigFingerprint(service)}`;
+  // change; unchanged config keeps instance reuse. The fingerprint is
+  // computed ONLY when the transport will actually be SMTP — the console
+  // (dev-only) transport involves no SMTP config, and eagerly loading one
+  // would fail-closed console-mode environments that intentionally run
+  // without SMTP_* env.
+  const transportChoice = (process.env.MAIL_TRANSPORT ?? "smtp").toLowerCase();
+  const cacheKey =
+    transportChoice === "console"
+      ? `${service}|${providerName}|console`
+      : `${service}|${providerName}|smtp|${smtpConfigFingerprint(service)}`;
   const cached = providerCache.get(cacheKey);
   if (cached) return cached;
 

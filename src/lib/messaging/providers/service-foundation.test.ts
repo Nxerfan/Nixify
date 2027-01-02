@@ -122,20 +122,28 @@ describe("invalid SMTP configuration fails closed", () => {
 // ---- Service-aware cache isolation ------------------------------------------
 
 describe("service-aware cache isolation", () => {
-  it("transport cache is per-(service, selector) — STRICT-RECHECK ITEM 23 cache invalidation", () => {
+  it("transport cache is per-(service, selector, CONFIG FINGERPRINT) — STRICT-RECHECK ITEM 23 + re-audit SMTP-C2", () => {
     const src = read("src/lib/mail/transport.ts");
-    // The cache key includes BOTH the service and the selector value, so a
-    // changed MAIL_TRANSPORT can never be served a stale cached instance (the
-    // old service-only key was checked before reading the selector).
+    // The cache key includes the service, the selector value AND the resolved
+    // config fingerprint: a changed MAIL_TRANSPORT can never be served a stale
+    // cached instance (ITEM 23), and a rotated SMTP_PASS / DKIM key now
+    // invalidates too (re-audit SMTP-C2 — the old selector-only key froze the
+    // credentials for the life of the process).
     expect(src).toMatch(/Map<string, MailTransport>/);
-    expect(src).toMatch(/`\$\{service\}\|\$\{choice\}`/);
+    expect(src).toMatch(/`\$\{service\}\|\$\{choice\}\|\$\{smtpConfigFingerprint\(service\)\}`/);
+    expect(src).toMatch(/smtpConfigFingerprint/);
     expect(src).toMatch(/createMailTransportForService/);
   });
 
-  it("provider cache is per-(service, selector) — STRICT-RECHECK ITEM 23 cache invalidation", () => {
+  it("provider cache is per-(service, selector, CONFIG FINGERPRINT) — STRICT-RECHECK ITEM 23 + re-audit SMTP-C2 cache invalidation", () => {
+    // CORRECTED PIN (re-audit SMTP-C2): the key now also carries the resolved
+    // config fingerprint, so a rotated SMTP_PASS / DKIM key invalidates the
+    // cached provider — the selector-only pin encoded the mechanism that let
+    // stale credentials survive config rotation.
     const src = read("src/lib/messaging/providers/factory.ts");
     expect(src).toMatch(/Map<string, EmailProvider>/);
-    expect(src).toMatch(/`\$\{service\}\|\$\{providerName\}`/);
+    expect(src).toMatch(/`\$\{service\}\|\$\{providerName\}\|smtp\|\$\{smtpConfigFingerprint\(service\)\}`/);
+    expect(src).toMatch(/smtpConfigFingerprint/);
     expect(src).toMatch(/getEmailProviderForService/);
   });
 
