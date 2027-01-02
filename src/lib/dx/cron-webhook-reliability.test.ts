@@ -246,6 +246,23 @@ describe("cron routes — use canonical cron-auth helper", () => {
     expect(broadcastSrc).toMatch(/export async function POST/);
     expect(broadcastSrc).toMatch(/export async function GET/);
   });
+
+  it("re-audit WH-A3: all three worker routes declare maxDuration = 300 (batch can exceed the serverless default cap)", () => {
+    // The webhook batch is bounded by count (25 jobs x 10s timeout worst
+    // case ~ 250s + DB overhead); without an explicit maxDuration a killed
+    // tick's claimed rows wait out the 5-minute stale-lock recovery. The
+    // automation and broadcast workers have the same exposure (10 jobs x
+    // 60s socket timeout = 10 min worst case). Source-pinned so the export
+    // cannot silently disappear.
+    for (const route of [
+      "src/app/api/webhooks/process-queue/route.ts",
+      "src/app/api/internal/jobs/process/route.ts",
+      "src/app/api/broadcasts/process-queue/route.ts",
+    ]) {
+      const src = read(route);
+      expect(src, route).toMatch(/export const maxDuration = 300;/);
+    }
+  });
 });
 
 // ---- DEPLOY.md scheduled-worker truth -------------------------------------

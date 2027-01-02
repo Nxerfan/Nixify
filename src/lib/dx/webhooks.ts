@@ -489,11 +489,56 @@ export async function processWebhookQueue(): Promise<{
 
   for (const job of jobs) {
     result.processed++;
-    const outcome = await processOneJob(job, workerId);
-    if (outcome === "delivered") result.delivered++;
-    else if (outcome === "failed") result.failed++;
-    else if (outcome === "retried") result.retried++;
-    // "superseded" is not counted in delivered/failed/retried.
+    // Re-audit WH-A1 — PER-JOB ERROR ISOLATION (parity with the automation
+    // processor and the broadcast tick, which already contained per-job
+    // failures). processOneJob's persist helpers deliberately re-throw on
+    // DB-persist failure, and decryptWebhookSecret throws LOUD on a
+    // tampered/undecryptable secret envelope — an uncaught throw used to
+    // abort the WHOLE batch (route 500, remaining claimed jobs stalled ~5
+    // minutes until stale recovery, and a poison endpoint made EVERY cron
+    // pass 500 forever). The batch now contains the failure per job.
+    try {
+      const outcome = await processOneJob(job, workerId);
+      if (outcome === "delivered") result.delivered++;
+      else if (outcome === "failed") result.failed++;
+      else if (outcome === "retried") result.retried++;
+      // "superseded" is not counted in delivered/failed/retried.
+      // Re-audit WH-A4 — one structured line per job outcome (durable state
+      // already lives on WebhookQueue/WebhookDelivery rows; this is the
+      // operator-visible per-delivery telemetry).
+      logger.info("webhook_job_processed", {
+        component: "webhook-queue",
+        jobId: job.id,
+        endpointId: job.endpointId,
+        outcome,
+        attempt: job.attempts,
+      });
+    } catch (jobErr) {
+      // An in-process exception escaped processOneJob. Contain it, log it
+      // with safe classification only, and TERMINAL-FAIL the job (CAS-guarded
+      // on lockedBy=workerId — a superseded/stale job is untouched): a poison
+      // job (corrupted secret envelope) must not cycle claim → throw →
+      // stale-recover forever. If the terminalization itself fails (the DB is
+      // likely down — the probable cause of the throw), the 5-minute
+      // stale-lock recovery remains the safety net and is still bounded by
+      // maxRetries. Either way THE BATCH CONTINUES.
+      logger.error("webhook_job_processing_failed", {
+        component: "webhook-queue",
+        jobId: job.id,
+        endpointId: job.endpointId,
+        error: safeErrorRep(jobErr, "internal_error"),
+      });
+      try {
+        const terminated = await markJobFailedCAS(job, workerId, "configuration_error", job.attempts, null);
+        if (terminated) result.failed++;
+      } catch (termErr) {
+        logger.error("webhook_job_terminate_failed", {
+          component: "webhook-queue",
+          jobId: job.id,
+          error: safeErrorRep(termErr, "database_error"),
+        });
+      }
+    }
   }
 
   return result;

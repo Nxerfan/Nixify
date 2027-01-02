@@ -7,6 +7,14 @@ import { recoverStaleQueuedDeliveries } from "@/lib/deliverability/service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+// Re-audit WH-A3 — the worker batch is bounded by count (25 webhook jobs x
+// 10s HTTP timeout worst case ~ 250s + DB overhead), which can exceed the
+// serverless default cap: a killed tick's claimed rows then wait out the
+// 5-minute stale-lock recovery instead of progressing. Declaring the
+// platform-maximum duration keeps the whole batch inside one invocation.
+// Recovery for a still-killed worker is unchanged (recoverStaleLocks).
+export const maxDuration = 300;
+
 /**
  * POST /api/internal/jobs/process
  *
