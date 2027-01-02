@@ -8,6 +8,7 @@ import {
 } from "@/lib/dx/request-context";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
+import { getContactById } from "@/lib/contacts";
 import {
   unsubscribeContact,
   IdempotencyConflictError,
@@ -43,23 +44,13 @@ function extractId(req: NextRequest): number | null {
  * Explicitly unsubscribe a contact. Uses standard `Idempotency-Key` header.
  */
 export const POST = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
+  // Tenant-identity guard (auth, not a plan gate) — stays first.
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
       403,
       "feature_not_available",
       "This API key cannot manage Contacts. Use a user-owned API key.",
-      req,
-      ctx.apiKey.keyId,
-    );
-  }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return errorResponse(
-      ctx.requestId,
-      403,
-      "feature_not_available",
-      "Contacts is not available on your plan.",
       req,
       ctx.apiKey.keyId,
     );
@@ -84,6 +75,27 @@ export const POST = withApiKey("full", async (ctx: ApiContext, req: NextRequest)
   }
 
   const idempotencyKey = extractIdempotencyKey(req);
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the CONTACTS plan gate — a foreign/unknown id
+  // answers the uniform 404 contact_not_found; unsubscribeContact still
+  // returns contactNotFound (404) on a race.
+  const existing = await getContactById(ctx.apiKey.userId, id);
+  if (!existing) {
+    return errorResponse(ctx.requestId, 404, "contact_not_found", "Contact not found.", req, ctx.apiKey.keyId);
+  }
+
+  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return errorResponse(
+      ctx.requestId,
+      403,
+      "feature_not_available",
+      "Contacts is not available on your plan.",
+      req,
+      ctx.apiKey.keyId,
+    );
+  }
 
   try {
     const result = await unsubscribeContact({

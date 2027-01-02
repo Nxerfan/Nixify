@@ -28,14 +28,6 @@ export async function DELETE(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId, contactId: contactIdStr } = await params;
   if (!groupId) {
     return NextResponse.json(
@@ -52,12 +44,23 @@ export async function DELETE(
   }
 
   // Ensure the group exists (otherwise 404 — no cross-tenant leak).
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the GROUPS plan gate moved
+  // BELOW this tenant-scoped ownership check — a foreign/unknown groupId must
+  // answer the uniform 404 group_not_found before any entitlement signal.
   const { getGroup } = await import("@/lib/groups");
   const existing = await getGroup(user.id, groupId);
   if (!existing) {
     return NextResponse.json(
       { error: { code: "group_not_found", message: "Group not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 

@@ -25,7 +25,12 @@ const updateSchema = z.object({
   attributes: z.record(z.string(), z.unknown()).optional(),
 });
 
-async function checkAccess(ctx: ApiContext, req: NextRequest) {
+/**
+ * Tenant-identity guard: system keys (userId=null) have no tenant to scope a
+ * contact to. This is an AUTH guard (not a plan gate) and stays at the top of
+ * every handler, before any resource lookup.
+ */
+async function requireOwner(ctx: ApiContext, req: NextRequest) {
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
@@ -36,7 +41,16 @@ async function checkAccess(ctx: ApiContext, req: NextRequest) {
       ctx.apiKey.keyId,
     );
   }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
+  return null;
+}
+
+/**
+ * RE-AUDIT L3: the CONTACTS plan gate is applied AFTER the tenant-scoped
+ * ownership lookup in every handler below (a foreign/unknown id must answer
+ * the uniform 404 contact_not_found before any entitlement signal).
+ */
+async function checkPlanAccess(ctx: ApiContext, req: NextRequest) {
+  const access = await canAccess(ctx.apiKey.userId!, FEATURE_KEYS.CONTACTS);
   if (!access.allowed) {
     return errorResponse(
       ctx.requestId,
@@ -57,8 +71,8 @@ async function checkAccess(ctx: ApiContext, req: NextRequest) {
  * belongs to a different user (tenant-safe — no cross-tenant existence leak).
  */
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const id = extractId(req);
   if (!id) {
@@ -69,6 +83,10 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
   if (!contact) {
     return errorResponse(ctx.requestId, 404, "contact_not_found", "Contact not found.", req, ctx.apiKey.keyId);
   }
+
+  // RE-AUDIT L3: the plan gate fires only after a positively-owned resource.
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   const { events } = await getContactTimeline(ctx.apiKey.userId!, id, { limit: 10 });
 
@@ -93,8 +111,8 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
  * PATCH /api/v1/contacts/:id
  */
 export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const id = extractId(req);
   if (!id) {
@@ -113,6 +131,18 @@ export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest
   } catch {
     return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid JSON body.", req, ctx.apiKey.keyId);
   }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the CONTACTS plan gate — a foreign/unknown id
+  // answers the uniform 404; updateContact still re-checks ownership (404 on
+  // a race).
+  const existing = await getContactById(ctx.apiKey.userId!, id);
+  if (!existing) {
+    return errorResponse(ctx.requestId, 404, "contact_not_found", "Contact not found.", req, ctx.apiKey.keyId);
+  }
+
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   try {
     const contact = await updateContact(ctx.apiKey.userId!, id, {
@@ -146,13 +176,23 @@ export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest
  * DELETE /api/v1/contacts/:id
  */
 export const DELETE = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const id = extractId(req);
   if (!id) {
     return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid contact ID.", req, ctx.apiKey.keyId);
   }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only ownership probe
+  // before the CONTACTS plan gate — deleteContact still re-checks ownership.
+  const existing = await getContactById(ctx.apiKey.userId!, id);
+  if (!existing) {
+    return errorResponse(ctx.requestId, 404, "contact_not_found", "Contact not found.", req, ctx.apiKey.keyId);
+  }
+
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   const deleted = await deleteContact(ctx.apiKey.userId!, id);
   if (!deleted) {

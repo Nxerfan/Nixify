@@ -171,8 +171,11 @@ describe("Dashboard Template Test-Send API (Phase 4)", () => {
     expect(data.error.code).toBe("feature_not_available");
     // canAccess must be called with MESSAGING_EMAILS (the gate feature key).
     expect(canAccess).toHaveBeenCalledWith(55, FEATURE_KEYS.MESSAGING_EMAILS);
-    // The DB lookup must NOT run when the entitlement gate fails.
-    expect(db.transactionalTemplate.findFirst).not.toHaveBeenCalled();
+    // RE-AUDIT L3: the tenant-scoped ownership lookup (findFirst) now runs
+    // BEFORE the plan gate — an owned template resolves, THEN the gate denies.
+    // (A foreign/unknown template id would answer 404 template_not_found
+    // before any 403.) The send itself must still NOT run.
+    expect(db.transactionalTemplate.findFirst).toHaveBeenCalledTimes(1);
     expect(sendTransactionalEmail).not.toHaveBeenCalled();
   });
 

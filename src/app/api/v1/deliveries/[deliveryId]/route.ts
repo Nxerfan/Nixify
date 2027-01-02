@@ -31,23 +31,13 @@ function extractDeliveryId(req: NextRequest): string | null {
 }
 
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
+  // Tenant-identity guard (auth, not a plan gate) — stays first.
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
       403,
       "owner_required",
       "User-owned API key required.",
-      req,
-      ctx.apiKey.keyId,
-    );
-  }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return errorResponse(
-      ctx.requestId,
-      403,
-      "feature_not_available",
-      "Deliverability API not available on your plan.",
       req,
       ctx.apiKey.keyId,
     );
@@ -65,6 +55,9 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
     );
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown deliveryId must
+  // answer the uniform 404 before any entitlement signal (403).
   const delivery = await getDelivery(ctx.apiKey.userId, deliveryId);
   if (!delivery) {
     return errorResponse(
@@ -72,6 +65,18 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
       404,
       "not_found",
       "Delivery not found.",
+      req,
+      ctx.apiKey.keyId,
+    );
+  }
+
+  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return errorResponse(
+      ctx.requestId,
+      403,
+      "feature_not_available",
+      "Deliverability API not available on your plan.",
       req,
       ctx.apiKey.keyId,
     );

@@ -29,13 +29,6 @@ export async function GET(
       { status: 401 },
     );
   }
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
-  }
 
   const { id: idStr } = await params;
   const contactId = Number(idStr);
@@ -46,11 +39,22 @@ export async function GET(
     );
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown id must answer
+  // the uniform 404 contact_not_found before any entitlement signal (403).
   const summary = await getConsentSummary(user.id, contactId);
   if (!summary) {
     return NextResponse.json(
       { error: { code: "contact_not_found", message: "Contact not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
+      { status: 403 },
     );
   }
 

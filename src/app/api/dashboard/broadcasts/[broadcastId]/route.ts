@@ -10,6 +10,7 @@ import {
   listRecipients,
   BroadcastValidationError,
 } from "@/lib/broadcasts/service";
+import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,27 +24,49 @@ const updateSchema = z.object({
   targetGroupId: z.number().int().positive().nullable().optional(),
 });
 
+/**
+ * RE-AUDIT L3 (404 ownership BEFORE entitlement): every handler in this file
+ * resolves the tenant-scoped broadcast (db.broadcast.findFirst with BOTH
+ * broadcastId and userId) BEFORE the CONTACTS/BROADCAST_EMAILS plan gates —
+ * a foreign/unknown broadcastId must answer the uniform 404
+ * broadcast_not_found before any entitlement signal (403) can leak the gate.
+ * The broadcast service re-verifies the gate + ownership internally.
+ */
+async function resolveOwnedBroadcast(userId: number, broadcastId: string) {
+  return db.broadcast.findFirst({
+    where: { broadcastId, userId },
+    select: { id: true },
+  });
+}
+
+function broadcastNotFound() {
+  return NextResponse.json(
+    { error: { code: "broadcast_not_found", message: "Broadcast not found." } },
+    { status: 404 },
+  );
+}
+
 export async function GET(req: NextRequest, { params }: { params: Promise<{ broadcastId: string }> }) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
+
+  const { broadcastId } = await params;
+  const owned = await resolveOwnedBroadcast(user.id, broadcastId);
+  if (!owned) return broadcastNotFound();
+
   const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
   if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
   const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
   if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
 
-  const { broadcastId } = await params;
   const broadcast = await getBroadcast(user.id, broadcastId);
-  if (!broadcast) return NextResponse.json({ error: { code: "broadcast_not_found", message: "Broadcast not found." } }, { status: 404 });
+  if (!broadcast) return broadcastNotFound();
   return NextResponse.json(broadcast);
 }
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ broadcastId: string }> }) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
 
   const { broadcastId } = await params;
   let body: z.infer<typeof updateSchema>;
@@ -59,9 +82,17 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ br
     return NextResponse.json({ error: { code: "validation_failed", message: "Invalid JSON body." } }, { status: 400 });
   }
 
+  const owned = await resolveOwnedBroadcast(user.id, broadcastId);
+  if (!owned) return broadcastNotFound();
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
+  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+
   try {
     const broadcast = await updateBroadcast(user.id, broadcastId, body);
-    if (!broadcast) return NextResponse.json({ error: { code: "broadcast_not_found", message: "Broadcast not found." } }, { status: 404 });
+    if (!broadcast) return broadcastNotFound();
     return NextResponse.json(broadcast);
   } catch (err) {
     if (err instanceof BroadcastValidationError) {
@@ -75,15 +106,19 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ br
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ broadcastId: string }> }) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
+
+  const { broadcastId } = await params;
+  const owned = await resolveOwnedBroadcast(user.id, broadcastId);
+  if (!owned) return broadcastNotFound();
+
   const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
   if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
   const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
   if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
 
-  const { broadcastId } = await params;
   try {
     const deleted = await deleteBroadcast(user.id, broadcastId);
-    if (!deleted) return NextResponse.json({ error: { code: "broadcast_not_found", message: "Broadcast not found." } }, { status: 404 });
+    if (!deleted) return broadcastNotFound();
     return NextResponse.json({ deleted: true });
   } catch (err) {
     if (err instanceof BroadcastValidationError) {

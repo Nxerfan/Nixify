@@ -9,6 +9,7 @@ import {
   CONSENT_SOURCES,
   IdempotencyConflictError,
 } from "@/lib/consent/service";
+import { getContactById } from "@/lib/contacts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,13 +40,6 @@ export async function POST(
       { status: 401 },
     );
   }
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
-  }
 
   const { id: idStr } = await params;
   const contactId = Number(idStr);
@@ -73,6 +67,26 @@ export async function POST(
   }
 
   const idempotencyKey = newIdempotencyKey();
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the CONTACTS plan gate — a foreign/unknown id
+  // answers the uniform 404 contact_not_found; unsubscribeContact still
+  // returns contactNotFound (404) on a race.
+  const existing = await getContactById(user.id, contactId);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "contact_not_found", message: "Contact not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
+      { status: 403 },
+    );
+  }
 
   try {
     const result = await unsubscribeContact({

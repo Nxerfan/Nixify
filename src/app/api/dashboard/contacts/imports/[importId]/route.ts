@@ -25,14 +25,6 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { importId } = await params;
   if (!importId) {
     return NextResponse.json(
@@ -41,11 +33,23 @@ export async function GET(
     );
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACT_IMPORT plan
+  // gate moved below the tenant-scoped lookup — a foreign/unknown importId
+  // must answer the uniform 404 import_not_found before any entitlement
+  // signal (403).
   const summary = await getImport(user.id, importId);
   if (!summary) {
     return NextResponse.json(
       { error: { code: "import_not_found", message: "Import not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -75,14 +79,6 @@ export async function DELETE(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { importId } = await params;
   if (!importId) {
     return NextResponse.json(
@@ -92,11 +88,22 @@ export async function DELETE(
   }
 
   // Verify ownership first so 404 semantics are correct for unknown imports.
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACT_IMPORT plan
+  // gate moved BELOW this ownership check — a foreign/unknown importId must
+  // answer the uniform 404 import_not_found before any entitlement signal.
   const existing = await getImport(user.id, importId);
   if (!existing) {
     return NextResponse.json(
       { error: { code: "import_not_found", message: "Import not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
+      { status: 403 },
     );
   }
 

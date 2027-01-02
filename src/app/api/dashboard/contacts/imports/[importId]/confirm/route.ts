@@ -44,14 +44,6 @@ export async function POST(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { importId } = await params;
   if (!importId) {
     return NextResponse.json(
@@ -86,11 +78,23 @@ export async function POST(
   }
 
   // ---- Ownership check ----
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACT_IMPORT plan
+  // gate moved BELOW this tenant-scoped ownership check — a foreign/unknown
+  // importId must answer the uniform 404 import_not_found before any
+  // entitlement signal (403).
   const existing = await getImport(user.id, importId);
   if (!existing) {
     return NextResponse.json(
       { error: { code: "import_not_found", message: "Import not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -100,19 +104,22 @@ export async function POST(
 
   if (body.targetGroupId !== undefined) {
     // Explicit override at confirm time — requires GROUPS access + group must exist.
-    const groupsAccess = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-    if (!groupsAccess.allowed) {
-      return NextResponse.json(
-        { error: { code: "feature_not_available", message: "Groups is not available on your current account — cannot target a group." } },
-        { status: 403 },
-      );
-    }
-
+    // RE-AUDIT L3: the GROUPS gate also runs after the tenant-scoped group
+    // lookup so a foreign/unknown targetGroupId answers the uniform 404
+    // group_not_found before the GROUPS entitlement signal (403).
     const targetGroup = await getGroup(user.id, body.targetGroupId);
     if (!targetGroup) {
       return NextResponse.json(
         { error: { code: "group_not_found", message: "Target group not found." } },
         { status: 404 },
+      );
+    }
+
+    const groupsAccess = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+    if (!groupsAccess.allowed) {
+      return NextResponse.json(
+        { error: { code: "feature_not_available", message: "Groups is not available on your current account — cannot target a group." } },
+        { status: 403 },
       );
     }
     targetGroupIdInt = targetGroup.id;

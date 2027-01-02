@@ -41,14 +41,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   let body;
   try {
     const json = await req.json();
@@ -108,6 +100,19 @@ export async function POST(req: NextRequest) {
     html = sanitizeTemplateHtml(body.html!);
     text = body.text ?? null;
     variables = extractVariables(subject, html, text);
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the MESSAGING_EMAILS plan
+  // gate moved below the stored-template resolution — a foreign/unknown
+  // templateId/version answers the uniform 404 before any entitlement signal.
+  // For inline (ad-hoc) content there is no resource to resolve, so the gate
+  // still fires before any rendering work.
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
+      { status: 403 },
+    );
   }
 
   // Validate that all variable values are safe scalars (section 13).

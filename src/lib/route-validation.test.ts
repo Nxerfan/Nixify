@@ -64,6 +64,13 @@ vi.mock("@/lib/db", () => ({
       findUnique: vi.fn(async () => ({ userId: 7, appName: "Old", primaryColor: "#000000" })),
       upsert: brandKitUpsert,
     },
+    // RE-AUDIT L3: the v1 launch route now runs a tenant-scoped ownership
+    // probe (db.broadcast.findFirst with broadcastId + userId) BEFORE the
+    // plan gates — the probe must resolve an owned broadcast for the
+    // launch-specific tests below to proceed past the gate.
+    broadcast: {
+      findFirst: vi.fn(async () => ({ id: 1 })),
+    },
   },
 }));
 
