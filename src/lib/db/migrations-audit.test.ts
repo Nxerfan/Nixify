@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -23,17 +23,21 @@ describe.skipIf(!RUN_DB)("prefix_login_lock_rows_audit migration", () => {
   const SQL = readFileSync(join(MIGRATION_DIR, "migration.sql"), "utf-8");
   const EMAIL = "prefix-audit-probe@test.com";
 
-  beforeAll(async () => {
+  // Per-test isolation: both tests reuse the probe email, so the audit rows
+  // AND the user row must be wiped before AND after each test.
+  const cleanup = async () => {
     const { db } = await import("@/lib/db");
-    // Fresh state for the probe user + its audit rows.
-    await db.securityEvent.deleteMany({ where: { email: EMAIL, type: "prefix_login_lock_audit" } });
-    await db.user.deleteMany({ where: { email: EMAIL } });
+    await db.securityEvent.deleteMany({ where: { email: { in: [EMAIL, "prefix-audit-below@test.com"] }, type: "prefix_login_lock_audit" } });
+    await db.user.deleteMany({ where: { email: { in: [EMAIL, "prefix-audit-below@test.com"] } } });
+  };
+
+  beforeEach(async () => {
+    await cleanup();
   });
 
   afterAll(async () => {
+    await cleanup();
     const { db } = await import("@/lib/db");
-    await db.securityEvent.deleteMany({ where: { email: EMAIL, type: "prefix_login_lock_audit" } });
-    await db.user.deleteMany({ where: { email: EMAIL } });
     await db.$disconnect();
   });
 
@@ -47,35 +51,31 @@ describe.skipIf(!RUN_DB)("prefix_login_lock_rows_audit migration", () => {
     await db.user.create({
       data: { email: "prefix-audit-below@test.com", passwordHash: "x", failedLoginAttempts: 3 },
     });
-    try {
-      await db.$executeRawUnsafe(SQL);
-      const events = await db.securityEvent.findMany({
-        where: { email: EMAIL, type: "prefix_login_lock_audit" },
-      });
-      expect(events).toHaveLength(1);
-      expect(events[0]!.detail).toContain("failedLoginAttempts=14");
-      expect(events[0]!.detail).toContain("threshold=10");
+    await db.$executeRawUnsafe(SQL);
+    const events = await db.securityEvent.findMany({
+      where: { email: EMAIL, type: "prefix_login_lock_audit" },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]!.detail).toContain("failedLoginAttempts=14");
+    expect(events[0]!.detail).toContain("threshold=10");
 
-      const below = await db.securityEvent.findMany({
-        where: { email: "prefix-audit-below@test.com", type: "prefix_login_lock_audit" },
-      });
-      expect(below).toHaveLength(0);
+    const below = await db.securityEvent.findMany({
+      where: { email: "prefix-audit-below@test.com", type: "prefix_login_lock_audit" },
+    });
+    expect(below).toHaveLength(0);
 
-      // Idempotent: a second application (e.g. a retried deployment) must
-      // not duplicate the audit row.
-      await db.$executeRawUnsafe(SQL);
-      const after = await db.securityEvent.findMany({
-        where: { email: EMAIL, type: "prefix_login_lock_audit" },
-      });
-      expect(after).toHaveLength(1);
+    // Idempotent: a second application (e.g. a retried deployment) must
+    // not duplicate the audit row.
+    await db.$executeRawUnsafe(SQL);
+    const after = await db.securityEvent.findMany({
+      where: { email: EMAIL, type: "prefix_login_lock_audit" },
+    });
+    expect(after).toHaveLength(1);
 
-      // The migration must never modify the audited user row itself.
-      const u = await db.user.findUnique({ where: { email: EMAIL } });
-      expect(u?.failedLoginAttempts).toBe(14);
-      expect(u?.lockedReason).toBeNull();
-    } finally {
-      await db.user.deleteMany({ where: { email: { in: [EMAIL, "prefix-audit-below@test.com"] } } });
-    }
+    // The migration must never modify the audited user row itself.
+    const u = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(u?.failedLoginAttempts).toBe(14);
+    expect(u?.lockedReason).toBeNull();
   });
 
   it("never audits accounts that ARE locked (the fix's own contract)", async () => {
@@ -89,15 +89,10 @@ describe.skipIf(!RUN_DB)("prefix_login_lock_rows_audit migration", () => {
         lockedUntil: new Date(Date.now() + 60_000),
       },
     });
-    try {
-      await db.$executeRawUnsafe(SQL);
-      const events = await db.securityEvent.findMany({
-        where: { email: EMAIL, type: "prefix_login_lock_audit" },
-      });
-      expect(events).toHaveLength(0); // locked rows are NOT pre-fix damage
-    } finally {
-      await db.user.deleteMany({ where: { email: EMAIL } });
-      await db.securityEvent.deleteMany({ where: { email: EMAIL, type: "prefix_login_lock_audit" } });
-    }
+    await db.$executeRawUnsafe(SQL);
+    const events = await db.securityEvent.findMany({
+      where: { email: EMAIL, type: "prefix_login_lock_audit" },
+    });
+    expect(events).toHaveLength(0); // locked rows are NOT pre-fix damage
   });
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { randomUUID } from "crypto";
 
 /**
@@ -21,7 +21,9 @@ describe.skipIf(!RUN_DB)("UserSession registry (real Postgres)", () => {
   const EMAIL = "user-sessions-probe@test.com";
   let userId = 0;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    // Per-test isolation: every test works against a FRESH user so counts
+    // and revocation sweeps never see a previous test's rows.
     const { db } = await import("@/lib/db");
     await db.userSession.deleteMany({ where: { user: { email: EMAIL } } });
     await db.user.deleteMany({ where: { email: EMAIL } });
@@ -31,6 +33,7 @@ describe.skipIf(!RUN_DB)("UserSession registry (real Postgres)", () => {
 
   afterAll(async () => {
     const { db } = await import("@/lib/db");
+    await db.userSession.deleteMany({ where: { user: { email: EMAIL } } });
     await db.user.deleteMany({ where: { email: EMAIL } });
     await db.$disconnect();
   });
