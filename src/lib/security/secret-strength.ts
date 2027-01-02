@@ -59,6 +59,18 @@ export const KNOWN_INSECURE_SECRETS: readonly string[] = [
 export const MIN_SECRET_LENGTH = 16;
 
 /**
+ * RE-AUDIT round 2 — signup-flow secret floor. The signup_flow cookie is the
+ * credential-binding proof for account claiming (invariant I3): its HMAC key
+ * protects NEW ACCOUNT TAKEOVER, a strictly higher-value target than an
+ * ordinary session. 16 chars of entropy is acceptable for a session-signing
+ * key but leaves the signup HMAC closer to brute-force territory than the
+ * documented production guidance (32+). Any secret shorter than 32 chars now
+ * fails closed for the signup flow specifically — callers use
+ * `assertUsableSecret(name, value, SIGNUP_SECRET_MIN_LENGTH)`.
+ */
+export const SIGNUP_SECRET_MIN_LENGTH = 32;
+
+/**
  * True if the value is a known placeholder/insecure secret
  * (missing/empty/whitespace-only or on the KNOWN_INSECURE_SECRETS list).
  * Does NOT judge length — see isInsecureSecretValue for the full check.
@@ -89,7 +101,11 @@ export function isInsecureSecretValue(value: string | undefined | null): boolean
  * @param value  the candidate secret value
  * @returns the validated value (typed as string)
  */
-export function assertUsableSecret(name: string, value: string | undefined | null): string {
+export function assertUsableSecret(
+  name: string,
+  value: string | undefined | null,
+  minLength: number = MIN_SECRET_LENGTH,
+): string {
   if (value === undefined || value === null || value.trim() === "") {
     throw new Error(`Missing required env var: ${name}`);
   }
@@ -98,9 +114,9 @@ export function assertUsableSecret(name: string, value: string | undefined | nul
       `${name} is set to a known insecure placeholder value — set a real secret (32+ hex characters recommended).`,
     );
   }
-  if (value.length < MIN_SECRET_LENGTH) {
+  if (value.length < minLength) {
     throw new Error(
-      `${name} is too short (min ${MIN_SECRET_LENGTH} characters) — set a real secret (32+ hex characters recommended).`,
+      `${name} is too short (min ${minLength} characters) — set a real secret (32+ hex characters recommended).`,
     );
   }
   return value;

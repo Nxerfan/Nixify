@@ -1,6 +1,5 @@
 import { apiOk } from "@/lib/api-response";
 import { getSession, clearSessionCookie, revokeSessionBySid } from "@/lib/auth/session";
-import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,44 +9,33 @@ export const dynamic = "force-dynamic";
  * server-side.
  *
  * RE-AUDIT (per-session logout): sessions issued with a per-session `sid`
- * (all new logins — UserSession registry) revoke EXACTLY THIS session: the
- * row is marked revokedAt and the next authoritative check rejects it.
- * Other devices stay logged in (multi-device UX is now real, not the
- * previous "logout logs out every device" behavior).
+ * (all logins — UserSession registry) revoke EXACTLY THIS session: the row is
+ * marked revokedAt and the next authoritative check rejects it. Other devices
+ * stay logged in (multi-device UX is real, not "logout logs out every
+ * device").
  *
- * Legacy JWTs (no sid claim — issued before the re-audit) cannot be
- * revoked individually (there is no registry row), so they keep the
- * generational contract: logout bumps sessionVersion, invalidating every
- * outstanding JWT. The bump is intentionally still present for the legacy
- * path only.
+ * RE-AUDIT round 2 (legacy no-sid sunset): the old legacy branch (no-sid JWT
+ * → generational sessionVersion bump) is REMOVED — verifySession now REJECTS
+ * sid-less tokens outright (the no-sid path cannot be individually revoked
+ * and shared its idle clock across devices), so a no-sid token can never
+ * reach this route authenticated. There is exactly one logout contract: the
+ * registry row.
  *
- * In both cases a stolen/copied cookie stops working server-side
- * immediately — either its row is revoked or the generation moved.
+ * Either way a stolen/copied cookie stops working server-side immediately —
+ * its row is revoked, and for sunset tokens the signature no longer
+ * authenticates at all.
  */
 export async function POST() {
   const session = await getSession();
   if (session?.sub) {
     const userId = Number(session.sub);
-    if (Number.isInteger(userId) && userId > 0) {
-      if (session.sid) {
-        // Per-session revocation — other devices are NOT affected.
-        await revokeSessionBySid(userId, session.sid).catch(() => {
-          // Best-effort: even if this write fails, the cookie is cleared
-          // below (client-side logout still works).
-        });
-      } else {
-        // Legacy token (no sid row): generational revocation.
-        await db.user
-          .update({
-            where: { id: userId },
-            data: { sessionVersion: { increment: 1 } },
-            select: { id: true },
-          })
-          .catch(() => {
-            // Best-effort revocation: even if this write fails, the cookie is
-            // cleared below (client-side logout still works).
-          });
-      }
+    if (Number.isInteger(userId) && userId > 0 && session.sid) {
+      // Per-session revocation — other devices are NOT affected. (A no-sid
+      // token cannot get here: verifySession sunsets it before this route.)
+      await revokeSessionBySid(userId, session.sid).catch(() => {
+        // Best-effort: even if this write fails, the cookie is cleared
+        // below (client-side logout still works).
+      });
     }
   }
   await clearSessionCookie();

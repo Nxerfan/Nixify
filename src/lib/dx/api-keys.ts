@@ -35,7 +35,79 @@ export interface ApiKeyRecord {
   createdAt: Date;
 }
 
-/** Generate a new API key + persist its hash. Returns the full key ONCE. */
+// ─── RE-AUDIT round 2: scope allowlist + mandatory max expiry ─────────────
+
+/**
+ * The canonical scope tokens a key may be created with. Everything outside
+ * this set is a dead label: hasScope() matches a stored scope EXACTLY against
+ * the action each route declares ("read" / "full" / "otp:send" /
+ * "otp:verify"), so a free-form value like "admin:everything" or "*" grants
+ * nothing but LOOKS privileged in the admin UI and in audit exports. The
+ * create path rejects unknown tokens so the stored surface stays truthful.
+ * (Enforcement itself is unchanged: hasScope() is exact-match, so tightening
+ * creation cannot widen any existing key's power.)
+ */
+export const API_KEY_SCOPE_ALLOWLIST: readonly string[] = [
+  "full",
+  "read_only",
+  "otp:send",
+  "otp:verify",
+];
+
+/**
+ * Mandatory max tenure: an API key can NEVER be created with an expiry more
+ * than this far in the future, and a key created WITHOUT an explicit expiry
+ * gets exactly this tenure. Long-lived non-expiring keys are a standing
+ * breach-amplifier (a leaked key never dies on its own).
+ */
+export const API_KEY_MAX_TENURE_DAYS = 365;
+
+/** Failed scope/expiry policy validation (mapped to 400 by callers). */
+export class ApiKeyPolicyError extends Error {
+  constructor(public readonly policy: string, message: string) {
+    super(message);
+    this.name = "ApiKeyPolicyError";
+  }
+}
+
+/**
+ * Validate a requested scopes string against the allowlist. "full" and
+ * "read_only" are standalone (mixing them with narrower tokens is either
+ * redundant or contradictory); any comma-separated token list must consist
+ * entirely of allowlisted tokens.
+ */
+export function validateApiKeyScopes(scopes: string): void {
+  const tokens = scopes.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  if (tokens.length === 0) {
+    throw new ApiKeyPolicyError("scopes_empty", "scopes must contain at least one scope token.");
+  }
+  const broad = tokens.filter((t) => t === "full" || t === "read_only");
+  if (broad.length > 0 && tokens.length > 1) {
+    throw new ApiKeyPolicyError(
+      "scopes_mixed",
+      `'${broad.join("/")}' is a standalone scope and cannot be mixed with narrower tokens.`,
+    );
+  }
+  for (const t of tokens) {
+    if (!API_KEY_SCOPE_ALLOWLIST.includes(t)) {
+      throw new ApiKeyPolicyError(
+        "scope_not_allowlisted",
+        `Scope '${t}' is not in the allowlist (${API_KEY_SCOPE_ALLOWLIST.join(", ")}).`,
+      );
+    }
+  }
+}
+
+/**
+ * RE-AUDIT round 2: generate, hash, and persist a new key under the
+ * scope-allowlist + mandatory-max-expiry policy.
+ *
+ * Expiry policy: `expiresAt` is REQUIRED in effect — an absent value gets
+ * exactly API_KEY_MAX_TENURE_DAYS of tenure (so the dashboard dialog's
+ * current empty field cannot mint a never-expiring key), and an explicitly
+ * requested expiry beyond the max is rejected rather than silently clamped
+ * (the caller must see that their request cannot be honored).
+ */
 export async function createApiKey(opts: {
   name: string;
   environment: "development" | "production";
@@ -44,6 +116,27 @@ export async function createApiKey(opts: {
   createdBy?: string;
   userId?: number | null; // owner scope (null = admin-managed system key)
 }): Promise<CreatedApiKey> {
+  // Scope allowlist (defense in depth: the route also validates — this is
+  // the ONE choke point every creation path flows through).
+  const scopes = opts.scopes ?? "full";
+  validateApiKeyScopes(scopes);
+
+  // Mandatory max expiry (see docstring).
+  const now = Date.now();
+  const maxExpiry = new Date(now + API_KEY_MAX_TENURE_DAYS * 24 * 60 * 60 * 1000);
+  let expiresAt: Date;
+  if (opts.expiresAt === undefined || opts.expiresAt === null) {
+    expiresAt = maxExpiry; // default tenure when the caller sends none
+  } else {
+    if (opts.expiresAt.getTime() > maxExpiry.getTime()) {
+      throw new ApiKeyPolicyError(
+        "expiry_too_far",
+        `API keys cannot live longer than ${API_KEY_MAX_TENURE_DAYS} days — shorten the requested expiry.`,
+      );
+    }
+    expiresAt = opts.expiresAt;
+  }
+
   const env = opts.environment;
   const prefixEnv = env === "production" ? "mg_live_" : "mg_test_";
   const secret = randomBytes(18).toString("base64url"); // ~24 url-safe chars
@@ -57,8 +150,8 @@ export async function createApiKey(opts: {
       prefix,
       name: opts.name,
       environment: env,
-      scopes: opts.scopes ?? "full",
-      expiresAt: opts.expiresAt ?? null,
+      scopes,
+      expiresAt,
       createdBy: opts.createdBy ?? null,
       userId: opts.userId ?? null,
     },

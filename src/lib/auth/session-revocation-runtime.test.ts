@@ -185,12 +185,18 @@ describe("getAuthenticatedUser — authoritative session-version + lock matrix",
     expect(user).toBeNull();
   });
 
-  it("legacy JWT (no claim) + DB version 0 → authenticated", async () => {
+  // RE-AUDIT ROUND-2 CORRECTION (old assertion cemented the legacy hole): the
+  // pre-fix verifySession kept accepting JWTs WITHOUT a sid claim forever —
+  // sid-less tokens cannot be individually revoked by the session row (only
+  // the blunt generation-wide sessionVersion), their idle clock was shared
+  // across devices, and logout could not target them. The no-sid path is now
+  // SUNSET: a legacy JWT is rejected and the holder must log in again.
+  it("legacy JWT (no sid claim) → rejected (no-sid sunset; pre-fix: authenticated)", async () => {
     mockDbUser({ sessionVersion: 0 });
-    // Sign a legacy JWT with NO sessionVersion claim.
+    // Sign a legacy JWT with NO sessionVersion and NO sid claim.
     mockCookieStore._cookie = await signLegacyJwt("42", "user@example.com");
     const user = await getAuthenticatedUser();
-    expect(user).not.toBeNull();
+    expect(user).toBeNull();
   });
 
   it("legacy JWT (no claim) + DB version 1 → rejected", async () => {

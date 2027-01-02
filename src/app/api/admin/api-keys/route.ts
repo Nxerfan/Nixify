@@ -8,6 +8,9 @@ import {
   createApiKey,
   listApiKeys,
   revokeApiKey,
+  validateApiKeyScopes,
+  ApiKeyPolicyError,
+  API_KEY_MAX_TENURE_DAYS,
 } from "@/lib/dx/api-keys";
 
 export const runtime = "nodejs";
@@ -84,6 +87,39 @@ const createSchema = z.object({
     .optional(),
 });
 
+/** RE-AUDIT round 2: shared scope/expiry policy resolution for BOTH create
+ *  paths (admin/system + user). Returns either the resolved policy or an
+ *  error response.
+ *
+ *  - Scope allowlist: every comma-separated token must be in
+ *    API_KEY_SCOPE_ALLOWLIST ("full"/"read_only" standalone) — free-form
+ *    scope strings used to be accepted verbatim and stored as dead labels.
+ *  - Mandatory max expiry: an absent expiresAt gets exactly
+ *    API_KEY_MAX_TENURE_DAYS (never-expiring keys were creatable); an
+ *    explicit expiry beyond the max is a 400, not a silent clamp.
+ */
+function resolveCreatePolicy(data: z.infer<typeof createSchema>):
+  | { ok: true; scopes: string; expiresAt: Date }
+  | { ok: false; message: string } {
+  const scopes = data.scopes ?? "full";
+  try {
+    validateApiKeyScopes(scopes);
+  } catch (e) {
+    if (e instanceof ApiKeyPolicyError) return { ok: false, message: e.message };
+    throw e;
+  }
+  const maxExpiry = new Date(Date.now() + API_KEY_MAX_TENURE_DAYS * 24 * 60 * 60 * 1000);
+  const expiresAt =
+    data.expiresAt === undefined || data.expiresAt === null ? maxExpiry : data.expiresAt;
+  if (expiresAt.getTime() > maxExpiry.getTime()) {
+    return {
+      ok: false,
+      message: `API keys cannot live longer than ${API_KEY_MAX_TENURE_DAYS} days — shorten the requested expiry.`,
+    };
+  }
+  return { ok: true, scopes, expiresAt };
+}
+
 /** POST /api/admin/api-keys — create a key. Returns the FULL key ONCE. */
 export async function POST(req: NextRequest) {
   const auth = await resolveRequester();
@@ -91,6 +127,13 @@ export async function POST(req: NextRequest) {
 
   const [data, err] = await parseBody(req, createSchema);
   if (err) return err;
+
+  // RE-AUDIT round 2: resolve + enforce the scope/expiry policy BEFORE any
+  // capacity/creation work — a policy violation is a 400, never a 500.
+  const policy = resolveCreatePolicy(data);
+  if (!policy.ok) {
+    return apiError(ERROR_CODES.VALIDATION_FAILED, policy.message, 400);
+  }
 
   // Entitlement: resource cardinality check (NOT consumable usage).
   // API_KEYS is a resource-count limit, not a monthly quota. Revoked keys
@@ -105,8 +148,8 @@ export async function POST(req: NextRequest) {
       const created = await createApiKey({
         name: data.name,
         environment: data.environment,
-        scopes: data.scopes,
-        expiresAt: data.expiresAt,
+        scopes: policy.scopes,
+        expiresAt: policy.expiresAt,
         createdBy: `admin:${auth.adminEmail}`,
         userId: null,
       });
@@ -152,8 +195,10 @@ export async function POST(req: NextRequest) {
             prefix,
             name: data.name,
             environment: env,
-            scopes: data.scopes ?? "full",
-            expiresAt: data.expiresAt ?? null,
+            scopes: policy.scopes,
+            // Mandatory max expiry (round 2): the resolved policy value —
+            // never a NULL-expiry key.
+            expiresAt: policy.expiresAt,
             userId: auth.userId,
           },
         });

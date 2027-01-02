@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { PrismaClient } from "@prisma/client";
 import {
   isDatacenterIp,
@@ -446,11 +446,20 @@ describe("§9 Temporary Account Lock", () => {
     expect(after).toBe(before);
   });
 
-  it("RE-AUDIT: adminUnlockAccount on a KNOWN, never-locked account clears nothing but reports unlocked:true", async () => {
+  // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): the
+  // pre-fix adminUnlockAccount used `where: { email }` only, so unlocking an
+  // ALREADY-UNLOCKED account still matched the row (a no-op write) and this
+  // test pinned the false `unlocked:true`. The state-predicate CAS now
+  // matches only actually-locked accounts, so the truthful answer for a
+  // never-locked account is `unlocked:false` with NO audit row.
+  it("RE-AUDIT round 2: adminUnlockAccount on a KNOWN, never-locked account clears nothing and reports unlocked:false", async () => {
     const email = "lock5@test.com";
     await db.user.create({ data: { email, passwordHash: "x" } });
+    const before = await db.securityEvent.count({ where: { type: "account_unlocked_admin" } });
     const result = await adminUnlockAccount(email);
-    expect(result).toEqual({ unlocked: true }); // a real row was updated
+    expect(result).toEqual({ unlocked: false }); // nothing was locked — no fake success
+    const after = await db.securityEvent.count({ where: { type: "account_unlocked_admin" } });
+    expect(after).toBe(before); // no phantom audit row for a no-op
     const user = await db.user.findUnique({ where: { email } });
     expect(user?.lockedReason).toBeNull();
     await db.user.deleteMany({ where: { email } });
@@ -585,5 +594,127 @@ describe("Audit logging (SecurityEvent)", () => {
   it("never throws (swallows errors) so audit can't break the request path", async () => {
     // Pass an absurdly long detail — DB may truncate or accept; either way no throw.
     await expect(logEvent("test_event", { detail: "x".repeat(10_000) })).resolves.toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RE-AUDIT round 2 — admin lock/unlock state-predicate CAS + auto-unlock CAS
+// (DB-backed: CAS/NULL semantics are exactly what a mocked Prisma cannot
+// prove — SQL <> excludes NULL, so the predicate arms must run on real
+// Postgres)
+// ---------------------------------------------------------------------------
+
+describe("RE-AUDIT round 2: lock state-predicate CAS (DB-backed)", () => {
+  const EMAIL = "cas-lock-round2@test.com";
+
+  afterEach(async () => {
+    await db.apiKey.deleteMany({ where: { user: { email: EMAIL } } });
+    await db.user.deleteMany({ where: { email: EMAIL } });
+  });
+
+  it("re-locking an ALREADY admin-locked account is a no-op: no sessionVersion bump, no duplicate audit row, no key re-revocation", async () => {
+    const u = await db.user.create({ data: { email: EMAIL, passwordHash: "x" } });
+    // First lock lands (real change).
+    expect(await adminLockAccount(EMAIL)).toEqual({ locked: true });
+    const afterFirst = await db.user.findUnique({ where: { email: EMAIL } });
+    const versionAfterFirst = afterFirst!.sessionVersion;
+    const auditsAfterFirst = await db.securityEvent.count({ where: { type: "account_locked_admin", email: EMAIL } });
+    expect(auditsAfterFirst).toBe(1);
+
+    // Pre-fix: the second lock matched the row again (false changed:true,
+    // redundant sessionVersion bump, duplicate audit row). Now: truthful no-op.
+    expect(await adminLockAccount(EMAIL)).toEqual({ locked: false });
+    const afterSecond = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(afterSecond!.sessionVersion).toBe(versionAfterFirst); // no bump
+    expect(afterSecond!.lockedReason).toBe("admin"); // lock intact
+    expect(await db.securityEvent.count({ where: { type: "account_locked_admin", email: EMAIL } })).toBe(1);
+  });
+
+  it("an expired brute-force lock CAN still be escalated to a permanent admin lock (positive-inclusion arm covers non-NULL non-admin)", async () => {
+    await db.user.create({
+      data: {
+        email: EMAIL,
+        passwordHash: "x",
+        lockedReason: "brute_force",
+        lockedUntil: new Date(Date.now() - 60_000), // expired in the past
+        lockedAt: new Date(Date.now() - 120_000),
+      },
+    });
+    expect(await adminLockAccount(EMAIL)).toEqual({ locked: true });
+    const u = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(u!.lockedReason).toBe("admin");
+    expect(u!.lockedUntil).toBeNull(); // permanent
+    await db.user.deleteMany({ where: { email: EMAIL } });
+  });
+
+  it("unlocked account (NULL/NULL) is lockable — the NULL arm must match, not be excluded by SQL <>", async () => {
+    await db.user.create({ data: { email: EMAIL, passwordHash: "x" } });
+    expect(await adminLockAccount(EMAIL)).toEqual({ locked: true });
+    const u = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(u!.lockedReason).toBe("admin");
+  });
+
+  it("checkAccountLock auto-unlock predicate is a true CAS: it matches ONLY the observed lock state (no clobber after an admin re-lock)", async () => {
+    const until = new Date(Date.now() - 60_000); // expired
+    await db.user.create({
+      data: {
+        email: EMAIL,
+        passwordHash: "x",
+        lockedReason: "brute_force",
+        lockedUntil: until,
+        lockedAt: new Date(),
+      },
+    });
+    // The exact predicate the auto-unlock now uses, probed directly on real
+    // Postgres: (a) while the row still holds the observed state → matches;
+    const win = await db.user.updateMany({
+      where: { email: EMAIL, lockedUntil: until, lockedReason: "brute_force" },
+      data: { lockedReason: "brute_force", lockedUntil: until }, // no-op write, count only
+    });
+    expect(win.count).toBe(1); // CAS would WIN here (state unchanged)
+    // (b) after an admin re-lock changed the state → the SAME observed-state
+    // predicate matches 0 rows, so the auto-unlock can never clobber it.
+    await db.user.update({
+      where: { email: EMAIL },
+      data: { lockedReason: "admin", lockedUntil: null },
+    });
+    const lost = await db.user.updateMany({
+      where: { email: EMAIL, lockedUntil: until, lockedReason: "brute_force" },
+      data: { lockedUntil: null, lockedReason: null, lockedAt: null },
+    });
+    expect(lost.count).toBe(0); // CAS LOSES — the admin lock survives
+    const after = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(after!.lockedReason).toBe("admin");
+  });
+
+  it("checkAccountLock reports a permanent admin lock truthfully and never mutates it on the read path", async () => {
+    await db.user.create({
+      data: { email: EMAIL, passwordHash: "x", lockedReason: "admin", lockedUntil: null },
+    });
+    const result = await checkAccountLock(EMAIL);
+    expect(result).toEqual({ locked: true, reason: "admin" });
+    const after = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(after!.lockedReason).toBe("admin"); // read path must not clear locks
+  });
+
+  it("checkAccountLock auto-unlock clears an expired lock when the observed state is unchanged (CAS wins)", async () => {
+    await db.user.create({
+      data: {
+        email: EMAIL,
+        passwordHash: "x",
+        lockedReason: "brute_force",
+        lockedUntil: new Date(Date.now() - 60_000),
+        lockedAt: new Date(),
+      },
+    });
+    const result = await checkAccountLock(EMAIL);
+    expect(result).toEqual({ locked: false });
+    const after = await db.user.findUnique({ where: { email: EMAIL } });
+    expect(after!.lockedReason).toBeNull();
+    expect(after!.lockedUntil).toBeNull();
+    expect(after!.lockedAt).toBeNull();
+    // sessionVersion untouched by the auto-unlock (by design — sessions were
+    // already revoked when the lock was applied).
+    expect(after!.sessionVersion).toBe(0);
   });
 });

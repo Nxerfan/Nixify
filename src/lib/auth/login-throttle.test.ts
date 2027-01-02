@@ -263,7 +263,15 @@ describe("signup enumeration resistance (structural)", () => {
     const src = readFileSync("src/app/api/auth/signup/route.ts", "utf-8");
     expect(src).not.toContain("apiError(\n        ERROR_CODES.EMAIL_EXISTS");
     expect(src).not.toMatch(/ERROR_CODES\.EMAIL_EXISTS,\s*\n\s*"An account with this email already exists/);
-    // Uniform 201 for verified accounts
-    expect(src).toMatch(/existing && existing\.emailVerified[\s\S]{0,400}apiOk\(\s*\{\s*message: "Verification code sent\. Check your inbox\."\s*\},\s*201\s*\)/);
+    // Uniform 201 for verified accounts.
+    // RE-AUDIT round 2: the uniform-201 branch now ALSO mints the same
+    // signup_flow Set-Cookie as the fresh path (the missing Set-Cookie header
+    // was itself an enumeration channel), so the structural window widened to
+    // cover the decoy-cookie mint.
+    const branch = src.split("if (existing && existing.emailVerified)")[1]?.split("let user")[0] ?? "";
+    expect(branch).toContain('apiOk({ message: "Verification code sent. Check your inbox." }, 201)');
+    // Cookie parity: the verified branch binds the browser exactly like the
+    // fresh path (with a decoy requestId — no flow record, nothing claimable).
+    expect(branch).toContain("applySignupFlowCookie(");
   });
 });

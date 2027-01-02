@@ -31,6 +31,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/ratelimit";
 import { logger } from "@/lib/logger";
+import { getClientIp } from "./index";
 
 /** Dedicated relay secret env var (NEVER CRON_SECRET). */
 export const PROVIDER_EVENTS_SECRET_ENV = "PROVIDER_EVENTS_SECRET";
@@ -79,11 +80,16 @@ export async function verifyProviderEventAuth(
 ): Promise<ProviderEventAuthResult> {
   const isProduction = process.env.NODE_ENV === "production";
   const secret = process.env[PROVIDER_EVENTS_SECRET_ENV];
-  const ip = (() => {
-    const fwd = req.headers.get("x-forwarded-for");
-    if (fwd && fwd.trim() !== "") return fwd.split(",")[0].trim();
-    return req.headers.get("x-real-ip") ?? "unknown";
-  })();
+  // RE-AUDIT (trusted-IP parity): this endpoint previously re-implemented IP
+  // extraction inline — it took the LEFTMOST X-Forwarded-For entry (fully
+  // client-controlled) and trusted x-real-ip unconditionally, so the IP
+  // recorded for provider events (and shown on the admin review surface) was
+  // spoofable independently of the rest of the platform. It now uses the ONE
+  // canonical extractor (getClientIp, src/lib/security/index.ts): no
+  // x-real-ip trust unless a trusted proxy is configured, right-most-by-depth
+  // XFF selection, and "unknown" for short chains instead of the leftmost
+  // entry — the same trusted-IP semantics as every rate limiter and lockout.
+  const ip = getClientIp(req);
 
   // ---- Config validation (fail closed; NEVER falls back to CRON_SECRET). ----
   if (!secret || isWeakProviderEventsSecret(secret)) {

@@ -17,7 +17,7 @@
  * Uses the REAL NextRequest + the real middleware (no DB — middleware is
  * Edge-safe; jwt/jose are mocked like src/lib/i18n/middleware.test.ts).
  */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterAll } from "vitest";
 import { NextRequest } from "next/server";
 
 vi.mock("@/lib/auth/jwt", () => ({
@@ -99,12 +99,33 @@ describe("CSRF same-origin enforcement (M-Auth-6)", () => {
     expect(res.status).not.toBe(403);
   });
 
-  it("no Origin and no Referer (legacy client) → allowed", async () => {
+  // RE-AUDIT ROUND-2 CORRECTION (the old assertion cemented the fail-open as
+  // intended behavior): a cookie-carrying mutation with NEITHER Origin NOR
+  // Referer is exactly the shape of a cross-site request with the origin
+  // headers stripped — it is now DENIED (fail closed), not waved through.
+  it("no Origin and no Referer → 403 (fail closed; pre-fix: allowed)", async () => {
     const res = await middleware(makeReq("/api/dashboard/contacts", {
       method: "POST",
       cookies: { mg_session: "session-jwt" },
     }));
-    expect(res.status).not.toBe(403);
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body.error.code).toBe("csrf_origin_mismatch");
+  });
+
+  it("Referer-only requests (no Origin) are checked against the same trusted host", async () => {
+    const ok = await middleware(makeReq("/api/dashboard/contacts", {
+      method: "POST",
+      cookies: { mg_session: "session-jwt" },
+      referer: "https://app.nixify.test/dashboard",
+    }));
+    expect(ok.status).not.toBe(403);
+    const bad = await middleware(makeReq("/api/dashboard/contacts", {
+      method: "POST",
+      cookies: { mg_session: "session-jwt" },
+      referer: "https://evil.example/dashboard",
+    }));
+    expect(bad.status).toBe(403);
   });
 
   it("opaque Origin 'null' is treated as cross-site → 403", async () => {
@@ -125,10 +146,42 @@ describe("CSRF same-origin enforcement (M-Auth-6)", () => {
     expect(res.status).not.toBe(403);
   });
 
-  it("machine/token surfaces remain NOT in CSRF scope (v1, admin login, unsubscribe one-click)", async () => {
+  // RE-AUDIT ROUND-2 CORRECTION: /api/admin/login minted the admin session
+  // cookie while being explicitly EXEMPT from the origin check — a login-CSRF
+  // hole exactly like the /api/auth/* ones fixed in the previous round. It is
+  // now in scope: with a cookie present, a cross-site Origin (or NO origin
+  // header at all) is denied; a fresh unauthenticated browser (no cookie) and
+  // REST clients are unaffected.
+  it("RE-AUDIT round 2: /api/admin/login is CSRF-checked when a cookie is present", async () => {
+    const cross = await middleware(makeReq("/api/admin/login", {
+      method: "POST",
+      cookies: { leftover: "1" },
+      origin: "https://evil.example",
+    }));
+    expect(cross.status).toBe(403);
+    const absent = await middleware(makeReq("/api/admin/login", {
+      method: "POST",
+      cookies: { leftover: "1" },
+    }));
+    expect(absent.status).toBe(403);
+    // Same-origin passes (the admin login page always matches).
+    const ok = await middleware(makeReq("/api/admin/login", {
+      method: "POST",
+      cookies: { leftover: "1" },
+      origin: "https://app.nixify.test",
+    }));
+    expect(ok.status).not.toBe(403);
+    // No cookie → nothing to forge, unaffected (REST clients / fresh browsers).
+    const noCookie = await middleware(makeReq("/api/admin/login", {
+      method: "POST",
+      origin: "https://evil.example",
+    }));
+    expect(noCookie.status).not.toBe(403);
+  });
+
+  it("machine/token surfaces remain NOT in CSRF scope (v1, unsubscribe one-click, signed internal/cron)", async () => {
     for (const p of [
       "/api/v1/otp/send",
-      "/api/admin/login",
       "/api/unsubscribe/one-click",
       "/api/internal/jobs/process",
       "/api/webhooks/provider",
@@ -140,6 +193,70 @@ describe("CSRF same-origin enforcement (M-Auth-6)", () => {
       }));
       expect(res.status, `${p} must not be CSRF-blocked`).not.toBe(403);
     }
+  });
+
+  // ─── RE-AUDIT round 2: configured-origin comparison (production mode) ───
+  // In production-like runtimes the trusted anchor is NEXT_PUBLIC_APP_URL,
+  // NOT the request's Host header — a proxy-confused/attacker-set Host that
+  // merely echoes the attacker's own origin must not authenticate a mutation.
+  describe("configured-origin comparison (production-like runtime)", () => {
+    const ORIGINAL_ENV = { ...process.env };
+
+    const useProdRuntime = () => {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      process.env.NEXT_PUBLIC_APP_URL = "https://nixify.ir";
+    };
+
+    afterAll(() => {
+      (process.env as Record<string, string | undefined>).NODE_ENV = ORIGINAL_ENV.NODE_ENV;
+      process.env.NEXT_PUBLIC_APP_URL = ORIGINAL_ENV.NEXT_PUBLIC_APP_URL;
+    });
+
+    it("Origin matching the CONFIGURED origin passes even when the request Host differs", async () => {
+      useProdRuntime();
+      const res = await middleware(makeReq("/api/dashboard/contacts", {
+        method: "POST",
+        host: "internal-host.invalid", // Host ≠ configured origin
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://nixify.ir",
+      }));
+      expect(res.status).not.toBe(403);
+    });
+
+    it("Origin matching the request Host but NOT the configured origin → 403 (host-header confusion closed)", async () => {
+      useProdRuntime();
+      // Pre-fix: trustedHost was the request Host (internal-host.invalid), so
+      // this attacker pair passed. Now the comparison is against nixify.ir.
+      const res = await middleware(makeReq("/api/dashboard/contacts", {
+        method: "POST",
+        host: "internal-host.invalid",
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://internal-host.invalid",
+      }));
+      expect(res.status).toBe(403);
+    });
+
+    it("cross-site Origin → 403 in production mode (unchanged)", async () => {
+      useProdRuntime();
+      const res = await middleware(makeReq("/api/dashboard/contacts", {
+        method: "POST",
+        host: "nixify.ir",
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://evil.example",
+      }));
+      expect(res.status).toBe(403);
+    });
+
+    it("production runtime with NO configured origin falls back to the request Host (documented escape for misconfigured self-hosts)", async () => {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.NEXT_PUBLIC_APP_URL;
+      const res = await middleware(makeReq("/api/dashboard/contacts", {
+        method: "POST",
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://app.nixify.test",
+      }));
+      expect(res.status).not.toBe(403);
+    });
   });
 
   // RE-AUDIT CORRECTION (the old assertion cemented the CSRF gaps as intended

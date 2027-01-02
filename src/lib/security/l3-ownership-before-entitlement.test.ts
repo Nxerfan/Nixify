@@ -46,8 +46,16 @@ const stripComments = (src: string) =>
  * (A file may list several markers when different handlers resolve ownership
  * through different resolvers — e.g. GET lists members while POST probes the
  * group — or when a handler can take either resolution branch.)
+ *
+ * RE-AUDIT (theme cluster): `gate` is an OPTIONAL per-entry override for the
+ * in-sync assertion below — used ONLY when the route's plan gate is not a
+ * literal canAccess( call (e.g. admin/webhooks integrates its WEBHOOK_ENDPOINTS
+ * access check into createResourceWithCapacity). The handler-ordering loop
+ * still keys on canAccess(/checkPlanAccess( exclusively; handlers without
+ * either token (DELETE handlers — no plan gate at all) are covered by the
+ * dedicated DELETE probe-ordering test added at the bottom of this file.
  */
-const FIXED_ROUTES: Array<{ file: string; ownership: string[]; note: string }> = [
+const FIXED_ROUTES: Array<{ file: string; ownership: string[]; note: string; gate?: string }> = [
   // Reference route (already fixed before this sweep) — pinned here too.
   {
     file: "src/app/api/dashboard/webhooks/[id]/deliveries/[deliveryId]/replay/route.ts",
@@ -112,6 +120,27 @@ const FIXED_ROUTES: Array<{ file: string; ownership: string[]; note: string }> =
   { file: "src/app/api/v1/broadcasts/[broadcastId]/cancel/route.ts", ownership: ["db.broadcast.findFirst("], note: "POST" },
   { file: "src/app/api/v1/broadcasts/[broadcastId]/launch/route.ts", ownership: ["db.broadcast.findFirst("], note: "POST" },
   { file: "src/app/api/v1/broadcasts/[broadcastId]/preview/route.ts", ownership: ["db.broadcast.findFirst("], note: "POST" },
+
+  // ─── Admin email themes + webhooks (RE-AUDIT: theme cluster) ───
+  // themes/save POST: the ownership probe (404 nonexistent / 403 foreign) must
+  // precede the EMAIL_CONTENT + BRANDING_VISUAL gates — previously a gated
+  // user got a gate-first 403 for any foreign/nonexistent id. NOTE the marker
+  // is the EXACT bare probe call: themes/save also calls
+  // db.emailTheme.findUnique with a `select: { config: true }` to feed the
+  // content-diff gate, and that read legitimately precedes the gate — only
+  // the bare ownership probe is contract-bound to run first. DELETE has no
+  // plan gate at all (probe-first is asserted by the DELETE test below).
+  {
+    file: "src/app/api/admin/themes/save/route.ts",
+    ownership: ["db.emailTheme.findUnique({ where: { id: data.id } })"],
+    note: "POST update: bare ownership probe (404/403) precedes the EMAIL_CONTENT/BRANDING_VISUAL gates; DELETE has no gate (probe-first pinned separately)",
+  },
+  { file: "src/app/api/admin/themes/active/route.ts", ownership: ["db.emailTheme.findUnique("], note: "POST activate: ownership probe precedes the DYNAMIC_THEME_RULES gate" },
+  // webhooks DELETE: ownership probe precedes the ownership 403 (canModify).
+  // The file has NO literal canAccess( — its WEBHOOK_ENDPOINTS access check is
+  // integrated into createResourceWithCapacity (POST create path), hence the
+  // per-entry `gate` override for the in-sync assertion.
+  { file: "src/app/api/admin/webhooks/route.ts", ownership: ["db.webhookEndpoint.findUnique("], gate: "createResourceWithCapacity(", note: "DELETE: ownership probe precedes the ownership 403; POST plan gate is integrated (createResourceWithCapacity)" },
 ];
 
 /** Split a (comment-stripped) route file into handler segments keyed by the
@@ -187,9 +216,54 @@ describe("RE-AUDIT L3: 404 ownership resolves BEFORE the entitlement gate", () =
     ).toEqual([]);
   });
 
+  it("DELETE handlers (no plan gate) still probe ownership first: nonexistent → 404 BEFORE the ownership 403", () => {
+    // RE-AUDIT (theme cluster): DELETE handlers carry no entitlement gate, so
+    // the handler loop above skips them. Their L3 obligation is still the
+    // uniform-404 contract: the id-carrying ownership probe must precede the
+    // ownership 403 (canModify), so a nonexistent id always 404s and a
+    // foreign id gets the ownership rejection — never anything else first.
+    const DELETE_PROBE_ROUTES: Array<{ file: string; ownership: string; note: string }> = [
+      { file: "src/app/api/admin/themes/save/route.ts", ownership: "db.emailTheme.findUnique(", note: "admin themes save DELETE" },
+      { file: "src/app/api/admin/webhooks/route.ts", ownership: "db.webhookEndpoint.findUnique(", note: "admin webhooks DELETE" },
+    ];
+    const problems: string[] = [];
+    for (const { file, ownership, note } of DELETE_PROBE_ROUTES) {
+      let code: string;
+      try {
+        code = stripComments(readSrc(file));
+      } catch {
+        problems.push(`${file} — missing (${note})`);
+        continue;
+      }
+      const deletes = splitHandlers(code).filter((h) => h.name === "DELETE");
+      if (deletes.length === 0) {
+        problems.push(`${file} — no exported DELETE handler found (${note})`);
+        continue;
+      }
+      for (const { body } of deletes) {
+        const probeIdx = body.indexOf(ownership);
+        if (probeIdx < 0) {
+          problems.push(`${file} [DELETE] — the ownership probe (${ownership}) is missing (${note})`);
+          continue;
+        }
+        const ownership403Idx = body.indexOf("canModify(");
+        if (ownership403Idx >= 0 && ownership403Idx < probeIdx) {
+          problems.push(
+            `${file} [DELETE] — the ownership 403 (canModify) precedes the ownership probe (${ownership}); ` +
+              `nonexistent ids must resolve to the probe's 404 first (${note})`,
+          );
+        }
+      }
+    }
+    expect(
+      problems,
+      `L3 DELETE probe-first contract violated in:\n  ${problems.join("\n  ")}`,
+    ).toEqual([]);
+  });
+
   it("the contract list stays in sync — every listed file exists and mentions its ownership query and the gate", () => {
     const problems: string[] = [];
-    for (const { file, ownership, note } of FIXED_ROUTES) {
+    for (const { file, ownership, note, gate } of FIXED_ROUTES) {
       let src: string;
       try {
         src = readSrc(file);
@@ -202,8 +276,10 @@ describe("RE-AUDIT L3: 404 ownership resolves BEFORE the entitlement gate", () =
           problems.push(`${file} — ownership marker "${marker}" no longer present (${note})`);
         }
       }
-      if (!src.includes("canAccess(")) {
-        problems.push(`${file} — the entitlement gate (canAccess) is no longer present (${note})`);
+      // gate override: routes whose plan check is integrated (see FIXED_ROUTES
+      // docs) — defaults to the literal canAccess( call.
+      if (!src.includes(gate ?? "canAccess(")) {
+        problems.push(`${file} — the entitlement gate (${gate ?? "canAccess("}) is no longer present (${note})`);
       }
     }
     expect(problems, `L3 contract list out of sync:\n  ${problems.join("\n  ")}`).toEqual([]);

@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { resolveThemesViewer } from "@/lib/themes-auth";
-import { HTTP_URL_RE } from "@/lib/email-themes/schema";
+import { HTTP_URL_RE, FONT_FAMILY_RE } from "@/lib/email-themes/schema";
 import { z } from "zod";
 import { parseBody } from "@/lib/http";
 
@@ -47,7 +47,20 @@ const brandKitSchema = z.object({
     .nullable()
     .optional(),
   supportEmail: z.string().email().nullable().optional(),
-  defaultFont: z.string().optional(),
+  // RE-AUDIT: defaultFont was `z.string().optional()` — ANY string (e.g.
+  // 'Comic Sans";drop') was persisted and later flowed into the email
+  // renderer's font-family CSS. Constrain it with the SAME font-stack
+  // allowlist the email-themes schema enforces for branding.defaultFont
+  // (FONT_FAMILY_RE — imported, NOT duplicated: letters/digits/space/quotes/
+  // dash/dot/comma; no parens/backslashes/colons/semicolons ⇒ no CSS
+  // injection). Bounded at 80 like the schema's fontFamily field. Empty
+  // string is rejected — unlike the deep-partial theme config, a brand-kit
+  // font is a concrete value (the route itself defaults to "Inter").
+  defaultFont: z
+    .string()
+    .max(80)
+    .regex(FONT_FAMILY_RE, "defaultFont contains unsupported characters.")
+    .optional(),
 });
 
 /** GET /api/admin/brand-kit — get the brand kit for the current user.

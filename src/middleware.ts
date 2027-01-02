@@ -126,30 +126,54 @@ export async function middleware(req: NextRequest) {
   // credential surface): plain REST clients (SDK/CLI/curl) send no cookie
   // and are unaffected. API-key (Authorization), signed internal/cron, and
   // token-authenticated machine routes are excluded.
+  //
+  // RE-AUDIT round 2 (fail closed + configured origin):
+  //   1. A request that carries a cookie but sends NEITHER Origin NOR Referer
+  //      used to fall through ("legacy client"). That is exactly the shape of
+  //      a cross-site request with the headers stripped (old browsers, custom
+  //      agents, some proxies) — fail CLOSED now: cookie-carrying mutations
+  //      without any origin header are denied.
+  //   2. The comparison target used to be the request's Host header — which
+  //      is attacker-influenceable in several reverse-proxy setups (host-header
+  //      confusion: an attacker origin that matches the forged Host passed).
+  //      The comparison is now against the CONFIGURED canonical origin
+  //      (NEXT_PUBLIC_APP_URL, same source as src/lib/site/site-url.ts).
+  //      Local development/test runtimes (where the var is often unset and
+  //      the app runs on arbitrary localhost ports) keep the Host fallback.
   if (
     (req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE") &&
     isCsrfProtectedApiPath(pathname) &&
     hasCookieHeader(req)
   ) {
-    // Fail closed: a PRESENT Origin/Referer that is missing, opaque ("null",
-    // sandboxed iframe), or cross-site → deny. Only an ABSENT header falls
-    // through (legacy clients that send neither; SameSite=Lax remains the
-    // primary defense for those).
     const requestHost = normalizeHost(req.headers.get("host")) || normalizeHost(req.nextUrl.host);
+    // Trusted anchor: the configured canonical origin when this is a real
+    // deployment; the request Host only in explicit local dev/test (kept so
+    // localhost dev servers and the unit suite keep working — the suite pins
+    // both modes). NEXT_PUBLIC_* is inlined at build time, so this is Edge-safe.
+    const configuredHost = isLocalDevelopmentRuntime()
+      ? null
+      : hostOfUrl(process.env.NEXT_PUBLIC_APP_URL ?? "");
+    const trustedHost = configuredHost ?? requestHost;
     const origin = req.headers.get("origin");
-    if (origin !== null) {
-      const originHost = hostOfUrl(origin);
-      if (originHost === null || originHost !== requestHost) {
-        return csrfDenied(pathname);
-      }
-    } else {
-      const referer = req.headers.get("referer");
-      if (referer !== null) {
-        const refererHost = hostOfUrl(referer);
-        if (refererHost === null || refererHost !== requestHost) {
-          return csrfDenied(pathname);
-        }
-      }
+    const referer = req.headers.get("referer");
+    // Fail CLOSED when both are absent: a cookie-carrying mutation with no
+    // origin header at all can no longer slip through on "legacy client"
+    // grounds (SameSite=Lax remains as defense in depth, not the primary).
+    if (origin === null && referer === null) {
+      return csrfDenied(pathname);
+    }
+    // Origin wins when present (the stronger, spec-defined signal); Referer is
+    // consulted only when Origin is absent. An UNPARSEABLE/opaque header or a
+    // mismatch against the trusted host → deny.
+    const headerValue = origin ?? referer;
+    // (Unreachable after the both-absent fail-closed check, but a null here
+    // must fail closed too, not crash the middleware.)
+    if (headerValue === null) {
+      return csrfDenied(pathname);
+    }
+    const headerHost = hostOfUrl(headerValue);
+    if (headerHost === null || headerHost !== trustedHost) {
+      return csrfDenied(pathname);
     }
   }
 
@@ -357,7 +381,12 @@ const CSRF_PROTECTED_PREFIXES = [
   "/api/auth/",
 ];
 /** Admin login is an UNAUTHENTICATED credential endpoint — excluded. */
-const CSRF_EXCLUDED_PREFIXES = ["/api/admin/login"];
+// RE-AUDIT round 2: /api/admin/login is NO LONGER excluded — it MINTS the
+// admin session cookie (a login-CSRF target exactly like /api/auth/login),
+// and the check only fires when a Cookie header is present, so fresh
+// unauthenticated browsers and REST clients are unaffected. There are no
+// excluded prefixes left.
+const CSRF_EXCLUDED_PREFIXES: string[] = [];
 
 function isCsrfProtectedApiPath(pathname: string): boolean {
   if (CSRF_EXCLUDED_PREFIXES.some((p) => pathname.startsWith(p))) return false;

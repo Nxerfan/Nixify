@@ -24,6 +24,29 @@ export const ADMIN_COOKIE = "mg_admin";
 /** Admin session TTL: 8 hours. */
 export const ADMIN_TTL = 8 * 60 * 60; // seconds
 
+/**
+ * RE-AUDIT round 2 (admin idle timeout): a privileged admin session that is
+ * idle past this window is rejected by getAdmin() even though its JWT is
+ * still within the 8h absolute TTL. This mirrors the user-session idle window
+ * (SESSION_IDLE_TIMEOUT_MS) — the privileged side must not be weaker than the
+ * user side. The clock is AdminUser.lastActiveAt (set at login, throttled
+ * refresh on authenticated admin requests); revocation remains tokenVersion.
+ * Env override: ADMIN_IDLE_TIMEOUT_MS (bounded 1 min … 24 h; garbage values
+ * fall back to the documented default instead of throwing, mirroring
+ * getTrustedProxyDepth). NOTE: Edge-safe constant — middleware only decodes
+ * the token (structural checks); the idle check runs where the DB runs.
+ */
+export const ADMIN_IDLE_TIMEOUT_MS = (() => {
+  const raw = process.env.ADMIN_IDLE_TIMEOUT_MS;
+  if (raw === undefined || raw.trim() === "") return 60 * 60 * 1000; // 60 min
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < 60_000 || n > 24 * 60 * 60 * 1000) return 60 * 60 * 1000;
+  return Math.floor(n);
+})();
+
+/** Minimum interval between lastActiveAt refresh writes (throttle). */
+export const ADMIN_ACTIVE_WRITE_INTERVAL_MS = 60_000;
+
 /** Admin JWT algorithm. */
 export const ADMIN_JWT_ALG = "HS256";
 

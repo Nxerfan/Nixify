@@ -5,6 +5,8 @@ import { verifyPassword, hashPassword } from "@/lib/auth/password";
 import {
   ADMIN_COOKIE,
   ADMIN_TTL,
+  ADMIN_IDLE_TIMEOUT_MS,
+  ADMIN_ACTIVE_WRITE_INTERVAL_MS,
   signAdminToken,
   decodeAdminToken,
   getAdminSecret,
@@ -14,6 +16,7 @@ import {
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
 import { validateAdminPasswordStrength, PLACEHOLDER_ADMIN_EMAILS } from "@/lib/db/seed-guard";
+import { DUMMY_PASSWORD_HASH } from "@/lib/auth/login-throttle";
 
 /**
  * Admin authentication (separate from user auth — different cookie, different
@@ -54,7 +57,17 @@ export async function signInAdmin(
   const admin = await db.adminUser.findUnique({
     where: { email: email.toLowerCase() },
   });
-  if (!admin) return false;
+  if (!admin) {
+    // RE-AUDIT round 2 (admin login dummy bcrypt): the user login path does a
+    // bcrypt compare for unknown accounts (timing parity, login-throttle.ts)
+    // but the ADMIN path returned false WITHOUT any hash work — the response
+    // time revealed whether the submitted email is a real admin. Do the SAME
+    // bcrypt work against the shared dummy hash: the unknown-admin path is
+    // now timing-equivalent to the wrong-password path (it can never match —
+    // the hash is bcrypt of 32 random bytes).
+    await verifyPassword(password, DUMMY_PASSWORD_HASH);
+    return false;
+  }
   const ok = await verifyPassword(password, admin.passwordHash);
   if (!ok) return false;
   // Issue a JWT with the admin's CURRENT DB tokenVersion (mandatory — the
@@ -66,6 +79,15 @@ export async function signInAdmin(
     tokenVersion: admin.tokenVersion,
   } satisfies AdminIssuancePayload);
   if (!token) return false; // secret became invalid between the check and signing
+  // RE-AUDIT round 2 (admin idle timeout): start the idle clock at login.
+  // Without this, a legacy admin row with a NULL lastActiveAt would never
+  // idle out. The write is part of the login success path (not best-effort):
+  // a login that fails to start the clock must not succeed.
+  await db.adminUser.update({
+    where: { id: admin.id },
+    data: { lastActiveAt: new Date() },
+    select: { id: true },
+  });
   const store = await cookies();
   store.set(ADMIN_COOKIE, token, ADMIN_COOKIE_OPTIONS);
   return true;
@@ -134,7 +156,14 @@ export async function signOutAdmin(): Promise<void> {
  * the DB and reject if:
  *   - the token is missing/malformed/expired (decodeAdminToken returns null);
  *   - the admin row no longer exists (deleted);
- *   - the JWT's tokenVersion differs from `AdminUser.tokenVersion` (revoked).
+ *   - the JWT's tokenVersion differs from `AdminUser.tokenVersion` (revoked);
+ *   - RE-AUDIT round 2: the session is IDLE past ADMIN_IDLE_TIMEOUT_MS (the
+ *     privileged side must not be weaker than the user-session idle window —
+ *     an 8h absolute TTL alone let an unattended workstation keep full admin
+ *     access for hours). The clock is AdminUser.lastActiveAt: set at login,
+ *     refreshed here (throttled to one write per minute). NULL (legacy row
+ *     predating the column) is set now and the request proceeds — the window
+ *     is enforced from the next request on.
  *
  * `tokenVersion` is MANDATORY for admin tokens — unlike user sessions, there is
  * NO legacy compatibility path. A token without tokenVersion is rejected by
@@ -153,10 +182,29 @@ export async function getAdmin(): Promise<AdminTokenPayload | null> {
   // revoked — the token is invalid.
   const admin = await db.adminUser.findUnique({
     where: { id: Number(payload.sub) },
-    select: { tokenVersion: true },
+    select: { tokenVersion: true, lastActiveAt: true },
   });
   if (!admin) return null; // admin deleted
   if (admin.tokenVersion !== payload.tokenVersion) return null; // revoked
+
+  // Idle timeout (round 2). NULL = never clocked yet (legacy row): start the
+  // clock now and allow this request — refusing would lock every pre-migration
+  // admin out with no way to log in again (login also starts the clock).
+  const now = Date.now();
+  if (!admin.lastActiveAt) {
+    db.adminUser
+      .update({ where: { id: Number(payload.sub) }, data: { lastActiveAt: new Date() }, select: { id: true } })
+      .catch(() => {});
+  } else {
+    const idleFor = now - admin.lastActiveAt.getTime();
+    if (idleFor > ADMIN_IDLE_TIMEOUT_MS) return null; // idle past the window
+    if (idleFor > ADMIN_ACTIVE_WRITE_INTERVAL_MS) {
+      // Throttled refresh (at most one write per minute per admin session).
+      db.adminUser
+        .update({ where: { id: Number(payload.sub) }, data: { lastActiveAt: new Date() }, select: { id: true } })
+        .catch(() => {});
+    }
+  }
 
   return payload;
 }

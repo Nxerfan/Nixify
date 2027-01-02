@@ -297,11 +297,23 @@ export function parseThemeConfig(raw: unknown): ThemeConfig {
  * detection gate failed open for re-saves). Used by the save route to enforce
  * BRANDING_VISUAL on the submitted config's PRESENCE, per the re-audit.
  *
- * Branding-affecting paths (task list, mapped onto the real schema): root
- * primary/secondary/accent colors, branding.*, header colors, typography.*,
- * otpCard colors/border/background, background.*, footer colors +
- * companyName/website/supportEmail. Empty strings do NOT count (a cleared
- * field carries no branding).
+ * Branding-affecting paths (mapped onto the REAL schema — every branding
+ * subfield that exists): root primary/secondary/accent colors, branding.*
+ * (all 8 fields), header colors + title/subtitle/alignment/logoPosition,
+ * typography.*, otpCard colors/border/background/shadow/font/style/size
+ * metrics, background.*, footer colors + companyName/copyright/website/
+ * supportEmail/socialLinks{twitter,github,linkedin}. Empty strings do NOT
+ * count (a cleared field carries no branding); presence is value-based per
+ * the existing semantics — any non-empty/non-null value counts even when it
+ * equals a template default (RE-AUDIT: the gate is PRESENCE-based by design,
+ * not diff-based).
+ *
+ * RE-AUDIT FIX (plan-gate coverage): the predicate previously omitted
+ * header.title/subtitle/alignment/logoPosition, footer.copyright/socialLinks,
+ * and otpCard.font/shadow/style/fontSize/letterSpacing/borderRadius — a FREE
+ * user could restyle those (e.g. otpCard.font or header.logoPosition) without
+ * ever tripping the BRANDING_VISUAL gate. Non-branding structural fields
+ * (content.*, components) stay excluded — matching the original semantics.
  */
 export function configHasBrandingValues(config: unknown): boolean {
   if (typeof config !== "object" || config === null) return false;
@@ -313,6 +325,10 @@ export function configHasBrandingValues(config: unknown): boolean {
   const otpCard = c.otpCard ?? {};
   const background = c.background ?? {};
   const footer = c.footer ?? {};
+  // socialLinks is a nested strict object (twitter/github/linkedin) — its
+  // subfields are branding-affecting individually; an absent/empty object
+  // contributes nothing (hasValue(undefined) === false).
+  const socialLinks = footer.socialLinks as Record<string, unknown> | undefined;
   return [
     c.primaryColor,
     c.secondaryColor,
@@ -325,27 +341,44 @@ export function configHasBrandingValues(config: unknown): boolean {
     branding.website,
     branding.supportEmail,
     branding.defaultFont,
+    // header — text/position fields added (colors were already covered):
     header.backgroundColor,
     header.darkBackgroundColor,
     header.textColor,
     header.darkTextColor,
+    header.title,
+    header.subtitle,
+    header.alignment,
+    header.logoPosition,
     typography.fontFamily,
     typography.fontWeight,
     typography.fontSize,
     typography.lineHeight,
+    // otpCard — font/shape fields added (colors were already covered):
     otpCard.background,
     otpCard.darkBackground,
     otpCard.border,
     otpCard.darkBorder,
     otpCard.textColor,
     otpCard.darkTextColor,
+    otpCard.font,
+    otpCard.shadow,
+    otpCard.style,
+    otpCard.fontSize,
+    otpCard.letterSpacing,
+    otpCard.borderRadius,
     background.type,
     background.value,
     background.darkValue,
+    // footer — copyright + socialLinks added (colors/name/url were covered):
     footer.textColor,
     footer.darkTextColor,
     footer.companyName,
     footer.website,
     footer.supportEmail,
+    footer.copyright,
+    socialLinks?.twitter,
+    socialLinks?.github,
+    socialLinks?.linkedin,
   ].some(hasValue);
 }

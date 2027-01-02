@@ -7,6 +7,13 @@ import { parseBody } from "@/lib/http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+// RE-AUDIT (bounded listing): the GET findMany was UNCAPPED. Same cap as
+// themes/list (repo's inline admin-list cap — no shared constant exists);
+// `total` + `truncated` report the cut truthfully. NOTE: this route maps only
+// scalar columns (id/name/purpose/templateId/userId) — it never parses
+// th.config, so no guarded JSON.parse is needed here.
+const THEMES_ACTIVE_CAP = 200;
+
 const activateSchema = z.object({
   id: z.number(),
   purpose: z.enum(["signup", "login", "reset", "verification", "2fa", "all"]),
@@ -103,7 +110,10 @@ export async function GET() {
     ? { isActive: true }
     : { isActive: true, OR: [{ userId: auth.userId }, { userId: null }] };
 
-  const active = await db.emailTheme.findMany({ where });
+  const [active, total] = await Promise.all([
+    db.emailTheme.findMany({ where, take: THEMES_ACTIVE_CAP }),
+    db.emailTheme.count({ where }),
+  ]);
   return apiOk({
     active: active.map((t) => ({
       id: t.id,
@@ -112,5 +122,7 @@ export async function GET() {
       templateId: t.templateId,
       userId: t.userId,
     })),
+    total,
+    truncated: total > active.length,
   });
 }

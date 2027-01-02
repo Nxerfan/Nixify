@@ -113,19 +113,29 @@ describe("HOTFIX(restore-otp-delivery) — auth routes use explicit select on Us
     expect(src).toMatch(/catch[\s\S]*lastName\s*=\s*null/);
   });
 
-  it("security checkAccountLock auto-unlock uses explicit select", () => {
-    // checkAccountLock's auto-unlock `db.user.update` must use explicit select
-    // so it doesn't break when firstName/lastName are pending.
+  it("security checkAccountLock auto-unlock is a guarded updateMany that never writes a full row", () => {
+    // CORRECTION HISTORY: this test originally asserted the auto-unlock used
+    // `db.user.update` with an explicit `select`. RE-AUDIT round 2 turned the
+    // auto-unlock into a CAS on the observed lock state, which REQUIRES
+    // `db.user.updateMany` (the {count} is the CAS outcome; a plain update
+    // cannot report it). updateMany never writes relation/scalar fields that
+    // were not named in `data`, so the pending-column concern the original
+    // test guarded against (firstName/lastName) cannot occur; the assertion
+    // below pins the CAS form and that the data block names ONLY lock fields.
     const src = readSrc("src/lib/security/index.ts");
-    // Find the checkAccountLock function body. It's the function that contains
-    // the auto-unlock update. We look for the `db.user.update({` that appears
-    // after `checkAccountLock` and verify it has a `select:` key.
     const checkAccountLockIdx = src.indexOf("export async function checkAccountLock");
     expect(checkAccountLockIdx).toBeGreaterThan(-1);
-    // Extract a reasonable window of the function body (next 1000 chars).
-    const section = src.slice(checkAccountLockIdx, checkAccountLockIdx + 1000);
-    expect(section).toContain("db.user.update");
-    expect(section).toContain("select:");
+    // Extract a reasonable window of the function body (next 2600 chars — the
+    // CAS documentation comment is long).
+    const section = src.slice(checkAccountLockIdx, checkAccountLockIdx + 2600);
+    expect(section).toContain("db.user.updateMany");
+    // The CAS data block clears ONLY the lock fields — no other column is
+    // touched (this is strictly stronger than the old explicit-select pin).
+    const dataBlock = section.split("data: {")[1]?.split("}")[0] ?? "";
+    expect(dataBlock).toContain("lockedUntil: null");
+    expect(dataBlock).toContain("lockedReason: null");
+    expect(dataBlock).toContain("lockedAt: null");
+    expect(dataBlock).not.toMatch(/sessionVersion/);
   });
 
   it("profile/complete uses explicit select on update", () => {

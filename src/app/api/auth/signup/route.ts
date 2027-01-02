@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
@@ -90,7 +91,19 @@ export async function POST(req: Request) {
       // Equalize CPU work with the real path (one bcrypt hash) so timing
       // does not trivially distinguish the branches.
       await hashPassword(password);
-      return apiOk({ message: "Verification code sent. Check your inbox." }, 201);
+      // RE-AUDIT round 2 (cookie parity): the pre-fix branch returned the
+      // identical 201 body WITHOUT the signup_flow Set-Cookie that the fresh
+      // path always sends — the response header itself was the enumeration
+      // channel (a probe could tell "address exists" from the missing
+      // Set-Cookie without parsing anything). Mint a flow cookie here too:
+      // a fresh random requestId signed with the flow key, NO flow record
+      // (there is nothing to claim — no OTP is issued and no credentials are
+      // stored on this path), so verify-email can never apply it. Byte-level
+      // response parity restored.
+      const res = apiOk({ message: "Verification code sent. Check your inbox." }, 201);
+      const decoyRequestId = randomUUID();
+      applySignupFlowCookie(res as unknown as import("next/server").NextResponse, decoyRequestId);
+      return res;
     }
 
     let user: { id: number };

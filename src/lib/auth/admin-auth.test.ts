@@ -33,10 +33,23 @@ vi.mock("next/headers", () => ({
 }));
 
 const mockAdminFindUnique = vi.fn();
+const mockAdminUpdate = vi.fn(async () => ({ id: 1 }));
+// RE-AUDIT round 2: password verification is mocked so the dummy-bcrypt
+// parity test can assert HOW MUCH hash work each path performs without
+// paying real bcrypt latency.
+const mockVerifyPassword = vi.fn();
+vi.mock("@/lib/auth/password", () => ({
+  verifyPassword: (...args: unknown[]) => mockVerifyPassword(...(args as unknown as [string, string])),
+  hashPassword: async (pw: string) => `hashed:${pw}`,
+}));
 vi.mock("@/lib/db", () => ({
   db: {
     adminUser: {
       findUnique: (...args: unknown[]) => mockAdminFindUnique(...args),
+      // RE-AUDIT round 2: getAdmin throttled-refreshes lastActiveAt and login
+      // starts the idle clock — both best-effort/thrown-away writes that the
+      // older mock (findUnique only) would crash on.
+      update: (...args: unknown[]) => mockAdminUpdate(...(args as unknown as [])),
     },
   },
 }));
@@ -48,6 +61,7 @@ import {
   type AdminIssuancePayload,
 } from "@/lib/auth/admin-token";
 import { SignJWT } from "jose";
+import { DUMMY_PASSWORD_HASH } from "@/lib/auth/login-throttle";
 
 const TEST_SECRET = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 
@@ -172,8 +186,10 @@ describe("admin tokenVersion structural validation", () => {
 // ---- Authoritative getAdmin (DB tokenVersion comparison) ------------------
 
 describe("getAdmin — authoritative DB tokenVersion comparison", () => {
-  function mockAdmin(overrides: Partial<{ id: number; tokenVersion: number }> = {}) {
-    mockAdminFindUnique.mockResolvedValue({ id: 1, tokenVersion: 0, ...overrides });
+  function mockAdmin(overrides: Partial<{ id: number; tokenVersion: number; lastActiveAt: Date | null }> = {}) {
+    // RE-AUDIT round 2: lastActiveAt is now part of the authoritative row.
+    // Default to "just now" so the idle window is open in these tests.
+    mockAdminFindUnique.mockResolvedValue({ id: 1, tokenVersion: 0, lastActiveAt: new Date(), ...overrides });
   }
 
   it("matching JWT/DB version → authenticated", async () => {
@@ -205,7 +221,71 @@ describe("getAdmin — authoritative DB tokenVersion comparison", () => {
     const { getAdmin } = await import("@/lib/auth/admin");
     expect(await getAdmin()).not.toBeNull();
   });
+
+  // ─── RE-AUDIT round 2: admin idle timeout ───
+  it("RE-AUDIT round 2: session idle past ADMIN_IDLE_TIMEOUT_MS → rejected despite a valid unexpired JWT", async () => {
+    // An admin logged in 2h ago and walked away: the 8h absolute TTL is still
+    // open, but the idle window (default 60 min) has passed.
+    mockAdmin({ tokenVersion: 0, lastActiveAt: new Date(Date.now() - 2 * 60 * 60 * 1000) });
+    mockCookieStore._cookie = await signAdmin(0);
+    const { getAdmin } = await import("@/lib/auth/admin");
+    expect(await getAdmin()).toBeNull(); // pre-fix: full admin access for 8h
+  });
+
+  it("RE-AUDIT round 2: session idle WITHIN the window → authenticated", async () => {
+    mockAdmin({ tokenVersion: 0, lastActiveAt: new Date(Date.now() - 30_000) });
+    mockCookieStore._cookie = await signAdmin(0);
+    const { getAdmin } = await import("@/lib/auth/admin");
+    expect(await getAdmin()).not.toBeNull();
+  });
+
+  it("RE-AUDIT round 2: legacy NULL lastActiveAt starts the clock and allows the request (no lockout of pre-migration admins)", async () => {
+    mockAdmin({ tokenVersion: 0, lastActiveAt: null });
+    mockCookieStore._cookie = await signAdmin(0);
+    const { getAdmin } = await import("@/lib/auth/admin");
+    expect(await getAdmin()).not.toBeNull();
+    expect(mockAdminUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 1 }, data: expect.objectContaining({ lastActiveAt: expect.any(Date) }) }),
+    );
+  });
 });
+
+// ---- RE-AUDIT round 2: admin login dummy-bcrypt timing parity ------------
+
+describe("signInAdmin — unknown-email timing parity (dummy bcrypt)", () => {
+  const signInAdmin = async () => (await import("@/lib/auth/admin")).signInAdmin;
+
+  beforeEach(() => {
+    mockVerifyPassword.mockReset();
+    mockVerifyPassword.mockResolvedValue(false); // passwords never match
+  });
+
+  it("unknown admin email performs the SAME bcrypt verification work as the known-email path", async () => {
+    mockAdminFindUnique.mockResolvedValue(null);
+    const signIn = await signInAdmin();
+    const result = await signIn("no-such-admin@test.com", "WhateverPassword123!");
+    expect(result).toBe(false);
+    // Pre-fix: returned false with ZERO verifyPassword calls (a timing oracle
+    // for admin-email enumeration). Now exactly ONE compare runs — same shape
+    // as the known-email wrong-password path.
+    expect(mockVerifyPassword).toHaveBeenCalledTimes(1);
+    const [pw, hash] = mockVerifyPassword.mock.calls[0]! as unknown as [string, string];
+    expect(pw).toBe("WhateverPassword123!");
+    // The compared hash is the shared DUMMY hash (bcrypt of 32 random bytes),
+    // not any stored credential — it can never match a guess in practice.
+    expect(hash).toBe(DUMMY_PASSWORD_HASH);
+  });
+
+  it("known admin + wrong password: still exactly one compare (shape parity)", async () => {
+    mockAdminFindUnique.mockResolvedValue({ id: 1, email: "ops@test.com", passwordHash: "stored-hash", tokenVersion: 0 });
+    const signIn = await signInAdmin();
+    const result = await signIn("ops@test.com", "WrongPassword123!");
+    expect(result).toBe(false);
+    expect(mockVerifyPassword).toHaveBeenCalledTimes(1);
+    const [, hash] = mockVerifyPassword.mock.calls[0]! as unknown as [string, string];
+    expect(hash).toBe("stored-hash");
+  });
+})
 
 // ---- Source inspection: admin login route --------------------------------
 

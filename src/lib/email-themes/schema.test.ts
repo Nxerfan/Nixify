@@ -237,4 +237,52 @@ describe("configHasBrandingValues — presence-based plan gate input", () => {
     expect(configHasBrandingValues({ footer: { companyName: "" } })).toBe(false);
     expect(configHasBrandingValues({ branding: { appName: "" } })).toBe(false);
   });
+
+  // RE-AUDIT FIX (plan-gate coverage): the predicate previously omitted the
+  // fields below, so a FREE user could restyle them without tripping the
+  // BRANDING_VISUAL gate. Each case sets ONLY the field under test (others
+  // absent) — every assertion below FAILS on the pre-fix predicate (returned
+  // false), which is the fail-old property for this regression block.
+  describe("newly covered branding fields (each alone must gate)", () => {
+    const singleFieldCases: Array<{ path: string; config: Record<string, unknown> }> = [
+      { path: "header.title", config: { header: { title: "Verify your account" } } },
+      { path: "header.subtitle", config: { header: { subtitle: "Welcome aboard" } } },
+      { path: "header.alignment", config: { header: { alignment: "center" } } },
+      { path: "header.logoPosition", config: { header: { logoPosition: "right" } } },
+      { path: "footer.copyright", config: { footer: { copyright: "© 2025 Acme" } } },
+      { path: "footer.socialLinks.twitter", config: { footer: { socialLinks: { twitter: "acme" } } } },
+      { path: "footer.socialLinks.github", config: { footer: { socialLinks: { github: "acme" } } } },
+      { path: "footer.socialLinks.linkedin", config: { footer: { socialLinks: { linkedin: "acme" } } } },
+      { path: "otpCard.font", config: { otpCard: { font: "Inter, sans-serif" } } },
+      { path: "otpCard.shadow", config: { otpCard: { shadow: "0 1px 3px rgba(0,0,0,0.1)" } } },
+      { path: "otpCard.style", config: { otpCard: { style: "pill" } } },
+      { path: "otpCard.fontSize", config: { otpCard: { fontSize: 32 } } },
+      { path: "otpCard.letterSpacing", config: { otpCard: { letterSpacing: 8 } } },
+      { path: "otpCard.borderRadius", config: { otpCard: { borderRadius: 12 } } },
+    ];
+
+    for (const { path, config } of singleFieldCases) {
+      it(`detects a config with ONLY ${path} set`, () => {
+        expect(configHasBrandingValues(config)).toBe(true);
+      });
+    }
+
+    it("keeps non-branding structural fields excluded (existing semantics)", () => {
+      expect(configHasBrandingValues({ content: { title: "Verify" } })).toBe(false);
+      expect(configHasBrandingValues({ components: ["header", "footer"] })).toBe(false);
+    });
+
+    it("is PRESENCE-based (consistent with existing code): a value equal to a template default still counts", () => {
+      // Existing semantics: any non-empty/non-null value gates, regardless of
+      // whether it differs from the stored config (the old diff-based gate
+      // failed open for re-saves — see the function docstring).
+      expect(configHasBrandingValues({ header: { alignment: "center" } })).toBe(true);
+      expect(configHasBrandingValues({ otpCard: { fontSize: 28 } })).toBe(true);
+    });
+
+    it("empty socialLinks subfields carry no branding (empty-string semantics)", () => {
+      expect(configHasBrandingValues({ footer: { socialLinks: { twitter: "" } } })).toBe(false);
+      expect(configHasBrandingValues({ footer: { socialLinks: {} } })).toBe(false);
+    });
+  });
 });
