@@ -330,11 +330,15 @@ describe("build wiring — production migrations must stay wired into the build"
   // the import process/purge paths are now REQUIRED in vercel.json (staged
   // import PII previously had no scheduler); buildCommand stays the ONLY
   // other key.
-  it("vercel.json contains buildCommand + the two import crons (nothing else)", () => {
+  it("vercel.json contains buildCommand + the DAILY purge cron (nothing else)", () => {
+    // CORRECTION (round 2 CI): the every-2-minute process cron rejected every
+    // deployment on the Hobby plan's daily-only cron limits; the imports
+    // drain rides /api/internal/jobs/process instead.
     expect.hasAssertions();
     const vj = readJson("vercel.json");
     expect(Object.keys(vj).sort()).toEqual(["buildCommand", "crons"]);
     expect(vj.buildCommand).toBe("npm run build");
-    expect(vj.crons).toHaveLength(2);
+    expect(vj.crons).toHaveLength(1);
+    expect(vj.crons[0].schedule).toBe("0 3 * * *");
   });
 });

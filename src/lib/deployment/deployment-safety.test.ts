@@ -294,16 +294,12 @@ describe("production deployment safety", () => {
     // import PII could sit forever with no in-repo scheduler. The import
     // process+purge paths are now declared in vercel.json crons and the doc
     // documents BOTH the Vercel Cron wiring and the self-host fallback.
-    it("documents the vercel.json import crons + the self-host external-cron fallback", () => {
-      // The scheduled-jobs row must mention the Vercel Cron wiring for imports.
+    it("documents the scheduler truth: daily purge cron + jobs/process drain + self-host fallback", () => {
       const scheduledRow = deploy.split("\n").find((l) => l.includes("Scheduled jobs"));
       expect(scheduledRow, "DEPLOY.md must have a Scheduled jobs row").toBeTruthy();
       expect(scheduledRow!).toMatch(/Vercel Cron/i);
-      expect(scheduledRow!).toMatch(/\/api\/internal\/imports\/process/);
       expect(scheduledRow!).toMatch(/\/api\/internal\/imports\/purge/);
-      // The self-host story stays truthful: external cron is still the
-      // fallback for non-Vercel deployments, and the cron routes authenticate
-      // with CRON_SECRET either way.
+      expect(scheduledRow!).toMatch(/\/api\/internal\/jobs\/process/);
       expect(scheduledRow!).toMatch(/External cron service|self-host/i);
       expect(scheduledRow!).toMatch(/CRON_SECRET/);
     });
@@ -360,17 +356,28 @@ describe("production deployment safety", () => {
     // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): crons
     // are now REQUIRED in-repo (imports process/purge) — staged import rows
     // previously had no scheduler outside a manual admin route.
-    it("declares the import process/purge crons (and nothing else)", () => {
+    it("declares the DAILY import purge cron (Hobby-plan compatible; nothing else)", () => {
+      // CORRECTION (round 2 CI): the every-2-minute process cron exceeded the
+      // Vercel Hobby plan's daily-only cron limits and REJECTED every
+      // deployment at config validation (previews included — the live site
+      // kept serving the previous build). The scheduled imports DRAIN now
+      // rides the existing /api/internal/jobs/process tick (external cron,
+      // 1-2 min, documented in DEPLOY.md); only the daily PII purge remains
+      // a vercel.json cron, which Hobby allows.
       const vj = JSON.parse(read("vercel.json")) as Record<string, unknown>;
       expect(Object.keys(vj).sort()).toEqual(["buildCommand", "crons"]);
       const crons = vj.crons as Array<{ path: string; schedule: string }>;
-      expect(crons).toHaveLength(2);
-      const paths = crons.map((c) => c.path).sort();
-      expect(paths).toEqual(["/api/internal/imports/process", "/api/internal/imports/purge"]);
-      // process runs frequently (queue drain), purge daily.
-      for (const c of crons) {
-        expect(c.schedule).toMatch(/^\S+ \S+ \S+ \S+ \S+$/); // 5-field cron
-      }
+      expect(crons).toHaveLength(1);
+      expect(crons[0].path).toBe("/api/internal/imports/purge");
+      expect(crons[0].schedule).toBe("0 3 * * *"); // daily — Hobby-compatible
+    });
+
+    it("the imports queue drain rides the existing jobs/process tick (in-repo scheduler)", () => {
+      const route = read("src/app/api/internal/jobs/process/route.ts");
+      expect(route).toMatch(/processImports/);
+      // Best-effort: an imports outage must never fail the automation tick.
+      const drainBlock = route.split("imports drain piggyback")[1]?.split("return NextResponse.json")[0] ?? "";
+      expect(drainBlock).toContain("catch");
     });
   });
 

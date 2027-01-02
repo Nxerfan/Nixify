@@ -2,10 +2,6 @@
   "buildCommand": "npm run build",
   "crons": [
     {
-      "path": "/api/internal/imports/process",
-      "schedule": "*/2 * * * *"
-    },
-    {
       "path": "/api/internal/imports/purge",
       "schedule": "0 3 * * *"
     }

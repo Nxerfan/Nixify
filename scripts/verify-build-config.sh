@@ -100,10 +100,12 @@ elif [ -z "$POS_MIGRATE" ] || [ -z "$POS_NEXT" ] || [ "$POS_MIGRATE" -ge "$POS_N
   WIRING_OK=0
 elif ! grep -q 'VERCEL_ENV === "production"' "$MIGRATE_SCRIPT"; then
   WIRING_OK=0
-elif [ "$(node -p 'JSON.stringify(require("./vercel.json"))' 2>/dev/null)" != "$(node -p 'JSON.stringify({buildCommand:"npm run build",crons:[{path:"/api/internal/imports/process",schedule:"*/2 * * * *"},{path:"/api/internal/imports/purge",schedule:"0 3 * * *"}]})' 2>/dev/null)" ]; then
-  # RE-AUDIT round 2: vercel.json now ALSO declares the in-repo import
-  # process/purge crons (staged import PII previously had no scheduler); the
-  # buildCommand pin is unchanged.
+elif [ "$(node -p 'JSON.stringify(require("./vercel.json"))' 2>/dev/null)" != "$(node -p 'JSON.stringify({buildCommand:"npm run build",crons:[{path:"/api/internal/imports/purge",schedule:"0 3 * * *"}]})' 2>/dev/null)" ]; then
+  # RE-AUDIT round 2: vercel.json declares the DAILY import PII purge cron
+  # (daily is compatible with the Vercel Hobby plan's cron limits — the
+  # every-2-minute process cron REJECTED every deployment at config
+  # validation). The imports queue drain rides the existing
+  # /api/internal/jobs/process scheduler tick (external cron, 1-2 min).
   WIRING_OK=0
 elif [ -z "$(ls -A prisma/migrations 2>/dev/null)" ]; then
   WIRING_OK=0

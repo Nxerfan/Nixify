@@ -75,10 +75,36 @@ export async function POST(req: Request) {
     }
   }
 
+  // ─── RE-AUDIT round 2 (imports drain piggyback) ──────────────────────────
+  // The imports queue previously had TWO schedulers: vercel.json crons (REMOVED
+  // — the every-2-minute schedule exceeds the Vercel Hobby plan's daily-only
+  // cron limits and rejected EVERY deployment at config validation, previews
+  // included) and nothing else. The in-repo scheduled contract now rides the
+  // scheduler that ALREADY runs: this route is invoked by the external cron
+  // service every 1-2 minutes (documented in DEPLOY.md), so a bounded imports
+  // drain here gives the staged-rows queue the same tick discipline as the
+  // automation/webhook/broadcast queues — in-repo logic, no plan-dependent
+  // config. Best-effort: an imports outage must never fail the automation
+  // tick (the queue above is the primary contract of this endpoint). The
+  // daily PII purge stays a vercel.json cron (daily is Hobby-compatible).
+  let importsProcessed: number | string = 0;
+  try {
+    const { processImports } = await import("@/lib/imports");
+    const drained = await processImports();
+    importsProcessed = typeof drained === "number" ? drained : (drained as { processed?: number })?.processed ?? 0;
+  } catch (err) {
+    // Truthful bounded diagnostic — never raw error text.
+    importsProcessed = "error";
+    console.error("[jobs-process] safe_error_code: imports_drain_failed", {
+      error: err instanceof Error ? err.constructor.name : "unknown",
+    });
+  }
+
   return NextResponse.json({
     success: true,
     recovered_stale: recovered,
     recovered_stale_queued_deliveries: recoveredQueuedDeliveries,
+    imports_processed: importsProcessed,
     processed: results.length,
     results,
   });
