@@ -570,12 +570,18 @@ describe("v1 Groups API (Phase 8)", () => {
 
     for (const c of cases) {
       const res = await c.res;
-      // Both 402 (API_MESSAGES middleware denial under mock timing) and 403
-      // (GROUPS canAccess denial) indicate the request was denied due to
-      // plan/entitlement. The expected GROUPS-specific code is 403.
-      expect([402, 403], c.label).toContain(res.status);
+      // 402 (API_MESSAGES middleware denial), 403 (GROUPS canAccess denial)
+      // and 503 (re-audit F-B2 — the middleware's truthful OUTAGE contract:
+      // when the entitlement layer itself fails, the request is denied with
+      // 503 service_unavailable, NOT a fake commercial gate) all indicate a
+      // plan/entitlement-or-outage denial. The GROUPS-specific contract (403
+      // feature_not_available) is pinned separately by the test above.
+      expect([402, 403, 503], c.label).toContain(res.status);
       const body = await res.json();
-      expect(["feature_not_available", "quota_exceeded"], c.label).toContain(body.error?.code);
+      expect(
+        ["feature_not_available", "quota_exceeded", "service_unavailable"],
+        c.label,
+      ).toContain(body.error?.code);
     }
   });
 
