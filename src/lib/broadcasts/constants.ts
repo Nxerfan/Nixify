@@ -153,6 +153,24 @@ export const BROADCAST_STALE_LOCK_TIMEOUT_MS = 10 * 60 * 1000;
  */
 export const BROADCAST_DISPATCH_TIMEOUT_MS = 30 * 60 * 1000;
 
+/**
+ * Re-audit BC-A1 — HARD AGE BOUND for `unknown` EmailDelivery recipients.
+ *
+ * recoverAbandonedDispatches() deliberately skips stale DISPATCHING
+ * recipients whose EmailDelivery is `unknown` (provider accepted, persistence
+ * failed — the email MAY have been delivered; the row was kept for manual
+ * intervention or a future webhook event). But NO operator/admin surface
+ * resolves those rows and with the default SMTP provider (no delivery
+ * webhooks) nothing ever advances them: the recipient stayed DISPATCHING
+ * forever, tryFinalizeBroadcast saw dispatching > 0, and the campaign was
+ * selected by every cron tick indefinitely (a zombie campaign wedged in
+ * `sending`). The skip is now TIME-BOUNDED: after this hard age the recipient
+ * is transitioned to terminal failed/provider_outcome_unknown (audit fields
+ * preserved — never re-queued, never re-sent). The guide's "the broadcast
+ * will reach a terminal state" contract becomes true for this path too.
+ */
+export const BROADCAST_UNKNOWN_HARD_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Review threshold: campaigns with more than this many recipients require admin approval. */
 export const BROADCAST_REVIEW_THRESHOLD = 1000;
 

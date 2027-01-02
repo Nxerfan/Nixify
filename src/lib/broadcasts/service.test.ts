@@ -37,6 +37,7 @@ import {
   SEND_ERROR_CODES,
   MAX_RECIPIENT_ATTEMPTS,
 } from "@/lib/broadcasts/constants";
+import { __setDeliverabilityTestFault, __clearDeliverabilityTestFault } from "@/lib/deliverability/test-fault";
 import { ProviderError } from "@/lib/messaging/providers/provider";
 import {
   validateBroadcastContent,
@@ -931,12 +932,178 @@ describe.skipIf(!RUN)("Broadcast — DB integration", () => {
     expect(fakeProvider.sendCalls).toBe(0);
 
     // Recipient stays pending — no provider call has happened.
-    const recipient = await db.broadcastRecipient.findFirst({ where: { broadcastId: broadcast!.id }, select: { status: true } });
+    const recipient = await db.broadcastRecipient.findFirst({ where: { broadcastId: broadcast!.id }, select: { status: true, attempts: true } });
     expect(recipient?.status).toBe(RECIPIENT_STATUSES.PENDING);
+    // Re-audit BC-A5 — a quota pause is NOT a provider dispatch attempt: the
+    // dispatching-CAS increment was undone, so the attempts budget stays
+    // reserved for genuine provider re-queues.
+    expect(recipient?.attempts).toBe(0);
 
     // Broadcast is paused.
     const fresh = await getBroadcast(userA, b.broadcastId);
     expect(fresh?.status).toBe(BROADCAST_STATUSES.PAUSED_QUOTA);
+  });
+
+  // ===== Re-audit BC — zombie/loop bounds, post-CAS recheck, cancel counts =====
+
+  it("re-audit BC-A4: a suppression committing in the pre-CAS window is honored AFTER the dispatching CAS (skip, no provider call, no quota)", async () => {
+    // FAIL-OLD: the old pipeline had NO post-dispatching-CAS recheck — the
+    // fault was ignored, the provider was called, and the unit was consumed.
+    const e1 = uniqueEmail("post-cas-sup");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "pcs-1", requestPayload: { reason: null } });
+
+    const b = await createBroadcast({ userId: userA, name: "PostCasSup", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+
+    const { periodStart, periodEnd } = getBillingPeriod();
+    const before = await db.usageTracking.findUnique({
+      where: { userId_featureKey_periodStart: { userId: userA, featureKey: "broadcast_emails", periodStart } },
+    });
+
+    __setDeliverabilityTestFault("broadcast-post-cas-suppressed");
+    try {
+      const fakeProvider = new FakeEmailProvider();
+      const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+      const result = await processBroadcast(broadcast!.id, fakeProvider as any);
+
+      expect(result.skipped).toBe(1);
+      expect(result.sent).toBe(0);
+      expect(fakeProvider.sendCalls).toBe(0); // no dispatch after the late block
+
+      const recipient = await db.broadcastRecipient.findFirst({
+        where: { broadcastId: broadcast!.id },
+        select: { status: true, skipReason: true },
+      });
+      expect(recipient?.status).toBe(RECIPIENT_STATUSES.SKIPPED);
+      expect(recipient?.skipReason).toBe(SKIP_REASONS.SUPPRESSED);
+
+      // The recheck runs BEFORE quota consumption — no unit was consumed.
+      const after = await db.usageTracking.findUnique({
+        where: { userId_featureKey_periodStart: { userId: userA, featureKey: "broadcast_emails", periodStart } },
+      });
+      expect((after?.count ?? 0) - (before?.count ?? 0)).toBe(0);
+    } finally {
+      __clearDeliverabilityTestFault();
+    }
+  });
+
+  it("re-audit BC-A1-a: an unknown-delivery dispatching recipient still skips while young, and goes TERMINAL after the hard age bound", async () => {
+    const e1 = uniqueEmail("unknown-age");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "ua-1", requestPayload: { reason: null } });
+
+    const b = await createBroadcast({ userId: userA, name: "UnknownAge", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+    const recipient = await db.broadcastRecipient.findFirst({ where: { broadcastId: broadcast!.id } });
+
+    // Simulate the crash window: recipient stuck in dispatching (stale), the
+    // provider accepted, persistence failed → EmailDelivery `unknown`, FRESH.
+    await db.broadcastRecipient.update({
+      where: { id: recipient!.id },
+      data: { status: RECIPIENT_STATUSES.DISPATCHING, lockedAt: new Date(Date.now() - 60 * 60 * 1000), lockedBy: "worker-unknown" },
+    });
+    const delivery = await db.emailDelivery.create({
+      data: {
+        userId: userA,
+        broadcastRecipientId: recipient!.id,
+        broadcastRecipientOwnerUserId: userA,
+        sourceType: "broadcast",
+        provider: "fake",
+        currentStatus: "unknown",
+      },
+    });
+
+    await recoverAbandonedDispatches();
+    const young = await db.broadcastRecipient.findUnique({ where: { id: recipient!.id } });
+    expect(young?.status).toBe(RECIPIENT_STATUSES.DISPATCHING); // BLOCKER #3 skip still holds
+
+    // Age the unknown delivery past the hard bound (7 days) — the zombie
+    // campaign must be able to finalize.
+    await db.emailDelivery.update({
+      where: { id: delivery.id },
+      data: { createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000) },
+    });
+    await recoverAbandonedDispatches();
+
+    const after = await db.broadcastRecipient.findUnique({ where: { id: recipient!.id } });
+    expect(after?.status).toBe(RECIPIENT_STATUSES.FAILED); // terminal — never re-queued
+    expect(after?.errorCode).toBe(SEND_ERROR_CODES.PROVIDER_OUTCOME_UNKNOWN);
+  });
+
+  it("re-audit BC-A1-b: stale pre-dispatch claim failures are ATTEMPTS-BOUNDED — capped rows go terminal, never loop", async () => {
+    const e1 = uniqueEmail("pre-dispatch-cap");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "pdc-1", requestPayload: { reason: null } });
+
+    const b = await createBroadcast({ userId: userA, name: "PreDispatchCap", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+    const recipient = await db.broadcastRecipient.findFirst({ where: { broadcastId: broadcast!.id } });
+
+    // A pre-dispatch poison row: processing, stale, attempts already at the cap.
+    await db.broadcastRecipient.update({
+      where: { id: recipient!.id },
+      data: { status: RECIPIENT_STATUSES.PROCESSING, lockedAt: new Date(Date.now() - 30 * 60 * 1000), lockedBy: "worker-poison", attempts: MAX_RECIPIENT_ATTEMPTS },
+    });
+
+    // FAIL-OLD: the old recoverStaleRecipients re-pended unconditionally (the
+    // claim loop then re-claimed it forever). Now the capped row goes terminal.
+    await recoverStaleRecipients();
+    const after = await db.broadcastRecipient.findUnique({ where: { id: recipient!.id } });
+    expect(after?.status).toBe(RECIPIENT_STATUSES.FAILED);
+    expect(after?.failedAt).not.toBeNull();
+  });
+
+  it("re-audit BC-A1-b: a non-capped stale processing row is re-pended WITH an attempt consumed", async () => {
+    const e1 = uniqueEmail("pre-dispatch-repend");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "pdr-1", requestPayload: { reason: null } });
+
+    const b = await createBroadcast({ userId: userA, name: "PreDispatchRepend", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+
+    const broadcast = await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } });
+    const recipient = await db.broadcastRecipient.findFirst({ where: { broadcastId: broadcast!.id } });
+
+    await db.broadcastRecipient.update({
+      where: { id: recipient!.id },
+      data: { status: RECIPIENT_STATUSES.PROCESSING, lockedAt: new Date(Date.now() - 30 * 60 * 1000), lockedBy: "worker-stale", attempts: 0 },
+    });
+
+    await recoverStaleRecipients();
+    const after = await db.broadcastRecipient.findUnique({ where: { id: recipient!.id } });
+    expect(after?.status).toBe(RECIPIENT_STATUSES.PENDING);
+    expect(after?.attempts).toBe(1); // the claim-phase failure consumed a slot
+  });
+
+  it("re-audit BC-A5: cancelling a campaign terminal-izes its PENDING recipients (counts stop lying)", async () => {
+    const e1 = uniqueEmail("cancel-pending");
+    const e2 = uniqueEmail("cancel-pending-2");
+    const c1 = await upsertContact(userA, { email: e1, source: "api" });
+    const c2 = await upsertContact(userA, { email: e2, source: "api" });
+    await subscribeContact({ userId: userA, contactId: c1.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "cp-1", requestPayload: { reason: null } });
+    await subscribeContact({ userId: userA, contactId: c2.contact.id, source: CONSENT_SOURCES.API, idempotencyKey: "cp-2", requestPayload: { reason: null } });
+
+    const b = await createBroadcast({ userId: userA, name: "CancelPending", subject: "S", htmlContent: "<p>Hi</p>", audienceType: AUDIENCE_TYPES.ALL_CONTACTS });
+    await launchBroadcast(userA, b.broadcastId, {});
+
+    // FAIL-OLD: the old cancel flipped only the broadcast row — both
+    // recipients stayed PENDING forever on a cancelled campaign.
+    await cancelBroadcast(userA, b.broadcastId, {});
+
+    const recipients = await db.broadcastRecipient.findMany({
+      where: { broadcastId: (await db.broadcast.findFirst({ where: { broadcastId: b.broadcastId }, select: { id: true } }))!.id },
+      select: { status: true, skipReason: true },
+    });
+    expect(recipients.length).toBe(2);
+    for (const r of recipients) {
+      expect(r.status).toBe(RECIPIENT_STATUSES.SKIPPED);
+      expect(r.skipReason).toBe(SKIP_REASONS.BROADCAST_CANCELLED);
+    }
   });
 
   // ===== Dispatching state: stale worker protection =====

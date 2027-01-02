@@ -62,6 +62,12 @@
  *     AFTER provider.send() accepted + EmailDelivery recorded acceptance,
  *     but BEFORE the BroadcastRecipient dispatching→sent terminal CAS. Proves
  *     recovery never re-dispatches the recipient.
+ *
+ *   "broadcast-post-cas-suppressed" — inside processRecipient (broadcast),
+ *     AFTER the dispatching CAS but BEFORE quota consumption: the post-claim
+ *     suppression recheck (re-audit BC-A4) observes an ineligible recipient.
+ *     Proves a suppression/unsubscribe committing during the pre-CAS window
+ *     is honored (skip, no provider call, no quota consumed).
  */
 
 let activeFault: string | null = null;
