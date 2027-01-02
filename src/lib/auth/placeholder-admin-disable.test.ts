@@ -52,8 +52,39 @@ describe.skipIf(!RUN_DB)("disablePlaceholderAdminsIfPresent (deep-audit M-Auth-3
   it("does nothing (returns 0) when no placeholder admins exist", async () => {
     const { db } = await import("@/lib/db");
     const { disablePlaceholderAdminsIfPresent } = await import("@/lib/auth/admin");
-    await db.adminUser.deleteMany({ where: { email: { in: ["admin@mailguard.local", "admin@nixify.dev", "admin@example.com"] } } });
+    const { PLACEHOLDER_ADMIN_EMAILS } = await import("@/lib/db/seed-guard");
+    await db.adminUser.deleteMany({ where: { email: { in: [...PLACEHOLDER_ADMIN_EMAILS] } } });
     const n = await disablePlaceholderAdminsIfPresent();
     expect(n).toBe(0);
+  });
+
+  // RE-AUDIT (default admin password disable — exact bypass path): the
+  // runtime disable swept a 3-email LOCAL list while the seed guard refuses
+  // 7 canonical emails. A legacy row with admin@localhost (or
+  // user@example.com / test@example.com / admin@admin.com) kept its default
+  // credentials through EVERY production startup — the pre-fix sweep
+  // returned 0 for this row and the login stayed live. The canonical list
+  // closes the gap; this test FAILS against the old 3-email list.
+  it("RE-AUDIT: disables admin@localhost — previously outside the 3-email runtime sweep", async () => {
+    const { db } = await import("@/lib/db");
+    const { hashPassword, verifyPassword } = await import("@/lib/auth/password");
+    const { disablePlaceholderAdminsIfPresent } = await import("@/lib/auth/admin");
+    const email = "admin@localhost";
+    const legacyHash = await hashPassword("admin1234");
+    await db.adminUser.upsert({
+      where: { email },
+      update: { passwordHash: legacyHash, tokenVersion: 0 },
+      create: { email, passwordHash: legacyHash, tokenVersion: 0 },
+    });
+    try {
+      const n = await disablePlaceholderAdminsIfPresent();
+      expect(n).toBeGreaterThanOrEqual(1);
+      const after = await db.adminUser.findUnique({ where: { email } });
+      expect(after).not.toBeNull();
+      expect(await verifyPassword("admin1234", after!.passwordHash)).toBe(false);
+      expect(after!.tokenVersion).toBeGreaterThan(0);
+    } finally {
+      await db.adminUser.delete({ where: { email } }).catch(() => {});
+    }
   });
 });

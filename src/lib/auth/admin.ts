@@ -13,7 +13,7 @@ import {
 } from "@/lib/auth/admin-token";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
-import { validateAdminPasswordStrength } from "@/lib/db/seed-guard";
+import { validateAdminPasswordStrength, PLACEHOLDER_ADMIN_EMAILS } from "@/lib/db/seed-guard";
 
 /**
  * Admin authentication (separate from user auth — different cookie, different
@@ -88,7 +88,13 @@ export async function signInAdmin(
  */
 export async function disablePlaceholderAdminsIfPresent(): Promise<number> {
   try {
-    const placeholderEmails = KNOWN_PLACEHOLDER_EMAILS;
+    // RE-AUDIT (default admin password disable): the runtime disable used to
+    // sweep only a 3-email LOCAL list while the seed guard refuses a
+    // 7-email canonical list (src/lib/db/seed-guard.ts) — a legacy row with
+    // admin@localhost / user@example.com / test@example.com / admin@admin.com
+    // survived every startup with its default credentials intact. The
+    // canonical list is now the single source of truth for BOTH gates.
+    const placeholderEmails: readonly string[] = PLACEHOLDER_ADMIN_EMAILS;
     let disabled = 0;
     for (const email of placeholderEmails) {
       const admin = await db.adminUser.findUnique({ where: { email } });
@@ -157,13 +163,11 @@ export async function getAdmin(): Promise<AdminTokenPayload | null> {
 
 /**
  * Known repository placeholder/example values that MUST NEVER be accepted as
- * production bootstrap credentials. These match `.env.example` and seed.ts.
+ * production bootstrap credentials. The EMAIL list is the seed-guard's
+ * canonical PLACEHOLDER_ADMIN_EMAILS (single source of truth — the runtime
+ * disable sweep and the seed refusal can no longer drift). These match
+ * `.env.example` and seed.ts.
  */
-const KNOWN_PLACEHOLDER_EMAILS: readonly string[] = [
-  "admin@nixify.dev",
-  "admin@mailguard.local",
-  "admin@example.com",
-];
 const KNOWN_PLACEHOLDER_PASSWORDS: readonly string[] = [
   "change-this-strong-password",
   "admin1234",
@@ -223,8 +227,9 @@ function validateBootstrapConfig(email: string | undefined, password: string | u
   const trimmedEmail = email.trim().toLowerCase();
   const trimmedPassword = password.trim();
   if (trimmedEmail === "" || trimmedPassword === "") return "empty";
-  // Check for known placeholder/example values.
-  if (KNOWN_PLACEHOLDER_EMAILS.includes(trimmedEmail)) return "placeholder_email";
+  // Check for known placeholder/example values (canonical seed-guard list —
+  // the same 7 emails the runtime disable sweep covers).
+  if (PLACEHOLDER_ADMIN_EMAILS.includes(trimmedEmail)) return "placeholder_email";
   if (KNOWN_PLACEHOLDER_PASSWORDS.includes(trimmedPassword)) return "placeholder_password";
   // Strength gate (strict recheck item 2): the runtime bootstrap admin must
   // satisfy the SAME canonical strength policy as prisma/seed.ts — a known
