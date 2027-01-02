@@ -106,22 +106,36 @@ export async function recordArticleView(opts: {
   if (!allowed.allowed) {
     // Already viewed in this window — don't insert a duplicate row. Return
     // the current count.
-    const viewCount = await getArticleViewCount(slug);
+    const viewCount = await getArticleViewCount(slug, viewLocale);
     return { counted: false, viewCount };
   }
   await db.articleView.create({
     data: { slug, userId, ipHash, locale: viewLocale },
   });
-  const viewCount = await getArticleViewCount(slug);
+  const viewCount = await getArticleViewCount(slug, viewLocale);
   return { counted: true, viewCount };
 }
 
 /**
  * Get the real view count for an article slug (all-time, deduped at insert
  * time). Returns 0 if no views recorded.
+ *
+ * Re-audit A-2.3 — LOCALE-SCOPED. The count used to include EVERY locale's
+ * rows while the dedup key and the Most-Viewed ranking are per-locale (the
+ * documented per-locale model), so the EN page displayed a count inflated by
+ * FA views and vice versa. The count now matches the ranking semantics
+ * exactly: rows for the requested locale PLUS legacy NULL-locale rows
+ * (recorded before the locale column existed) — the same OR-arm
+ * getMostViewedArticles ranks with. Legacy callers that omit the locale get
+ * the unfiltered all-locale count (no behavior change for them).
  */
-export async function getArticleViewCount(slug: string): Promise<number> {
-  return db.articleView.count({ where: { slug } });
+export async function getArticleViewCount(slug: string, locale?: string): Promise<number> {
+  if (!locale) {
+    return db.articleView.count({ where: { slug } });
+  }
+  return db.articleView.count({
+    where: { slug, OR: [{ locale }, { locale: null }] },
+  });
 }
 
 /**

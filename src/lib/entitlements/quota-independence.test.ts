@@ -171,7 +171,8 @@ describe.skipIf(SKIP)("Quota Independence Tests", () => {
     const { refundUsage } = await import("@/lib/entitlements/engine");
     // Force the current-period row to 0 consumed, then attempt a refund.
     const now = new Date();
-    const periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    // Re-audit F-B3 — mirror the engine's UTC billing period exactly.
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     await db.usageTracking.upsert({
       where: { userId_featureKey_periodStart: { userId, featureKey: "otp_emails", periodStart } },
       create: { userId, featureKey: "otp_emails", count: 0, periodStart, periodEnd: new Date(now.getFullYear(), now.getMonth() + 1, 1) },

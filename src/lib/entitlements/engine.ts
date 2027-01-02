@@ -196,6 +196,14 @@ async function consumeQuota(
 
   return db.$transaction(async (tx) => {
     // Find or create the usage row.
+    //
+    // Re-audit F-B1 — the find-or-create had NO P2002 handling: two
+    // concurrent FIRST consumptions of the same (user, feature, period) both
+    // saw no row, both created, the loser hit the unique constraint, the
+    // interactive transaction aborted, and checkUsage reported a SPURIOUS
+    // "db_error" denial for a legitimate first use. The loser now catches
+    // P2002, re-reads the winner's row, and falls through to the guarded
+    // increment below (which admits it if quota remains).
     let usage = await tx.usageTracking.findUnique({
       where: {
         userId_featureKey_periodStart: {
@@ -207,16 +215,34 @@ async function consumeQuota(
     });
 
     if (!usage) {
-      // Create the row for this billing period.
-      usage = await tx.usageTracking.create({
-        data: {
-          userId,
-          featureKey,
-          count: 0,
-          periodStart,
-          periodEnd,
-        },
-      });
+      try {
+        // Create the row for this billing period.
+        usage = await tx.usageTracking.create({
+          data: {
+            userId,
+            featureKey,
+            count: 0,
+            periodStart,
+            periodEnd,
+          },
+        });
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002") {
+          // A concurrent creator won — re-read and continue with the guarded
+          // increment (which re-checks the cap atomically).
+          usage = await tx.usageTracking.findUniqueOrThrow({
+            where: {
+              userId_featureKey_periodStart: {
+                userId,
+                featureKey,
+                periodStart,
+              },
+            },
+          });
+        } else {
+          throw err;
+        }
+      }
     }
 
     // Check if quota already exhausted.
@@ -351,8 +377,13 @@ function getLimits(featureKey: string, plan: Plan): FeatureLimit | null {
 
 /** Returns the current billing period (1st of month → 1st of next month). */
 function getBillingPeriod(): { periodStart: Date; periodEnd: Date } {
+  // Re-audit F-B3 — computed in UTC. The local-time version made periodStart
+  // depend on the SERVER's timezone: a deploy that changed TZ (or a self-host
+  // with TZ set) shifted the month boundary mid-period, orphaning the old
+  // usage row and silently granting a FRESH quota from the switch point.
+  // UTC is stable across deploys/hosts.
   const now = new Date();
-  const periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const periodEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   return { periodStart, periodEnd };
 }

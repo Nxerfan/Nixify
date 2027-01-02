@@ -247,11 +247,20 @@ export function withApiKey(
       entitlement = { allowed: true };
     }
     if (!entitlement.allowed) {
-      const status = entitlement.reason === "rate_limited" ? 429 : 402;
-      const code = entitlement.reason === "rate_limited" ? "rate_limited"
+      // Re-audit F-B2 — the engine's fail-closed OUTAGE signal ("db_error")
+      // used to surface as 402 feature_not_available ("not available on your
+      // current plan" — implying an upgrade would fix a DATABASE OUTAGE).
+      // Outages are 503 service_unavailable; only genuine commercial gates
+      // are 402/429.
+      const isOutage = entitlement.reason === "db_error";
+      const status = isOutage ? 503 : entitlement.reason === "rate_limited" ? 429 : 402;
+      const code = isOutage ? "service_unavailable"
+        : entitlement.reason === "rate_limited" ? "rate_limited"
         : entitlement.reason === "quota_exhausted" ? "quota_exceeded"
         : "feature_not_available";
-      const msg = entitlement.reason === "rate_limited"
+      const msg = isOutage
+        ? "Service temporarily unavailable. Please retry shortly."
+        : entitlement.reason === "rate_limited"
         ? "Rate limit exceeded. Please slow down."
         : entitlement.reason === "quota_exhausted"
           ? `Monthly quota exceeded. Resets on ${entitlement.resetAt?.toLocaleDateString() ?? "next billing cycle"}.`

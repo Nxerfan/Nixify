@@ -27,12 +27,18 @@ const querySchema = z.object({
 });
 
 /**
- * GET /api/admin/snippets?method=POST&path=/api/v1/otp/send&language=javascript&apiKey=mg_live_xxx
+ * GET /api/admin/snippets?method=POST&path=/api/v1/otp/send&language=javascript
  *
  * Generates a ready-to-copy code snippet for the supplied endpoint + language,
- * used by the API Playground and docs site. Admin-authenticated because the
- * `apiKey` query param is rendered into the snippet (we don't want to expose
- * that capability to unauthenticated callers).
+ * used by the API Playground and docs site. Admin-authenticated because it
+ * renders endpoint snippets with key-material PLACEHOLDERS.
+ *
+ * Re-audit B-2.1 — the route used to interpolate the caller-supplied REAL
+ * apiKey into the response (contradicting the M-DUI-8 contract: the real key
+ * must never be rendered) AND accept it via URL query param (browser history,
+ * proxy/access logs). The snippet is now ALWAYS masked (placeholder), and an
+ * apiKey query param is refused outright — the response never echoes key
+ * material.
  *
  * Returns the snippet as a plain-text string inside `{ snippet, language }`.
  */
@@ -41,11 +47,20 @@ export async function GET(req: NextRequest) {
     return apiError(ERROR_CODES.UNAUTHORIZED, "Admin login required.", 401);
   }
   const url = new URL(req.url);
+  // Re-audit B-2.1 — refuse any apiKey delivery outright: the response body
+  // must never echo key material, and a key in a URL query leaks into
+  // browser history + proxy/access logs.
+  if (url.searchParams.get("apiKey")) {
+    return apiError(
+      ERROR_CODES.VALIDATION_FAILED,
+      "apiKey must never be passed to this endpoint — snippets are always masked.",
+      400,
+    );
+  }
   const params = querySchema.safeParse({
     method: url.searchParams.get("method") || undefined,
     path: url.searchParams.get("path") || undefined,
     language: url.searchParams.get("language") || undefined,
-    apiKey: url.searchParams.get("apiKey") || undefined,
     baseUrl: url.searchParams.get("baseUrl") || undefined,
   });
   if (!params.success) {
@@ -66,7 +81,9 @@ export async function GET(req: NextRequest) {
     method: params.data.method,
     path: params.data.path,
     language: params.data.language,
-    apiKey: params.data.apiKey,
+    // Re-audit B-2.1 — ALWAYS masked: the route never renders real key
+    // material (M-DUI-8 parity with the dashboard playground).
+    maskKey: true,
     baseUrl: params.data.baseUrl,
     body,
   });

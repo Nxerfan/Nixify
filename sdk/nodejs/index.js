@@ -118,7 +118,10 @@ class Nixify {
         status: 0,
       });
     }
-    this.apiKey = apiKey;
+    // Re-audit B-1.2 — store the key TRIMMED: a key pasted with a trailing
+    // newline was previously sent verbatim in `Authorization: Bearer …`
+    // (silent 401s that look like auth failures).
+    this.apiKey = apiKey.trim();
     // Normalize trailing slash safely
     const baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
     // deep-audit M-SC-4 — validate the base URL BEFORE the first request can
@@ -380,6 +383,10 @@ class Nixify {
         if (!params || typeof params !== "object") {
           throw new NixifyError("otp.send requires an object with at least `email`.", { code: "invalid_params", status: 0 });
         }
+        // Re-audit B-1.2 — client-side FIELD validation: object-ness alone
+        // let silent garbage-in reach the wire ({}, non-string email) and
+        // turned typos into remote 400s. Synchronous invalid_params instead.
+        assertNonEmptyString(params.email, "otp.send params.email");
         return self.request("POST", "/api/v1/otp/send", params);
       },
 
@@ -401,6 +408,8 @@ class Nixify {
         if (!params || typeof params !== "object") {
           throw new NixifyError("otp.verify requires an object with `email` and `code`.", { code: "invalid_params", status: 0 });
         }
+        assertNonEmptyString(params.email, "otp.verify params.email");
+        assertNonEmptyString(params.code, "otp.verify params.code");
         return self.request("POST", "/api/v1/otp/verify", params);
       },
 
@@ -415,6 +424,10 @@ class Nixify {
         if (!params || typeof params !== "object") {
           throw new NixifyError("otp.resend requires an object with `email` and `purpose`.", { code: "invalid_params", status: 0 });
         }
+        assertNonEmptyString(params.email, "otp.resend params.email");
+        if (!["signup", "login", "reset"].includes(params.purpose)) {
+          throw new NixifyError("otp.resend params.purpose must be one of signup|login|reset.", { code: "invalid_params", status: 0 });
+        }
         return self.request("POST", "/api/v1/otp/resend", params);
       },
     };
@@ -422,6 +435,21 @@ class Nixify {
 }
 
 // ---- Helpers ----------------------------------------------------------------
+
+/**
+ * Re-audit B-1.2 — synchronous client-side field validation for the OTP
+ * convenience methods. Throws NixifyError{code:"invalid_params"} for
+ * missing/non-string/empty values so typos fail at the call site, not as
+ * remote 400s.
+ */
+function assertNonEmptyString(value, field) {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new NixifyError(`${field} must be a non-empty string.`, {
+      code: "invalid_params",
+      status: 0,
+    });
+  }
+}
 
 /**
  * deep-audit M-SC-4 — validate the API base URL. The API key is sent as a

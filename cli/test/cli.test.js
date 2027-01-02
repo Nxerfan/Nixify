@@ -667,3 +667,37 @@ describe("M-SC-6 — config file symlink safety + 0o600 tightening", () => {
     expect(cfg.baseUrl).toBe("https://nixify.ir");
   });
 });
+
+// ---- Re-audit B-1.1: 2xx WITHOUT a valid JSON body is a FAILURE --------------
+
+describe("re-audit B-1.1 — 2xx non-JSON / unparseable body never resolves as success", () => {
+  afterEach(() => stubFetch());
+
+  it("HTTP 200 with an HTML body (wrong content-type) throws, never exits 0", async () => {
+    stubFetch(() => ({
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "text/html"]]),
+      json: async () => { throw new Error("not json"); },
+    }));
+    let code = 0;
+    try {
+      code = await cli.cmdSendOtp(["alice@example.com"]);
+    } catch (e) {
+      code = 1;
+      expect(String(e.message)).toMatch(/Invalid response|not json/i);
+    }
+    expect(code).not.toBe(0);
+  });
+
+  it("HTTP 200 with unparseable JSON exits NON-ZERO (mirrors the SDK M-SC-2 contract)", async () => {
+    stubFetch(() => ({
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => { throw new Error("bad json"); },
+    }));
+    const code = await cli.cmdSendOtp(["alice@example.com"]);
+    expect(code).not.toBe(0); // command wrappers surface errors as exit codes
+  });
+});

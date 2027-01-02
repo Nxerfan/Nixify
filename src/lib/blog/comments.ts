@@ -45,7 +45,7 @@
 import { db } from "@/lib/db";
 import { rateLimit, type RateLimitResult } from "@/lib/ratelimit";
 import type { Locale } from "@/lib/i18n/locales";
-import { getArticle, getAllSlugs } from "@/lib/blog/content";
+import { getArticle, getArticles } from "@/lib/blog/content";
 
 /** Max comment body length (plain text). */
 export const COMMENT_MAX_LEN = 1000;
@@ -377,8 +377,15 @@ export async function getMostDiscussedArticles(
   limit = 5,
 ): Promise<Array<{ slug: string; commentCount: number }>> {
   // Pre-filter canonical slugs BEFORE ranking so fabricated rows can't
-  // displace real articles. getAllSlugs() returns the canonical slug set.
-  const canonicalSlugs = getAllSlugs();
+  // displace real articles.
+  //
+  // Re-audit A-2.1 — the slug set is LOCALE-SCOPED. This used to call
+  // getAllSlugs() (every slug in ANY locale), so a FA-only article's slug
+  // ranked in the EN "Most Discussed" list (the EN page rendered it via the
+  // locale-fallback path). getMostViewedArticles was fixed for exactly this
+  // bug (STRICT-RECHECK ITEM 30 ranks only getArticles(locale) slugs) — the
+  // same fix is applied here; today's identical-slug corpus merely masked it.
+  const canonicalSlugs = Array.from(new Set(getArticles(locale).map((a) => a.slug)));
   if (canonicalSlugs.length === 0) return [];
 
   const grouped = await db.blogComment.groupBy({
@@ -650,30 +657,38 @@ export async function unhideComment(commentId: number, adminId: number): Promise
 export async function adminDeleteComment(
   commentId: number,
 ): Promise<{ hardDeleted: boolean; softDeleted: boolean }> {
-  // Fetch the authoritative locale from the DB.
-  const comment = await db.blogComment.findUnique({
-    where: { id: commentId },
-    select: { locale: true },
-  });
-  if (!comment) {
-    return { hardDeleted: false, softDeleted: false };
-  }
-  const replyCount = await db.blogComment.count({ where: { parentId: commentId } });
-  if (replyCount > 0) {
-    await db.blogComment.update({
+  // Re-audit A-2.2 — TRANSACTIONAL DELETE LOCK (the admin twin of the user
+  // deleteComment fix, M-BI-2). The reply count used to be read OUTSIDE any
+  // transaction and the decision (tombstone vs hard-delete) made from that
+  // stale read: a reply landing between the count and the hard-delete was
+  // silently promoted to a top-level comment by the ON DELETE SET NULL FK.
+  // The count now happens INSIDE the same transaction as the write, so the
+  // tombstone-vs-delete decision is made against the committed truth.
+  return db.$transaction(async (tx) => {
+    const comment = await tx.blogComment.findUnique({
       where: { id: commentId },
-      data: {
-        deleted: true,
-        deletedAt: new Date(),
-        body: "",
-        authorName: tombstoneLabel(comment.locale as Locale),
-        userId: null,
-      },
+      select: { locale: true },
     });
-    return { hardDeleted: false, softDeleted: true };
-  }
-  await db.blogComment.delete({ where: { id: commentId } });
-  return { hardDeleted: true, softDeleted: false };
+    if (!comment) {
+      return { hardDeleted: false, softDeleted: false };
+    }
+    const replyCount = await tx.blogComment.count({ where: { parentId: commentId } });
+    if (replyCount > 0) {
+      await tx.blogComment.update({
+        where: { id: commentId },
+        data: {
+          deleted: true,
+          deletedAt: new Date(),
+          body: "",
+          authorName: tombstoneLabel(comment.locale as Locale),
+          userId: null,
+        },
+      });
+      return { hardDeleted: false, softDeleted: true };
+    }
+    await tx.blogComment.delete({ where: { id: commentId } });
+    return { hardDeleted: true, softDeleted: false };
+  });
 }
 
 // ─── Errors ────────────────────────────────────────────────────────────────

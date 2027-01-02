@@ -51,7 +51,13 @@ export async function GET() {
       type: typeMap[e.eventType] || "otp_sent",
       description: descMap[e.eventType] || e.eventType,
       timestamp: e.createdAt.toISOString(),
-      email: e.email,
+      // Re-audit A-1.1 — MASK the recipient address like every other surface
+      // (the admin activity route and the documented "masked at the API
+      // layer" invariant in analytics.ts). The activity feed lists OTP
+      // recipients — often OTHER PEOPLE'S addresses; the raw values used to
+      // reach the dashboard JSON, the Recent Activity widget and the
+      // /dashboard/activity page verbatim.
+      email: maskEmail(e.email),
     })),
   });
 }
