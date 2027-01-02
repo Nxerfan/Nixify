@@ -1,6 +1,7 @@
 import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { resolveThemesViewer } from "@/lib/themes-auth";
+import { HTTP_URL_RE } from "@/lib/email-themes/schema";
 import { z } from "zod";
 import { parseBody } from "@/lib/http";
 
@@ -17,7 +18,16 @@ const brandKitSchema = z.object({
     .max(100)
     .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), "App name must not contain control characters.")
     .optional(),
-  logoUrl: z.string().url().nullable().optional(),
+  // RE-AUDIT (scheme gate): zod's `.url()` accepted ANY scheme — `javascript:`
+  // and `data:` URLs were stored and later flowed into email HTML links/img
+  // src. The scheme must now be http(s) (kept deliberately simple, matching
+  // the SDK baseUrl policy: no localhost/dev carve-outs, no data: URIs).
+  logoUrl: z
+    .string()
+    .max(500)
+    .refine((v) => HTTP_URL_RE.test(v), "logoUrl must be an http(s) URL.")
+    .nullable()
+    .optional(),
   primaryColor: z
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)
@@ -30,7 +40,12 @@ const brandKitSchema = z.object({
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)
     .optional(),
-  website: z.string().url().nullable().optional(),
+  website: z
+    .string()
+    .max(500)
+    .refine((v) => HTTP_URL_RE.test(v), "website must be an http(s) URL.")
+    .nullable()
+    .optional(),
   supportEmail: z.string().email().nullable().optional(),
   defaultFont: z.string().optional(),
 });

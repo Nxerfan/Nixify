@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { logger } from "@/lib/logger";
 import { assertUsableSecret } from "@/lib/security/secret-strength";
 import {
   generateOtpCode,
@@ -920,17 +921,21 @@ async function renderEmailForPurpose(opts: {
   // user-generated content and are NOT auto-translated).
   let subject = "";
 
-  // Phase 13 audit: SEPARATE theme lookup (best-effort) from theme rendering
-  // (must NOT silently fall through to a different email).
+  // Phase 13 audit: SEPARATE theme lookup (best-effort) from theme rendering.
   //
   // If the theme LOOKUP fails (DB unavailable, query error), we fall through
   // to the localized system fallback — this is the existing intended contract.
   //
-  // But once a theme has been SELECTED, rendering failure (bad JSON config,
-  // renderer throw) is a CORRECTNESS FAILURE — the error propagates and
-  // issueOtp() rejects. The transport is NEVER called. We do NOT silently
-  // substitute a different email when the user has configured a custom theme
-  // that fails to render.
+  // RE-AUDIT CORRECTION (availability fail-safe): previously, once a theme was
+  // SELECTED, any rendering failure (bad JSON config, schema-invalid config,
+  // renderer throw) PROPAGATED and rejected issueOtp() — a corrupt or
+  // schema-invalid stored theme bricked OTP delivery for that purpose (the
+  // OTP was never sent; the user was locked out even though the rate-limit
+  // quota unit was refunded). OTP mail is critical transactional delivery:
+  // a selected theme that fails to parse/render is now treated as
+  // THEME-UNAVAILABLE — the failure is logged (bounded, no raw config/error
+  // dump) and the send proceeds through the canonical localized system
+  // renderer below. The OTP must still be delivered.
 
   let theme: { config: string } | null = null;
 
@@ -967,34 +972,48 @@ async function renderEmailForPurpose(opts: {
     theme = null;
   }
 
-  // ---- Theme RENDERING (NO silent catch — failure propagates) ----
+  // ---- Theme RENDERING (fail-safe: parse/render failure → system renderer) ----
   if (theme) {
-    // A theme was SELECTED. Rendering failure is a correctness failure —
-    // the error propagates and issueOtp() rejects. The transport is NEVER
-    // called with a different email.
-    const { renderThemeHtml, renderThemeText } =
-      await import("@/lib/email-themes/renderer");
-    const config = JSON.parse(theme.config);
-    const html = renderThemeHtml(config, {
-      code: opts.code,
-      email: opts.email,
-      expiresAt: opts.expiresAt,
-      appName: effectiveAppName,
-      mode: "auto",
-    });
-    const text = renderThemeText(config, {
-      code: opts.code,
-      email: opts.email,
-      expiresAt: opts.expiresAt,
-      appName: effectiveAppName,
-    });
-    const heading =
-      opts.purpose === "signup"
-        ? "Verify your email"
-        : opts.purpose === "reset"
-          ? "Reset your password"
-          : "Sign-in code";
-    return { subject: `${effectiveAppName}: ${heading}`, text, html };
+    // A theme was SELECTED. JSON.parse + strict schema parse + render are all
+    // guarded: ANY failure logs a bounded warning and falls through to the
+    // localized system renderer — availability beats theme fidelity here.
+    try {
+      const { renderThemeHtml, renderThemeText } =
+        await import("@/lib/email-themes/renderer");
+      const { parseThemeConfig } = await import("@/lib/email-themes/schema");
+      // Strict schema gate at render time: legacy/invalid stored configs are
+      // treated as theme-unavailable (see parseThemeConfig contract).
+      const config = parseThemeConfig(JSON.parse(theme.config));
+      const html = renderThemeHtml(config, {
+        code: opts.code,
+        email: opts.email,
+        expiresAt: opts.expiresAt,
+        appName: effectiveAppName,
+        mode: "auto",
+      });
+      const text = renderThemeText(config, {
+        code: opts.code,
+        email: opts.email,
+        expiresAt: opts.expiresAt,
+        appName: effectiveAppName,
+      });
+      const heading =
+        opts.purpose === "signup"
+          ? "Verify your email"
+          : opts.purpose === "reset"
+            ? "Reset your password"
+            : "Sign-in code";
+      return { subject: `${effectiveAppName}: ${heading}`, text, html };
+    } catch (renderErr) {
+      // Bounded warn (logger redacts/serializes the error safely) — then the
+      // system renderer below delivers the OTP. NO propagation, NO rejection.
+      logger.warn("otp_theme_render_failed", {
+        purpose: opts.purpose,
+        userId: opts.userId ?? null,
+        error: renderErr,
+      });
+      // fall through — the OTP must still be delivered
+    }
   }
 
   // No custom theme → use the localized system renderer.

@@ -10,7 +10,8 @@
  *   - BrandKit preservation (localized + branded appName)
  *   - EmailTheme preservation (custom theme not bypassed)
  *   - Provider call-count: one send = one transport.send
- *   - Render failure → zero provider calls
+ *   - Render failure → bounded log + system fallback, ONE provider send
+ *     (RE-AUDIT CORRECTION — previously expected zero sends/rejection)
  *   - Purpose/resend production-path tests
  *   - Security regressions: HMAC/TTL/attempts/single-use unchanged
  *
@@ -663,7 +664,7 @@ describe.skipIf(!RUN)("OTP BrandKit + EmailTheme preservation (Phase 13)", () =>
     expect(calls[0].html).toContain('dir="rtl"');
   });
 
-  it("selected theme render failure → issueOtp rejects, transport.send = 0", async () => {
+  it("selected theme render failure → logged + system fallback, transport.send = 1", async () => {
     expect.hasAssertions();
     const { db } = await import("@/lib/db");
     const { hashPassword } = await import("@/lib/auth/password");
@@ -678,9 +679,9 @@ describe.skipIf(!RUN)("OTP BrandKit + EmailTheme preservation (Phase 13)", () =>
 
     // Create an active EmailTheme with a DELIBERATELY MALFORMED config.
     // The theme will be SELECTED (isActive=true, purpose="signup"), but
-    // JSON.parse will succeed and renderThemeHtml will fail because the
-    // config doesn't match the ThemeConfig interface (missing required
-    // `background`, `header`, `otpCard` fields).
+    // JSON.parse will succeed and the strict schema parse (parseThemeConfig)
+    // will FAIL because the config doesn't match the ThemeConfig shape
+    // (unknown key + every required section missing).
     await db.emailTheme.create({
       data: {
         userId: user.id,
@@ -696,22 +697,30 @@ describe.skipIf(!RUN)("OTP BrandKit + EmailTheme preservation (Phase 13)", () =>
 
     const { transport, calls } = makeTestTransport();
 
-    // issueOtp MUST reject — the selected theme failed to render.
-    // The error must propagate; no silent fallback to a different email.
-    await expect(
-      issueOtp({
-        email: user.email, purpose: "signup", userId: user.id,
-        locale: "fa", transport, skipEmailRateLimit: true, ip: null,
-      }),
-    ).rejects.toThrow();
+    // RE-AUDIT CORRECTION (old assertion encoded the availability defect):
+    // the previous contract expected issueOtp to REJECT when the selected
+    // theme failed to render — a corrupt/broken theme BRICKED OTP delivery
+    // for the purpose (transport.send = 0, user locked out). A theme render
+    // failure is now an availability fail-safe: the failure is logged and
+    // the OTP is still delivered via the canonical localized system
+    // renderer — exactly ONE provider send.
+    const result = await issueOtp({
+      email: user.email, purpose: "signup", userId: user.id,
+      locale: "fa", transport, skipEmailRateLimit: true, ip: null,
+    });
 
-    // The transport MUST NOT have been called — zero provider sends.
-    expect(calls.length).toBe(0);
+    // The transport MUST have been called — the OTP is delivered.
+    expect(calls.length).toBe(1);
+    expect(calls[0].html).toContain(result.code);
+    // System-rendered content: the localized fallback renderer ran (fa locale).
+    expect(calls[0].html).toContain('lang="fa"');
+    expect(calls[0].html).toContain('dir="rtl"');
+    expect(calls[0].subject).toContain("ثبت‌نام");
+    // NO theme markup: the theme renderer (which emits the "dark-mode" CSS
+    // class) was NOT used — the broken config was not silently rendered.
+    expect(calls[0].html).not.toContain("dark-mode");
 
-    // The OTP row WAS created before rendering (existing issueOtp semantics).
-    // This is the existing behavior — issueOtp creates the row first, then
-    // renders + sends. A rendering failure leaves the row behind (unsent).
-    // We document this: the row exists but no email was sent.
+    // The OTP row was created and remains unconsumed (unchanged semantics).
     const row = await db.otpCode.findFirst({
       where: { targetEmail: user.email, purpose: "signup" },
       orderBy: { createdAt: "desc" },

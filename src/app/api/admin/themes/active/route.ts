@@ -12,6 +12,13 @@ const activateSchema = z.object({
   purpose: z.enum(["signup", "login", "reset", "verification", "2fa", "all"]),
 });
 
+/** Sentinel for the owner-scoped activation missing its row (rolled back). */
+class ThemeNotFoundError extends Error {
+  constructor() {
+    super("theme_activation_row_missing");
+  }
+}
+
 /** POST /api/admin/themes/active — activate a theme for a purpose (dynamic rules).
  *  Access: any authenticated user. Ownership + PRO+ entitlement enforced. */
 export async function POST(req: Request) {
@@ -42,18 +49,47 @@ export async function POST(req: Request) {
     }
   }
 
-  // Deactivate any other active theme for this purpose owned by the same user
-  // (admin activations are global; user activations are per-user).
+  // RE-AUDIT (activation scope + atomicity):
+  //   1. IDOR defense-in-depth — the activation UPDATE previously had NO owner
+  //      filter (`update({ where: { id } })`). Ownership was only enforced by
+  //      the pre-flight canModify() read, so any race/read-drift left the
+  //      write unscoped. User-mode activation is now OWNER-SCOPED at the DB
+  //      level (`where: { id, userId: auth.userId }`) — a user can only ever
+  //      flip their own row. Admin mode stays global: admin activations are
+  //      documented SYSTEM-theme operations (userId=null owner, global scope).
+  //   2. Atomicity — deactivate-then-activate previously ran as two separate
+  //      writes: if the activation threw, the purpose was left THEMELESS (the
+  //      deactivate had already committed). Both writes now run in ONE
+  //      db.$transaction — a failed activation rolls back the deactivation.
   const ownerFilter = auth.mode === "admin" ? {} : { userId: auth.userId };
-  await db.emailTheme.updateMany({
-    where: { purpose: data.purpose, isActive: true, ...ownerFilter },
-    data: { isActive: false },
-  });
-  // Activate the selected one.
-  await db.emailTheme.update({
-    where: { id: data.id },
-    data: { isActive: true, purpose: data.purpose },
-  });
+  try {
+    await db.$transaction(async (tx) => {
+      // Deactivate any other active theme for this purpose owned by the same
+      // scope (admin = global; user = own themes only).
+      await tx.emailTheme.updateMany({
+        where: { purpose: data.purpose, isActive: true, ...ownerFilter },
+        data: { isActive: false },
+      });
+      // Activate the selected one — owner-scoped in user mode (404 on miss).
+      const activated = await tx.emailTheme.updateMany({
+        where: auth.mode === "admin"
+          ? { id: data.id }
+          : { id: data.id, userId: auth.userId },
+        data: { isActive: true, purpose: data.purpose },
+      });
+      if (activated.count === 0) {
+        // Row vanished between the pre-flight read and the transaction (or a
+        // user-mode row was not owned by this session after all). Throwing
+        // rolls back the deactivation — the purpose keeps its active theme.
+        throw new ThemeNotFoundError();
+      }
+    });
+  } catch (e) {
+    if (e instanceof ThemeNotFoundError) {
+      return apiError(ERROR_CODES.NOT_FOUND, "Theme not found.", 404);
+    }
+    throw e;
+  }
   return apiOk({ message: `Theme activated for ${data.purpose}` });
 }
 

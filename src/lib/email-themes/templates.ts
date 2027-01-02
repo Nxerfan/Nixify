@@ -103,6 +103,13 @@ export interface ThemeConfig {
   primaryColor: string;
   secondaryColor: string;
   accentColor: string;
+  /**
+   * Theme-builder component order — sent by the dashboard editor with every
+   * save (see branding/page.tsx DEFAULT_CONFIG) even though it was previously
+   * missing from this interface (the strict schema accepts it as a bounded
+   * token array). Never consumed by the renderer.
+   */
+  components?: string[];
 }
 
 export interface Template {
