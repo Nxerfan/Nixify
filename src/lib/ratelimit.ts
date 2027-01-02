@@ -110,21 +110,95 @@ export async function checkRateLimit(
 
 // ---- Named helpers for the OTP flow (§8.6) -------------------------------
 
+function envIntLimit(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const RATE_LIMITS = {
   OTP_SEND_PER_MIN: 3,
   OTP_SEND_PER_HOUR: 10,
   OTP_VERIFY_PER_MIN: 5,
+  // Re-audit OTP-B1 — PLATFORM-WIDE OTP VOLUME CEILING. Every existing OTP
+  // bucket was per-email / per-IP / per-key / per-user; a single tenant (or
+  // a coordinated burst) could drive unbounded total OTP volume through the
+  // shared sending domain (a MAX plan has quota Infinity + rate Infinity).
+  // The shared-domain reputation is a PLATFORM asset, so the system budget
+  // lives HERE — inside enforceOtpSendLimits, before quota consumption and
+  // provider dispatch, DB-backed and atomic like every other bucket. Both
+  // ceilings are operator-tunable via env; the defaults are sized far above
+  // legitimate platform traffic (thousands of sends/hour) and only trip on
+  // systemic abuse or a runaway integration.
+  OTP_GLOBAL_PER_HOUR: envIntLimit("OTP_GLOBAL_HOURLY_LIMIT", 5_000),
+  OTP_GLOBAL_PER_DAY: envIntLimit("OTP_GLOBAL_DAILY_LIMIT", 20_000),
 } as const;
 
-/** OTP send: 3/min and 10/hour per email. Returns the first failing limit. */
+/** OTP send: 3/min and 10/hour per email + the platform-wide volume ceiling. Returns the first failing limit. */
 export async function enforceOtpSendLimits(email: string): Promise<RateLimitResult> {
   const perMin = await rateLimit(`otp_send_min:${email}`, RATE_LIMITS.OTP_SEND_PER_MIN, 60_000);
   if (!perMin.allowed) return perMin;
   const perHour = await rateLimit(`otp_send_hour:${email}`, RATE_LIMITS.OTP_SEND_PER_HOUR, 3_600_000);
-  return perHour;
+  if (!perHour.allowed) return perHour;
+  // Re-audit OTP-B1 — system-level buckets (single platform-wide keys).
+  // Fail-closed for free: rateLimit throws on DB failure, callers surface 5xx.
+  const globalHour = await rateLimit(
+    "otp_send_global_hour",
+    RATE_LIMITS.OTP_GLOBAL_PER_HOUR,
+    3_600_000,
+  );
+  if (!globalHour.allowed) return globalHour;
+  const globalDay = await rateLimit(
+    "otp_send_global_day",
+    RATE_LIMITS.OTP_GLOBAL_PER_DAY,
+    86_400_000,
+  );
+  return globalDay;
 }
 
 /** OTP verify: 5/min per email. */
 export async function enforceOtpVerifyLimits(email: string): Promise<RateLimitResult> {
   return rateLimit(`otp_verify_min:${email}`, RATE_LIMITS.OTP_VERIFY_PER_MIN, 60_000);
+}
+
+// ---- Re-audit OTP-B2 — SANDBOX (dev-key) issuance limits -------------------
+//
+// Sandbox sends never dispatch a provider (no reputation risk) but they DO
+// write real OTP rows — previously with NO limiter at all (no
+// enforceOtpSendLimits, no quota, no lockout): a dev key could create
+// unbounded distinct-email OTP rows (DB write pressure) and the docs'
+// "sandbox consumes no real quotas" claim masked the missing cap. Both
+// ceilings are DB-backed and fail-closed like every other bucket.
+
+export const OTP_SANDBOX_LIMITS = {
+  PER_EMAIL_MIN: 5,
+  GLOBAL_PER_DAY: envIntLimit("OTP_SANDBOX_DAILY_LIMIT", 500),
+} as const;
+
+/** Error marker thrown when a sandbox issuance limit trips (callers map to 429 + Retry-After). */
+export class OtpSandboxRateLimitError extends Error {
+  constructor(public retryAfterSeconds: number) {
+    super("rate_limited");
+    this.name = "OtpSandboxRateLimitError";
+  }
+}
+
+export async function enforceOtpSandboxLimits(email: string): Promise<void> {
+  const perEmail = await rateLimit(
+    `otp_sandbox_min:${email}`,
+    OTP_SANDBOX_LIMITS.PER_EMAIL_MIN,
+    60_000,
+  );
+  if (!perEmail.allowed) {
+    throw new OtpSandboxRateLimitError(perEmail.retryAfterSeconds);
+  }
+  const daily = await rateLimit(
+    "otp_sandbox_global_day",
+    OTP_SANDBOX_LIMITS.GLOBAL_PER_DAY,
+    86_400_000,
+  );
+  if (!daily.allowed) {
+    throw new OtpSandboxRateLimitError(daily.retryAfterSeconds);
+  }
 }

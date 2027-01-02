@@ -292,6 +292,18 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
 
   try {
     const sent = await transport.send({ to: email, subject, text, html });
+    // Re-audit OTP-A3 — PER-RECIPIENT REJECTION IS NOT SUCCESS (M-SMTP-2 on
+    // the OTP path). nodemailer resolves with per-recipient outcomes; a relay
+    // that rejected our single recipient used to be persisted as
+    // provider_accepted + a success OtpEvent — the caller believed the OTP
+    // was delivered while it never left the relay. A resolved rejection is
+    // routed through the SAME synchronous-bounce machinery as a thrown one.
+    const rejectedEntry = (sent?.rejected ?? []).find(
+      (r) => String(r?.recipient ?? "").trim().toLowerCase() === email,
+    );
+    if (rejectedEntry) {
+      throw buildOtpRejectionError(rejectedEntry.response);
+    }
     if (otpDelivery) {
       try {
         const { updateDeliveryAfterProviderSend } = await import(
@@ -320,14 +332,43 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
       userId: userId ?? null,
     });
   } catch (sendErr) {
+    // Re-audit OTP-A1 — SYNCHRONOUS BOUNCE MACHINERY (parity with the
+    // transactional/broadcast paths). A hard 5xx reject now drives the SAME
+    // suppression machinery an async provider bounce webhook would: the
+    // delivery transitions queued→bounced and the address gets a hard_bounce
+    // suppression (previously the OTP path called markDeliveryFailed only —
+    // no bounce event, no suppression, so the OTP class never stopped
+    // burning sender reputation on a dead address). Soft 4xx rejects are
+    // recorded as deferrals without suppression. Configuration/transport
+    // failures (no bounce semantics) keep the markDeliveryFailed fallback.
+    const otpBounceType = extractOtpBounceType(sendErr);
+    // The shared recordSynchronousSmtpBounce machinery derives the bounce
+    // type from the error's `smtpBounceType` field (SmtpEmailProvider's
+    // contract). Normalize the raw OTP transport error onto that contract
+    // before delegating — without this, a hard 5xx reject recorded no bounce
+    // event at all.
+    if (otpBounceType && (sendErr as { smtpBounceType?: unknown }).smtpBounceType === undefined) {
+      (sendErr as { smtpBounceType?: string }).smtpBounceType = otpBounceType;
+    }
     if (otpDelivery) {
       try {
-        const { markDeliveryFailed } = await import("@/lib/deliverability/service");
-        await markDeliveryFailed(
-          userId as number, // narrowed: otpDelivery only exists for owned sends
-          otpDelivery.id,
-          classifyOtpSendError(sendErr),
+        const { recordSynchronousSmtpBounce, markDeliveryFailed } = await import(
+          "@/lib/deliverability/service"
         );
+        const bounced = await recordSynchronousSmtpBounce(
+          userId as number, // narrowed: otpDelivery only exists for owned sends
+          otpDelivery,
+          sendErr,
+        );
+        if (!bounced.recorded) {
+          // No bounce semantics (configuration/transport error) or the event
+          // machinery failed — keep the coarse queued→failed fallback.
+          await markDeliveryFailed(
+            userId as number, // narrowed: otpDelivery only exists for owned sends
+            otpDelivery.id,
+            classifyOtpSendError(sendErr),
+          );
+        }
       } catch {
         // Bookkeeping only — the original transport error is rethrown below.
       }
@@ -342,9 +383,20 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
       // Safe classification only — NEVER the raw transport error text (it can
       // contain SMTP host/greeting/response fragments and credentials-adjacent
       // data). Mirrors the SmtpEmailProvider classification contract.
-      detail: classifyOtpSendError(sendErr),
+      detail: otpBounceType === "hard" ? "otp_bounce_hard" : otpBounceType === "soft" ? "otp_bounce_soft" : classifyOtpSendError(sendErr),
       userId: userId ?? null,
     });
+    // Re-audit OTP-A4 — the code NEVER reached the mailbox. Kill the row
+    // (consumedAt) so it can never be verified by anyone who learns it; the
+    // failure is already observable via the OtpEvent + delivery rows.
+    try {
+      await db.otpCode.update({
+        where: { id: created.id },
+        data: { consumedAt: new Date() },
+      });
+    } catch {
+      // Bookkeeping only.
+    }
     // The consumed OTP_EMAILS unit is refunded by issueOtp's single refund
     // point (STRICT-RECHECK ITEM 22) — no refund here to keep it exactly-once.
     throw sendErr;
@@ -354,22 +406,74 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
 }
 
 /**
+ * Re-audit OTP-A1/A3 — derive the synchronous bounce type from a raw SMTP
+ * transport error (mirrors SmtpEmailProvider's contract so the OTP path can
+ * share the recordSynchronousSmtpBounce machinery): 5xx post-connection
+ * envelope/message reject → "hard"; 4xx → "soft"; pre-connection/config
+ * failures (EAUTH, DNS, timeouts) → null (no bounce semantics — these must
+ * never suppress an address).
+ */
+function extractOtpBounceType(err: unknown): "hard" | "soft" | null {
+  const code = (err as { code?: string } | null)?.code ?? "";
+  const responseCode = (err as { responseCode?: number | string } | null)?.responseCode;
+  const numeric =
+    typeof responseCode === "number"
+      ? responseCode
+      : Number.parseInt(String(responseCode ?? ""), 10);
+  const postConnection = code.startsWith("EENVELOPE") || code.startsWith("EMESSAGE") || (Number.isFinite(numeric) && numeric >= 400);
+  if (!postConnection || !Number.isFinite(numeric)) return null;
+  if (numeric >= 500) return "hard";
+  if (numeric >= 400) return "soft";
+  return null;
+}
+
+/**
+ * Re-audit OTP-A3 — normalize a per-recipient relay rejection (the transport
+ * RESOLVED with rejected[] containing our recipient) into the same error
+ * shape a thrown 5xx reject produces, so both flow through the identical
+ * bounce/suppression/finalization machinery. The raw response text is
+ * attached ONLY as the bounded responseCode fragment the classifier uses;
+ * it never reaches persistence (logOtpEvent stores the safe classification).
+ */
+function buildOtpRejectionError(response: string | undefined): Error {
+  const responseCode = response ? Number.parseInt(response.slice(0, 3), 10) : NaN;
+  const err = new Error("otp_recipient_rejected");
+  (err as { code?: string }).code = "EENVELOPE";
+  if (Number.isFinite(responseCode)) {
+    (err as { responseCode?: number }).responseCode = responseCode;
+  }
+  return err;
+}
+
+/**
  * Classify an OTP send error into a SAFE, bounded detail string for the
  * OtpEvent audit trail (and admin error reports). Never returns raw error
  * text — the message may include SMTP host/greeting/response fragments.
  * Mirrors the classification buckets used by SmtpEmailProvider.
+ *
+ * Re-audit OTP-C1 — the free-text `/auth|credential|login/i` rule is GONE
+ * (the M-SMTP-1 anti-pattern): a recipient-side 5xx "…Authentication
+ * Required" was misfiled as smtp_configuration_error. Pre-connection codes
+ * (EAUTH, DNS, timeouts) are the ONLY configuration bucket now; a response
+ * code decides envelope vs delivery.
  */
 function classifyOtpSendError(err: unknown): string {
   const code = (err as { code?: string } | null)?.code ?? "";
-  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const responseCode = (err as { responseCode?: number | string } | null)?.responseCode;
+  const numeric =
+    typeof responseCode === "number"
+      ? responseCode
+      : Number.parseInt(String(responseCode ?? ""), 10);
   if (
     code.startsWith("EAUTH") ||
     code === "ECONNTIMEOUT" ||
     code === "ENOTFOUND" ||
-    code === "ECONNREFUSED" ||
-    /auth|credential|login/i.test(raw)
+    code === "ECONNREFUSED"
   ) {
     return "smtp_configuration_error";
+  }
+  if (Number.isFinite(numeric) && numeric >= 500) {
+    return "smtp_envelope_error";
   }
   if (code.startsWith("EENVELOPE") || code.startsWith("EMESSAGE") || code.startsWith("EDNS")) {
     return "smtp_envelope_error";
