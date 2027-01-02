@@ -1332,7 +1332,9 @@ async function processRecipient(
 ): Promise<void> {
   const recipient = await db.broadcastRecipient.findUnique({
     where: { id: recipientId },
-    select: { id: true, userId: true, broadcastId: true, contactId: true, contactOwnerUserId: true, status: true, lockedBy: true },
+    // attempts is part of the identity for the attempt-scoped refund tokens
+    // (RE-AUDIT round 2 — see the requeue/cap refund blocks below).
+    select: { id: true, userId: true, broadcastId: true, contactId: true, contactOwnerUserId: true, status: true, lockedBy: true, attempts: true },
   });
   if (!recipient || recipient.status !== RECIPIENT_STATUSES.PROCESSING || recipient.lockedBy !== workerId) {
     return; // Lost ownership — stale worker.
@@ -1673,11 +1675,17 @@ async function processRecipient(
       });
       if (requeued.count === 1) {
         if (errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE) {
-          // RE-AUDIT round 2: recipient-scoped idempotency token — a requeued
-        // recipient retried by another sweep cannot double-refund.
-        const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS, {
-          refundToken: `bc-requeue:${recipientId}`,
-        });
+          // RE-AUDIT round 2: recipient+ATTEMPT-scoped idempotency token.
+          // Each re-attempt consumes a NEW quota unit (the dispatching CAS
+          // increments attempts per real provider attempt), so the token
+          // MUST include the attempt ordinal: a recipient-scoped token alone
+          // would block attempt 2's legitimate refund (exactly the CI
+          // failure this fixes — net usage 1 instead of 0 at the cap). The
+          // attempt ordinal is stable for THIS attempt (set by the
+          // dispatching CAS), so a racing sweep refunds the same unit once.
+          const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS, {
+            refundToken: `bc-requeue:${recipientId}:a${recipient.attempts}`,
+          });
           if (!refunded) {
             console.error("[broadcast] safe_error_code: quota_refund_failed", {
               recipientId,
