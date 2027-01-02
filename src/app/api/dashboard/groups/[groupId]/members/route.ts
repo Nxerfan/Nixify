@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   listMembers,
@@ -85,12 +85,9 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.GROUPS, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Groups", "Groups is not available on your current account.");
   }
 
   return NextResponse.json({
@@ -177,12 +174,9 @@ export async function POST(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.GROUPS, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Groups", "Groups is not available on your current account.");
   }
 
   // Single add by EMAIL (deep-audit M-DUI-6) — resolve the contact within

@@ -210,6 +210,12 @@ vi.mock("@/lib/db", () => {
     // Transactional pass-through: confirmCardPayment wraps its CAS + plan
     // application in ONE transaction; the mock executes the callback against
     // the same store so all-or-nothing semantics are observable.
+    // CORRECTION (audit — user-row lock on confirm): confirm now serializes
+    // concurrent confirms with a User-row SELECT ... FOR UPDATE. The mock's
+    // transaction client has no real row locks — the statement is a no-op
+    // here (the REAL serialization is proven by the DB-backed concurrent
+    // confirm case in bank-melli-concurrency.test.ts).
+    $executeRaw: vi.fn(async () => 0),
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(dbMock),
   };
   return { db: dbMock };
@@ -336,10 +342,33 @@ describe("payment request — unique exact amount", () => {
     const row = store.rows[0];
     expect(row.suffixMinor).toBeGreaterThanOrEqual(100);
     expect(row.suffixMinor).toBeLessThanOrEqual(999);
-    // exact rule: total = floor(base/1000)*1000 + suffix
-    expect(row.totalAmountMinor).toBe(Math.floor(200000 / 1000) * 1000 + row.suffixMinor);
+    // CORRECTION (audit — rounding never below price): the quoted total must
+    // be CEIL(base/1000)*1000 + suffix, NOT floor. The old assertion enshrined
+    // the floor formula; it passed here only because 200000 is a round base
+    // (floor == ceil for whole multiples). For a round base the total is
+    // unchanged; the non-round case below pins the actual fix.
+    expect(row.totalAmountMinor).toBe(Math.ceil(200000 / 1000) * 1000 + row.suffixMinor);
     expect(result.payment!.totalAmountMinor).toBe(row.totalAmountMinor);
     expect(result.payment!.cardNumber).toBe(CARD);
+  });
+
+  it("NON-ROUND base: the quoted total is NEVER below the operator price (ceil, not floor)", async () => {
+    enable();
+    // validatePrices permits any integer >= 1000. With base=1500 the old
+    // floor formula quoted 1000 + suffix(100–999) = 1100–1999 — every suffix
+    // below 500 charged LESS than the configured price for the paid term.
+    // CORRECTION: the base is rounded UP, so the total is always >= base+100.
+    process.env.BANK_MELLI_PRICES_MINOR = '{"PRO":{"monthly":1500}}';
+    const { createCardPaymentRequest } = await import("@/lib/payments/bank-melli");
+    const result = await createCardPaymentRequest(1, "PRO", "monthly");
+    expect(result.ok).toBe(true);
+    const row = store.rows[0];
+    expect(row.baseAmountMinor).toBe(1500);
+    // floor(1500/1000)*1000 = 1000 → total could be 1100 < 1500 (the defect).
+    // ceil(1500/1000)*1000 = 2000 → total is 2100–2999, always above price.
+    expect(row.totalAmountMinor).toBe(Math.ceil(1500 / 1000) * 1000 + row.suffixMinor);
+    expect(row.totalAmountMinor).toBeGreaterThanOrEqual(1500); // never below price
+    expect(row.totalAmountMinor).toBeGreaterThanOrEqual(row.baseAmountMinor);
   });
 
   it("rejects an invalid plan (not in the price table)", async () => {

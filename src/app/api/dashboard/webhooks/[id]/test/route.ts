@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { scheduleTestDelivery } from "@/lib/dx/webhooks";
+import { FEATURE_KEYS } from "@/lib/entitlements/config";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +41,13 @@ export async function POST(
       { error: { code: "validation_failed", message: "Invalid endpoint ID." } },
       { status: 400 },
     );
+  }
+
+  // Retained-resource read-only layer (audit item 3): scheduling a test
+  // delivery acts on a retained webhook endpoint — denied for FREE.
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "write");
+  if (!access.allowed) {
+    return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhook endpoints are not available on your current account.");
   }
 
   try {

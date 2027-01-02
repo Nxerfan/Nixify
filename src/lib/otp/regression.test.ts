@@ -46,7 +46,12 @@ function fakeTransport(): MailTransport & { lastCode: string | null } {
       const match = text.match(/\b(\d{6})\b/);
       // We only care about the most recent send to this address.
       if (to === TARGET_EMAIL) holder.lastCode = match ? match[1] : null;
-      return { messageId: "test-message-id" };
+      // CORRECTION (Re-audit OTP-A3b/M4): the fixture used to return a bare
+      // { messageId } — a neither-list resolve the production verifier now
+      // (correctly) treats as an UNKNOWN outcome, not a success. The fixture
+      // must honor the MailTransportResult contract: the recipient is reported
+      // in the ACCEPTED list.
+      return { messageId: "test-message-id", accepted: [String(to).toLowerCase()], rejected: [] };
     },
   }) as MailTransport & { lastCode: string | null };
 }

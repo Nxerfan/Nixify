@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { db } from "@/lib/db";
 import {
   upsertContact,
@@ -12,6 +12,7 @@ import {
   normalizeEmail,
   isValidEmail,
   ContactValidationError,
+  ContactConflictError,
 } from "@/lib/contacts";
 import { hashPassword } from "@/lib/auth/password";
 
@@ -345,6 +346,93 @@ describe.skipIf(!RUN)("Contacts Service", () => {
     await updateContact(userA, created.contact.id, { name: "Noop" });
     const { total: afterTotal } = await getContactTimeline(userA, created.contact.id);
     expect(afterTotal).toBe(beforeTotal);
+  });
+
+  // ---- CORRECTION (audit item 5 — lost-update guard) ----
+
+  it("CORRECTION: updateContact surfaces a truthful CONFLICT when a concurrent write landed after the read (updatedAt CAS)", async () => {
+    // Deterministic interleave: take the read BEFORE a competing write lands,
+    // then let updateContact run against the REAL DB with that stale read.
+    // The stale snapshot's updatedAt no longer matches after the interloper
+    // write, so the CAS must match 0 rows → ContactConflictError.
+    // PRE-FIX this silently overwrote the interloper ("Stale Writer" landed,
+    // "Interloper" lost) — a silent lost update.
+    const created = await upsertContact(userA, {
+      email: "cas@example.com",
+      name: "Before",
+    });
+
+    // 1. The stale read (simulates the read phase of a slow request).
+    const stale = await db.contact.findFirst({
+      where: { id: created.contact.id, userId: userA },
+    });
+
+    // 2. The concurrent writer lands FIRST (interloper).
+    await db.contact.update({
+      where: { id: created.contact.id },
+      data: { name: "Interloper" },
+    });
+
+    // 3. The stale writer proceeds: its CAS must detect the conflict.
+    const findFirstSpy = vi
+      .spyOn(db.contact, "findFirst")
+      // Cast: the prisma-typed spy demands the full delegate type; the test
+      // only needs the stale ROW for the CAS conflict phase.
+      .mockImplementationOnce((async () => stale!) as never); // the stale read phase
+    let conflict: unknown = null;
+    try {
+      await updateContact(userA, created.contact.id, { name: "Stale Writer" });
+    } catch (e) {
+      conflict = e;
+    } finally {
+      findFirstSpy.mockRestore();
+    }
+
+    expect(conflict).toBeInstanceOf(ContactConflictError);
+
+    // DB truth: the interloper's write was NOT clobbered (no lost update)…
+    const after = await db.contact.findUnique({ where: { id: created.contact.id } });
+    expect(after!.name).toBe("Interloper");
+
+    // …and the failed writer's mutation+event rolled back TOGETHER (atomicity):
+    // exactly ONE contact.updated event exists (the interloper's raw
+    // db.contact.update creates none; the failed CAS creates none).
+    const events = await db.contactEvent.count({
+      where: { contactId: created.contact.id, type: "contact.updated" },
+    });
+    expect(events).toBe(0);
+  });
+
+  it("CORRECTION: N truly concurrent updateContact calls — final value is exactly ONE attempted value, no silent merges", async () => {
+    const created = await upsertContact(userA, {
+      email: "conc-update@example.com",
+      name: "Start",
+    });
+    const attempted = ["Alpha", "Beta", "Gamma", "Delta"];
+    const results = await Promise.allSettled(
+      attempted.map((name) =>
+        updateContact(userA, created.contact.id, { name }),
+      ),
+    );
+
+    const conflicts = results.filter(
+      (r) => r.status === "rejected" && r.reason instanceof ContactConflictError,
+    );
+    const successes = results.filter((r) => r.status === "fulfilled" && r.value !== null);
+    // Every outcome is one of the two truthful outcomes — no silent lost
+    // update (which would have shown up as a success whose value vanished).
+    expect(conflicts.length + successes.length).toBe(attempted.length);
+
+    // DB truth: the surviving name is EXACTLY one attempted value.
+    const after = await db.contact.findUnique({ where: { id: created.contact.id } });
+    expect(attempted).toContain(after!.name);
+
+    // Each SUCCESS wrote exactly one contact.updated event; conflicts wrote
+    // none (mutation+event are atomic in one transaction).
+    const events = await db.contactEvent.count({
+      where: { contactId: created.contact.id, type: "contact.updated" },
+    });
+    expect(events).toBe(successes.length);
   });
 
   // ---- Timeline ----

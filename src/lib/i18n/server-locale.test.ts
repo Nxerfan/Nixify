@@ -291,3 +291,34 @@ describe("Phase 15 BLOCKER #1 — shared helper delegates to canonical resolveLo
     expect(locale).toBe("fa"); // cookie wins when preference is null
   });
 });
+
+// ─── RE-AUDIT round 2: explicit URL locale beats the stored preference ───
+describe("resolveLocale — URL locale OVERRIDES stored preference (round 2)", () => {
+  it("explicit ?locale=fa wins over a fa-… user preference of en (per-request override)", async () => {
+    const { resolveLocale } = await import("@/lib/i18n/resolve");
+    const req = new Request("https://nixify.ir/dashboard?locale=fa");
+    const res = resolveLocale({
+      request: req,
+      searchParams: new URL(req.url).searchParams,
+      userPreference: "en",
+    });
+    // FAIL-OLD: the pre-fix order returned user_preference (en) — a signed-in
+    // user following an explicitly-fa link got the wrong edition.
+    expect(res.locale).toBe("fa");
+    expect(res.source).toBe("url");
+  });
+
+  it("no URL param → stored preference still applies (fallback unchanged)", async () => {
+    const { resolveLocale } = await import("@/lib/i18n/resolve");
+    const req = new Request("https://nixify.ir/dashboard", {
+      headers: { cookie: "mg_locale=fa" },
+    });
+    const res = resolveLocale({
+      request: req,
+      searchParams: new URL(req.url).searchParams,
+      userPreference: "en",
+    });
+    expect(res.locale).toBe("en");
+    expect(res.source).toBe("user_preference");
+  });
+});

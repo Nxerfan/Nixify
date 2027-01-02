@@ -135,3 +135,136 @@ describe("rateLimit concurrency invariants (real Postgres)", () => {
     expect(admitted).toBe(limit);
   });
 });
+
+// ---- Re-audit OTP-L2 — PURPOSE FAIRNESS + ROLLBACK (real Postgres) ---------
+
+// NOTE: `require` does not resolve the vitest `@` alias in this runtime —
+// the real module is imported via ESM top-level await instead (same symbols).
+const {
+  RATE_LIMITS: _RATE_LIMITS,
+  enforceOtpSendLimits: _enforceOtpSendLimits,
+  releaseOtpSendLimits: _releaseOtpSendLimits,
+  otpSendLimitKeys: _otpSendLimitKeys,
+} = await import("@/lib/ratelimit").then((m) => m as typeof import("@/lib/ratelimit"));
+const RATE_LIMITS = _RATE_LIMITS;
+const enforceOtpSendLimits = _enforceOtpSendLimits;
+const releaseOtpSendLimits = _releaseOtpSendLimits;
+const otpSendLimitKeys = _otpSendLimitKeys;
+
+describe("OTP send limiter — purpose fairness + bucket rollback (OTP-L2)", () => {
+  const CLEAN_PREFIX = `otp-l2-${Date.now()}`;
+  let purposeEmail = "";
+
+  function freshEmail(): string {
+    return `${CLEAN_PREFIX}-${Math.random().toString(36).slice(2, 8)}@example.com`;
+  }
+
+  async function bucketCount(key: string): Promise<number | null> {
+    const row = await db.rateLimitBucket.findUnique({ where: { key } });
+    return row?.count ?? null;
+  }
+
+  beforeAll(async () => {
+    // Match the file-level availability contract: when the DB probe failed
+    // (generic no-DB job), every hook must be a no-op, not a throw.
+    if (!dbAvailable) return;
+    try {
+      await db.rateLimitBucket.deleteMany({ where: { key: { contains: CLEAN_PREFIX } } });
+    } catch {
+      dbAvailable = false;
+    }
+  });
+
+  afterAll(async () => {
+    if (!dbAvailable) return;
+    try {
+      await db.rateLimitBucket.deleteMany({ where: { key: { contains: CLEAN_PREFIX } } });
+    } catch {
+      // best-effort cleanup
+    }
+  });
+
+  beforeEach(() => {
+    purposeEmail = freshEmail();
+  });
+
+  it("purpose isolation: the same email with DIFFERENT purposes has separate per-email buckets", async () => {
+    // FAIL-OLD: the old keys were `otp_send_min:<email>` — purpose-less, so
+    // one flow's burst (e.g. 3 signup sends) starved every other purpose for
+    // the SAME address. Now: exhaust the signup minute budget…
+    const signupKeys = otpSendLimitKeys(purposeEmail, "signup");
+    expect((await enforceOtpSendLimits(purposeEmail, "signup")).allowed).toBe(true);
+    expect((await enforceOtpSendLimits(purposeEmail, "signup")).allowed).toBe(true);
+    expect((await enforceOtpSendLimits(purposeEmail, "signup")).allowed).toBe(true);
+    const fourth = await enforceOtpSendLimits(purposeEmail, "signup");
+    expect(fourth.allowed).toBe(false); // 3/min signup budget exhausted
+    expect(await bucketCount(signupKeys.min)).toBe(4); // denial counted on the denying bucket
+
+    // …and the login purpose is UNAFFECTED (its own bucket).
+    const loginKeys = otpSendLimitKeys(purposeEmail, "login");
+    expect(loginKeys.min).not.toBe(signupKeys.min);
+    const login = await enforceOtpSendLimits(purposeEmail, "login");
+    expect(login.allowed).toBe(true);
+    expect(await bucketCount(loginKeys.min)).toBe(1);
+    expect(await bucketCount(signupKeys.min)).toBe(4); // untouched by the login call
+  });
+
+  it("rollback: a denial at the HOUR gate refunds the minute bucket consumed earlier in the same call", async () => {
+    // FAIL-OLD: the old enforceOtpSendLimits consumed `otp_send_min` and then
+    // KEPT it when the hour gate denied — denied requests consumed fairness
+    // budget they never used.
+    const keys = otpSendLimitKeys(purposeEmail, "signup");
+    // Seed the hour bucket AT its limit with a fresh window: the next call
+    // consumes minute (allowed) then trips the hour gate.
+    await db.rateLimitBucket.create({
+      data: {
+        key: keys.hour,
+        count: RATE_LIMITS.OTP_SEND_PER_HOUR,
+        windowStart: new Date(), // fresh window
+      },
+    });
+
+    const result = await enforceOtpSendLimits(purposeEmail, "signup");
+    expect(result.allowed).toBe(false);
+
+    // The minute bucket was refunded (1 consumed → 0 after rollback).
+    expect(await bucketCount(keys.min)).toBe(0);
+    // The DENYING bucket keeps its count: the attempt genuinely hit it.
+    expect(await bucketCount(keys.hour)).toBe(RATE_LIMITS.OTP_SEND_PER_HOUR + 1);
+  });
+
+  it("releaseOtpSendLimits: a LATER-STAGE denial (issueOtp quota gate) refunds ALL four buckets", async () => {
+    // FAIL-OLD: there was no rollback API at all — a request the entitlements
+    // quota gate denied still kept its OTP-send limiter slots consumed.
+    //
+    // CORRECTION (test math): the globalHour/globalDay buckets are PLATFORM-
+    // WIDE — they carry residue from every other test (and every other send)
+    // sharing this DB, so ABSOLUTE counts cannot be asserted for them. The
+    // per-email buckets (fresh email via beforeEach) are absolute-assertable;
+    // the global buckets assert DELTAS around each phase.
+    const keys = otpSendLimitKeys(purposeEmail, "reset");
+    const ghBefore = (await bucketCount(keys.globalHour)) ?? 0;
+    const gdBefore = (await bucketCount(keys.globalDay)) ?? 0;
+
+    const firstPass = await enforceOtpSendLimits(purposeEmail, "reset");
+    expect(firstPass.allowed).toBe(true); // all four buckets consumed
+
+    expect(await bucketCount(keys.min)).toBe(1);
+    expect(await bucketCount(keys.hour)).toBe(1);
+    expect((await bucketCount(keys.globalHour)) ?? 0).toBe(ghBefore + 1);
+    expect((await bucketCount(keys.globalDay)) ?? 0).toBe(gdBefore + 1);
+
+    // The route wired this release into the quota-denial catch.
+    await releaseOtpSendLimits(purposeEmail, "reset");
+
+    expect(await bucketCount(keys.min)).toBe(0);
+    expect(await bucketCount(keys.hour)).toBe(0);
+    expect((await bucketCount(keys.globalHour)) ?? 0).toBe(ghBefore); // refunded exactly +1
+    expect((await bucketCount(keys.globalDay)) ?? 0).toBe(gdBefore); // refunded exactly +1
+
+    // The freed capacity is real: the same purpose can pass again.
+    const secondPass = await enforceOtpSendLimits(purposeEmail, "reset");
+    expect(secondPass.allowed).toBe(true);
+    expect(await bucketCount(keys.min)).toBe(1);
+  });
+});

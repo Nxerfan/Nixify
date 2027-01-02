@@ -569,6 +569,22 @@ model EmailTheme {
 }
 
 // ---- Entitlements: monthly usage tracking (atomic consume) ---------------
+// RE-AUDIT round 2 (refund idempotency ledger): a quota refund may be
+// attempted from multiple paths (recovery net, retry loops, webhook states)
+// for the SAME consumed unit. The guarded decrement alone cannot distinguish
+// "first refund" from "double refund". A refund that carries an idempotency
+// token CLAIMS it here first (unique) — a duplicate token is a truthful
+// no-refund. Rows are append-only audit: which unit was given back, when.
+model RefundLedger {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  featureKey  String
+  periodStart DateTime // billing period OF CONSUMPTION (not of the refund call)
+  token       String   @unique
+  createdAt   DateTime @default(now())
+
+  @@index([userId, featureKey, periodStart])
+}
 // One row per (userId, featureKey, periodStart). Incremented atomically via
 // updateMany with a WHERE clause that checks remaining > 0 (same pattern as
 // the OTP single-use consume in otp/verifier.ts).

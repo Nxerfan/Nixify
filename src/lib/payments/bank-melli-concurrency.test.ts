@@ -146,4 +146,73 @@ describe.skipIf(!RUN)("Bank Melli SMS — exactly-once under real concurrency", 
     expect(await db.bankSmsReceipt.count({ where: { smsReference: ref } })).toBe(1);
     expect(await db.cardPayment.count({ where: { userId, status: "matched" } })).toBe(0);
   });
+
+  it("CORRECTION (user-row lock): two concurrent confirms of two matched payments SUM the terms (one paid term is never lost)", async () => {
+    // Two matched payments for the SAME user (the one-pending-per-user rule
+    // applies to PENDING requests only — a user can legitimately have a
+    // second transfer matched while an admin works through the queue).
+    // The confirm path previously read the user with a plain findUnique: both
+    // transactions read the SAME planExpiresAt (null), both computed
+    // max(now, null) + 30d, and the second write overwrote the first —
+    // the user paid twice and got ONE term. The User-row SELECT ... FOR
+    // UPDATE (mirroring admin-plan.ts) serializes the confirms: the loser
+    // reads the winner's committed expiry and extends FROM it.
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const p1 = await db.cardPayment.create({
+      data: {
+        userId,
+        plan: "PRO",
+        interval: "monthly",
+        baseAmountMinor: 200000,
+        suffixMinor: 101,
+        totalAmountMinor: 200101,
+        status: "matched",
+        matchedAt: new Date(now - 1000),
+        smsReference: `LOCK-A-${now}`,
+        expiresAt: new Date(now + 30 * 60 * 1000),
+      },
+    });
+    const p2 = await db.cardPayment.create({
+      data: {
+        userId,
+        plan: "PRO",
+        interval: "monthly",
+        baseAmountMinor: 200000,
+        suffixMinor: 202,
+        totalAmountMinor: 200202,
+        status: "matched",
+        matchedAt: new Date(now - 500),
+        smsReference: `LOCK-B-${now}`,
+        expiresAt: new Date(now + 30 * 60 * 1000),
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      confirmCardPayment(p1.id, null),
+      confirmCardPayment(p2.id, null),
+    ]);
+
+    // BOTH confirms succeed — neither is rejected as a lost race.
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+
+    const after = await db.user.findUnique({
+      where: { id: userId },
+      select: { plan: true, planExpiresAt: true },
+    });
+    expect(after!.plan).toBe("PRO");
+
+    // DB truth: the applied term is the SUM (≈60 days), not a single term.
+    // Pre-fix this settled at ≈30 days — one paid term was silently lost.
+    const creditedDays = (after!.planExpiresAt!.getTime() - now) / DAY;
+    expect(creditedDays).toBeGreaterThanOrEqual(59.5);
+    expect(creditedDays).toBeLessThanOrEqual(60.5);
+
+    // Both payments landed in the terminal confirmed state exactly once.
+    const confirmedCount = await db.cardPayment.count({
+      where: { userId, status: "confirmed" },
+    });
+    expect(confirmedCount).toBe(2);
+  });
 });

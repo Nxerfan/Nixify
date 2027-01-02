@@ -288,16 +288,24 @@ describe("production deployment safety", () => {
       expect(instrLines, `DEPLOY.md prose must not instruct 'db push' against production — found: ${JSON.stringify(instrLines)}`).toEqual([]);
     });
 
-    it("does NOT claim Vercel Cron jobs exist (vercel.json is empty)", () => {
-      expect(deploy).toMatch(/Vercel Cron is not used/i);
-      // The doc may mention vercel.json + the fact that cron is NOT in it, but
-      // must not claim vercel.json configures cron jobs.
-      const cronClaimLines = deploy
-        .split("\n")
-        .filter((l) => /vercel\.json/i.test(l))
-        .filter((l) => /cron/i.test(l))
-        .filter((l) => !/not used|empty|not.*cron|no.*cron|intentionally empty|is \{\}/i.test(l));
-      expect(cronClaimLines, `DEPLOY.md must not claim vercel.json has cron — found: ${JSON.stringify(cronClaimLines)}`).toEqual([]);
+    // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): the doc
+    // previously had to claim "Vercel Cron is not used" because imports
+    // process/purge ran ONLY via the manual admin cleanup route — staged
+    // import PII could sit forever with no in-repo scheduler. The import
+    // process+purge paths are now declared in vercel.json crons and the doc
+    // documents BOTH the Vercel Cron wiring and the self-host fallback.
+    it("documents the vercel.json import crons + the self-host external-cron fallback", () => {
+      // The scheduled-jobs row must mention the Vercel Cron wiring for imports.
+      const scheduledRow = deploy.split("\n").find((l) => l.includes("Scheduled jobs"));
+      expect(scheduledRow, "DEPLOY.md must have a Scheduled jobs row").toBeTruthy();
+      expect(scheduledRow!).toMatch(/Vercel Cron/i);
+      expect(scheduledRow!).toMatch(/\/api\/internal\/imports\/process/);
+      expect(scheduledRow!).toMatch(/\/api\/internal\/imports\/purge/);
+      // The self-host story stays truthful: external cron is still the
+      // fallback for non-Vercel deployments, and the cron routes authenticate
+      // with CRON_SECRET either way.
+      expect(scheduledRow!).toMatch(/External cron service|self-host/i);
+      expect(scheduledRow!).toMatch(/CRON_SECRET/);
     });
 
     it("uses the canonical production origin https://nixify.ir in examples", () => {
@@ -343,13 +351,26 @@ describe("production deployment safety", () => {
       // override, so pinning it to `npm run build` guarantees the package.json
       // `build` script (migrate-production.mjs → next build) executes on
       // every Vercel deployment.
-      const vj = JSON.parse(read("vercel.json"));
-      expect(vj).toEqual({ buildCommand: "npm run build" });
+      // RE-AUDIT ROUND-2: buildCommand stays pinned; crons were added (see the
+      // dedicated crons test) — the build pin itself is unchanged.
+      const vj = JSON.parse(read("vercel.json")) as Record<string, unknown>;
+      expect(vj.buildCommand).toBe("npm run build");
     });
 
-    it("contains NO cron configuration (external cron is used instead)", () => {
+    // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): crons
+    // are now REQUIRED in-repo (imports process/purge) — staged import rows
+    // previously had no scheduler outside a manual admin route.
+    it("declares the import process/purge crons (and nothing else)", () => {
       const vj = JSON.parse(read("vercel.json")) as Record<string, unknown>;
-      expect(vj).not.toHaveProperty("crons");
+      expect(Object.keys(vj).sort()).toEqual(["buildCommand", "crons"]);
+      const crons = vj.crons as Array<{ path: string; schedule: string }>;
+      expect(crons).toHaveLength(2);
+      const paths = crons.map((c) => c.path).sort();
+      expect(paths).toEqual(["/api/internal/imports/process", "/api/internal/imports/purge"]);
+      // process runs frequently (queue drain), purge daily.
+      for (const c of crons) {
+        expect(c.schedule).toMatch(/^\S+ \S+ \S+ \S+ \S+$/); // 5-field cron
+      }
     });
   });
 

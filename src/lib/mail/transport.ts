@@ -190,6 +190,23 @@ export class SmtpMailTransport implements MailTransport, MailSender {
       .filter((r) => r.recipient !== "");
     return { messageId: info.messageId, accepted, rejected };
   }
+
+  /**
+   * Re-audit M5b — release the underlying (pooled) nodemailer transporter.
+   * Evicted transports are closed so a config-rotation replacement does not
+   * leak open SMTP sockets. Fire-and-forget with a guarded catch — a close
+   * failure must never break the send path.
+   */
+  close(): void {
+    try {
+      const closed = (this.transporter as unknown as { close?: () => unknown }).close?.();
+      if (closed && typeof (closed as Promise<void>).catch === "function") {
+        (closed as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // Best-effort teardown only.
+    }
+  }
 }
 
 /**
@@ -244,8 +261,55 @@ export const GmailSmtpTransport = SmtpMailTransport;
  * call time". Now the cache key includes the selector VALUE: same selector
  * → cached instance reused (pooling preserved); changed selector → the new
  * transport is built and cached. No test hook required for correctness.
+ *
+ * Re-audit M5b — BOUNDED LRU: the cache used to be an UNBOUNDED Map, so
+ * every config-rotation fingerprint (SMTP_PASS/DKIM key rotated repeatedly)
+ * accumulated one pooled transporter per distinct key for the life of the
+ * process — open sockets and TLS sessions leaked forever, and evicted-free
+ * entries also never got closed. The cache is now a bounded LRU (max
+ * TRANSPORT_CACHE_MAX_ENTRIES): a cache HIT refreshes recency (Map insertion
+ * order), an OVERFLOW evicts the LEAST-recently-used entry and CLOSES its
+ * transporter (duck-typed — ConsoleMailTransport has no close()).
  */
+const TRANSPORT_CACHE_MAX_ENTRIES = 16;
 const transportCache = new Map<string, MailTransport>();
+
+/** Refresh recency for an existing entry (Map iteration order = LRU order). */
+function touchTransportCacheEntry(key: string): void {
+  const entry = transportCache.get(key);
+  if (entry !== undefined) {
+    transportCache.delete(key);
+    transportCache.set(key, entry);
+  }
+}
+
+/** Duck-typed best-effort close for evicted transports. */
+function closeTransportQuietly(transport: MailTransport): void {
+  try {
+    const closer = (transport as { close?: unknown }).close;
+    if (typeof closer === "function") {
+      (closer as () => unknown).call(transport);
+    }
+  } catch {
+    // Never let cache bookkeeping break the send path.
+  }
+}
+
+/** Evict least-recently-used entries (closing them) until within the bound. */
+function evictTransportCacheOverflow(): void {
+  while (transportCache.size > TRANSPORT_CACHE_MAX_ENTRIES) {
+    const oldestKey = transportCache.keys().next().value as string | undefined;
+    if (oldestKey === undefined) break;
+    const evicted = transportCache.get(oldestKey);
+    transportCache.delete(oldestKey);
+    if (evicted) closeTransportQuietly(evicted);
+  }
+}
+
+/** TEST-ONLY introspection: the number of live cached transports. */
+export function __getMailTransportCacheSizeForTests(): number {
+  return transportCache.size;
+}
 
 /**
  * Valid MAIL_TRANSPORT values. Anything else fails closed.
@@ -313,7 +377,12 @@ export function createMailTransportForService(service: EmailService): MailTransp
       ? `${service}|${choice}`
       : `${service}|${choice}|${smtpConfigFingerprint(service)}`;
   const cached = transportCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached !== undefined) {
+    // LRU touch — a hit refreshes recency so a hot transport is never the
+    // one evicted.
+    touchTransportCacheEntry(cacheKey);
+    return cached;
+  }
 
   let transport: MailTransport;
   if (choice === "console") {
@@ -331,6 +400,8 @@ export function createMailTransportForService(service: EmailService): MailTransp
   }
 
   transportCache.set(cacheKey, transport);
+  // Re-audit M5b — enforce the bound and close whatever fell out.
+  evictTransportCacheOverflow();
   return transport;
 }
 

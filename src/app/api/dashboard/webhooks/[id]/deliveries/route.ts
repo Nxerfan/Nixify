@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { db } from "@/lib/db";
 
@@ -30,12 +30,9 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Webhooks are not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhooks are not available on your current account.");
   }
 
   const { id: idStr } = await params;

@@ -31,6 +31,9 @@ vi.mock("@/lib/contacts", () => ({
   ContactValidationError: class ContactValidationError extends Error {
     constructor(msg: string) { super(msg); this.name = "ContactValidationError"; }
   },
+  ContactConflictError: class ContactConflictError extends Error {
+    constructor() { super("Contact was modified concurrently."); this.name = "ContactConflictError"; }
+  },
   CONTACT_SOURCES: { API: "api", DASHBOARD: "dashboard", OTP_VERIFIED: "otp_verified", IMPORT: "import" },
   MAX_NAME_LENGTH: 200,
   isValidEmail: vi.fn(() => true),
@@ -44,6 +47,7 @@ vi.mock("@/lib/auth/session", () => ({
 
 // Mock the entitlement engine
 vi.mock("@/lib/entitlements/engine", () => ({
+  getUserPlan: vi.fn(),
   canAccess: vi.fn(),
   peekUsage: vi.fn(),
   checkUsage: vi.fn(),
@@ -58,7 +62,7 @@ import { GET as listGET, POST as listPOST } from "@/app/api/dashboard/contacts/r
 import { GET as detailGET, PATCH as detailPATCH, DELETE as detailDELETE } from "@/app/api/dashboard/contacts/[id]/route";
 
 const { getAuthenticatedUser } = await import("@/lib/auth/session");
-const { canAccess } = await import("@/lib/entitlements/engine");
+const { canAccess, getUserPlan } = await import("@/lib/entitlements/engine");
 const {
   upsertContact, listContacts, getContactById, updateContact, deleteContact, getContactTimeline,
 } = await import("@/lib/contacts");
@@ -84,6 +88,10 @@ function mockParams(id: string) {
 describe("Dashboard Contacts API", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Retained-resource read-only layer: mutation gates resolve the plan via
+    // getUserPlan first. Default to a paid plan so non-retention tests keep
+    // exercising the same canAccess denial path as before.
+    vi.mocked(getUserPlan).mockResolvedValue("PRO");
   });
 
   afterEach(() => {
@@ -106,13 +114,27 @@ describe("Dashboard Contacts API", () => {
 
   // ---- Entitlement ----
 
-  it("no CONTACTS entitlement → 403", async () => {
+  // CORRECTION (retained-resource read-only layer): the old expectation here
+  // encoded the defect — a downgraded (FREE) account got 403 on the GET list
+  // of its OWN retained contacts. The required contract: reads keep working
+  // after downgrade; only mutations are denied (see the write test below).
+  it("downgraded (FREE) user CAN list contacts — reads keep working", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(listContacts).mockResolvedValue({ contacts: [], total: 0, page: 1, pageSize: 20 });
     const res = await listGET(mockReq("/api/dashboard/contacts"));
+    expect(res.status).toBe(200);
+  });
+
+  it("downgraded (FREE) user CANNOT create a contact → 403 retained read-only", async () => {
+    vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    const res = await listPOST(mockReq("/api/dashboard/contacts", { method: "POST", body: { email: "a@b.com" } }));
     expect(res.status).toBe(403);
     const data = await res.json();
     expect(data.error.code).toBe("feature_not_available");
+    expect(data.error.message).toMatch(/retained but read-only/i);
+    expect(upsertContact).not.toHaveBeenCalled();
   });
 
   // ---- GET list ----

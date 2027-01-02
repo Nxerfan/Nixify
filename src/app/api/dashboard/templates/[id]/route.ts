@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   getTemplate,
@@ -13,13 +13,6 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-function denyTemplateAccess() {
-  return NextResponse.json(
-    { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
-    { status: 403 },
-  );
-}
 
 function requireAuth() {
   return NextResponse.json(
@@ -69,8 +62,8 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Transactional templates", "Transactional templates are not available on your current account.");
 
   return NextResponse.json({
     id: detail.id,
@@ -150,8 +143,8 @@ export async function PATCH(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS, "write");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Transactional templates", "Transactional templates are not available on your current account.");
 
   try {
     const result = await updateTemplate(user.id, id, body);
@@ -222,8 +215,8 @@ export async function DELETE(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS, "write");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Transactional templates", "Transactional templates are not available on your current account.");
 
   const deleted = await deleteTemplate(user.id, id);
   if (!deleted) {

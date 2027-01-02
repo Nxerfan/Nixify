@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   getContactById,
@@ -10,6 +10,7 @@ import {
   getContactTimeline,
   MAX_NAME_LENGTH,
   ContactValidationError,
+  ContactConflictError,
 } from "@/lib/contacts";
 
 export const runtime = "nodejs";
@@ -58,12 +59,9 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contacts", "Contacts is not available on your current account.");
   }
 
   const { events } = await getContactTimeline(user.id, id, { limit: 20 });
@@ -143,12 +141,9 @@ export async function PATCH(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contacts", "Contacts is not available on your current account.");
   }
 
   try {
@@ -179,6 +174,16 @@ export async function PATCH(
       return NextResponse.json(
         { error: { code: "validation_failed", message: e.message } },
         { status: 400 },
+      );
+    }
+    if (e instanceof ContactConflictError) {
+      // CORRECTION (audit item 5 — lost-update guard): a concurrent PATCH won
+      // between this request's read and its CAS write. Truthful 409 — the
+      // client re-reads and retries; the alternative (pre-fix) silently
+      // clobbered the concurrent write.
+      return NextResponse.json(
+        { error: { code: "conflict", message: "Contact was modified concurrently. Re-read and retry." } },
+        { status: 409 },
       );
     }
     return NextResponse.json(
@@ -224,12 +229,9 @@ export async function DELETE(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contacts", "Contacts is not available on your current account.");
   }
 
   const deleted = await deleteContact(user.id, id);

@@ -21,26 +21,44 @@ export async function GET() {
     return apiError(ERROR_CODES.UNAUTHORIZED, "Admin login required.", 401);
   }
   await expireStalePayments();
-  const payments = await db.cardPayment.findMany({
-    orderBy: [{ createdAt: "desc" }],
-    take: 200,
-    select: {
-      id: true, userId: true, plan: true, interval: true,
-      totalAmountMinor: true, status: true, expiresAt: true,
-      matchedAt: true, smsReference: true, confirmedAt: true,
-      rejectedAt: true, confirmedByAdminId: true, rejectedByAdminId: true,
-      createdAt: true,
-    },
-  });
+  // CORRECTION (audit — review queue cut before sort): the old query took the
+  // newest 200 rows by createdAt and sorted review-first IN MEMORY afterwards,
+  // so once ≥200 terminal (confirmed/rejected/expired) rows existed, an older
+  // matched payment was TRUNCATED OUT of the window before the sort could
+  // promote it — the review queue silently lost exactly the rows an admin
+  // must act on. Review-first ordering now happens IN THE DATABASE: each
+  // review class is fetched (bounded) independently and merged, so matched
+  // rows are surfaced no matter how many terminal rows were created after.
+  const reviewSelect = {
+    id: true, userId: true, plan: true, interval: true,
+    totalAmountMinor: true, status: true, expiresAt: true,
+    matchedAt: true, smsReference: true, confirmedAt: true,
+    rejectedAt: true, confirmedByAdminId: true, rejectedByAdminId: true,
+    createdAt: true,
+  } as const;
+  const [matched, pending, terminal] = await Promise.all([
+    db.cardPayment.findMany({
+      where: { status: "matched" },
+      orderBy: [{ matchedAt: "desc" }],
+      take: 200,
+      select: reviewSelect,
+    }),
+    db.cardPayment.findMany({
+      where: { status: "pending" },
+      orderBy: [{ createdAt: "desc" }],
+      take: 200,
+      select: reviewSelect,
+    }),
+    db.cardPayment.findMany({
+      where: { status: { notIn: ["matched", "pending"] } },
+      orderBy: [{ createdAt: "desc" }],
+      take: 200,
+      select: reviewSelect,
+    }),
+  ]);
   // Review-first ordering: matched (awaiting review) first, then pending,
-  // then terminal rows — newest within each group. A plain status sort puts
-  // "matched" third alphabetically, which buries the review queue.
-  const reviewOrder: Record<string, number> = { matched: 0, pending: 1 };
-  payments.sort(
-    (a, b) =>
-      (reviewOrder[a.status] ?? 2) - (reviewOrder[b.status] ?? 2) ||
-      (b.matchedAt?.getTime() ?? b.createdAt.getTime()) -
-        (a.matchedAt?.getTime() ?? a.createdAt.getTime()),
-  );
+  // then terminal rows — newest within each group. (The DB now guarantees
+  // this ordering; the merge below is deterministic concatenation.)
+  const payments = [...matched, ...pending, ...terminal];
   return apiOk({ payments });
 }

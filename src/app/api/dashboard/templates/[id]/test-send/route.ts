@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   sendTransactionalEmail,
@@ -86,12 +86,9 @@ export async function POST(
   // when a delivery is attempted) moved BELOW the tenant-scoped template
   // lookup — a foreign/unknown id must answer the uniform 404
   // template_not_found before any entitlement signal (403).
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Transactional messaging is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Transactional templates", "Transactional messaging is not available on your current account.");
   }
 
   // Build the send request. Dashboard test-send does NOT require an Idempotency-Key

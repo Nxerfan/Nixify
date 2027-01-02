@@ -6,6 +6,7 @@ import { createTemplate } from "@/lib/transactional-templates";
 import { upsertContact, normalizeEmail } from "@/lib/contacts";
 import {
   sendTransactionalEmail,
+  getEmailProviderForService,
   MessagingValidationError,
   MessagingQuotaError,
   IdempotencyConflictError,
@@ -267,7 +268,13 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
         failedAt: null,
         lastError: null,
         lockedAt: new Date(),
-        lockedBy: "test-worker-retry",
+        // CORRECTION (test harness): must match the lockedBy on the row
+        // SNAPSHOT this test passes to the processor (queuedJob.lockedBy =
+        // "test-worker"). Production claimJobs re-reads the row so its
+        // lockedBy is always fresh; the harness must not invent a new one or
+        // completeJob's (status=processing, lockedBy) CAS matches 0 rows and
+        // the job would stay processing forever.
+        lockedBy: "test-worker",
       },
     });
   }
@@ -538,7 +545,7 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     expect(fresh!.status).toBe("completed");
   });
 
-  it("automation enabled + compatible template → sendTransactionalEmail called once with correct variables (email only, no name)", async () => {
+  it("automation enabled + compatible template → sendTransactionalEmail called once with correct variables (email + empty name for a nameless contact)", async () => {
     const tmpl = await createCompatibleTemplate({
       slug: "compat-email-only",
       subject: "Welcome {{email}}",
@@ -566,7 +573,15 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     expect(call.userId).toBe(userA);
     expect(call.to).toBe(email);
     expect(call.templateSlug).toBe(tmpl.slug);
-    expect(call.variables).toEqual({ email }); // only email — Contact has no name
+    // CORRECTION (Re-audit A8b — value-based compatibility): the old
+    // assertion `toEqual({ email })` pinned the DEFECT — the processor
+    // omitted `name` for a nameless contact (variable-LIST-based
+    // compatibility), so a {{name}} template permanently failed nameless
+    // contacts with missing_template_variables. Compatibility is now
+    // VALUE-based: `name` is ALWAYS provided (empty string when the contact
+    // has none) and the renderer's key-presence check renders it as an empty
+    // value instead of failing.
+    expect(call.variables).toEqual({ email, name: "" });
     expect(call.source).toBe("api_v1");
     expect(call.environment).toBe("production");
     // H9 contract: per-CONTACT idempotency key (one welcome per contact),
@@ -1205,6 +1220,184 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     expect(fresh!.lastError).toContain("quota_exhausted");
     expect(fresh!.lastError).toContain("quota_exhausted");
     expect(fresh!.failedAt).toBeNull();
+  });
+
+  // ---- Re-audit A8a — END-TO-END: quota-rejected welcome genuinely re-sends -
+
+  it("A8a END-TO-END (real messaging pipeline): welcome rejected for quota → later retry re-claims the rejected row and the welcome SENDS (no permanent loss)", async () => {
+    // FAIL-OLD: the old re-claim SQL re-claimed only status='failed' rows, and
+    // replays carried no errorCode — a quota-rejected welcome replayed its
+    // rejection forever and the processor misfiled it as provider_error →
+    // failJob permanently. The welcome was lost even after quota recovered.
+    const tmpl = await createCompatibleTemplate({
+      slug: "a8a-quota-e2e-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+    const email = "a8a-quota-e2e@example.com";
+    await subscribeContact(userA, email);
+
+    // Swap in the REAL messaging pipeline (this file normally mocks it) with
+    // a provider that accepts every send.
+    const realMessaging = await vi.importActual<typeof import("@/lib/messaging")>("@/lib/messaging");
+    const e2eProvider = {
+      name: "e2e-fake",
+      capabilities: { providerMessageId: true, customHeaders: true, deliveryWebhooks: false, bounceEvents: false, complaintEvents: false },
+      send: async () => ({
+        provider: "e2e-fake",
+        messageId: "e2e-a8a-1",
+        accepted: true,
+        responseClassification: "accepted" as const,
+      }),
+    };
+    vi.mocked(getEmailProviderForService).mockReturnValue(e2eProvider as never);
+    vi.mocked(sendTransactionalEmail).mockImplementation(
+      realMessaging.sendTransactionalEmail as never,
+    );
+
+    // Marketing-class sends fail closed without a configured postal address.
+    const postalBackup = process.env.MARKETING_POSTAL_ADDRESS;
+    process.env.MARKETING_POSTAL_ADDRESS = "Nixify Test HQ, 123 Test St, Tehran, Iran";
+    try {
+      const { FEATURE_KEYS } = await import("@/lib/entitlements/config");
+      const { FEATURE_LIMITS } = await import("@/lib/entitlements/config");
+      const quota = FEATURE_LIMITS[FEATURE_KEYS.MESSAGING_EMAILS].PRO.quota as number;
+      const now = new Date();
+      const periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      // Exhaust the MESSAGING_EMAILS quota for this billing period.
+      await db.usageTracking.upsert({
+        where: {
+          userId_featureKey_periodStart: { userId: userA, featureKey: FEATURE_KEYS.MESSAGING_EMAILS, periodStart },
+        },
+        create: {
+          userId: userA,
+          featureKey: FEATURE_KEYS.MESSAGING_EMAILS,
+          periodStart,
+          // periodEnd is NOT NULL in the schema (end of the billing month).
+          periodEnd: new Date(now.getFullYear(), now.getMonth() + 1, 1),
+          count: quota,
+        },
+        update: { count: quota },
+      });
+
+      const payload = buildPayload({ email });
+      const { queuedJob, row } = await makeProcessingJob(payload);
+
+      // Round 1: the real service marks the welcome row rejected/quota_exhausted
+      // and throws MessagingQuotaError → the processor retries the job.
+      await processOtpVerifiedJob(queuedJob);
+      const afterRound1 = await db.jobQueue.findUniqueOrThrow({ where: { id: row.id } });
+      expect(afterRound1.status).toBe("pending"); // retried — NOT failed
+      const welcomeKeyHash = realMessaging.hashIdempotencyKey(
+        `automation:welcome:contact:${(await db.contact.findFirstOrThrow({ where: { userId: userA, email } })).id}`,
+      );
+      const welcomeRow = await db.emailMessage.findFirstOrThrow({
+        where: { userId: userA, idempotencyKeyHash: welcomeKeyHash },
+      });
+      expect(welcomeRow.status).toBe("rejected"); // the quota gate was truthful
+      expect(welcomeRow.errorCode).toBe("quota_exhausted");
+
+      // Quota "resets" (the billing window rolls / plan upgraded).
+      await db.usageTracking.updateMany({
+        where: { userId: userA, featureKey: FEATURE_KEYS.MESSAGING_EMAILS },
+        data: { count: 0 },
+      });
+
+      // Round 2: the retried job re-processes — the real service RE-CLAIMS the
+      // rejected row (A8a) and the welcome GENUINELY sends.
+      await resetToProcessing(row.id);
+      await processOtpVerifiedJob(queuedJob);
+
+      const afterRound2 = await db.jobQueue.findUniqueOrThrow({ where: { id: row.id } });
+      expect(afterRound2.status).toBe("completed"); // the welcome was NOT lost
+
+      const finalRow = await db.emailMessage.findFirst({
+        where: { userId: userA, idempotencyKeyHash: welcomeKeyHash },
+      });
+      expect(finalRow).not.toBeNull();
+      expect(finalRow!.status).toBe("sent"); // genuinely delivered this time
+      expect(finalRow!.errorCode).toBeNull();
+
+      // No duplicate row: the SAME message identity was resumed.
+      expect(await db.emailMessage.count({
+        where: { userId: userA, idempotencyKeyHash: finalRow!.idempotencyKeyHash },
+      })).toBe(1);
+    } finally {
+      process.env.MARKETING_POSTAL_ADDRESS = postalBackup;
+      vi.mocked(sendTransactionalEmail).mockReset();
+      vi.mocked(getEmailProviderForService).mockClear();
+    }
+  });
+
+  // ---- Re-audit A8c — CAPPED STALE-PENDING WELCOME IS NOT A SILENT LOSS -----
+
+  it("A8c: a capped stale-pending row replayed as `pending` does NOT complete the job (truthful failure, no silent welcome loss)", async () => {
+    // FAIL-OLD: the old processor treated ANY replay+pending outcome as
+    // completion — including the messaging layer's CAP-REFUSAL replay (stale
+    // pending row, attempts exhausted, adoption CAS refused). The job
+    // "completed" without a send and the welcome was lost forever.
+    const tmpl = await createCompatibleTemplate({
+      slug: "a8c-capped-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+    const email = "a8c-capped@example.com";
+    const contactId = await subscribeContact(userA, email);
+
+    const idem = await import("@/lib/messaging/idempotency");
+    const { PENDING_TAKEOVER_MS } = await import("@/lib/messaging/service");
+    const welcomeKey = `automation:welcome:contact:${contactId}`;
+    // A capped stale-pending welcome row (attempts exhausted — the adoption
+    // CAS refuses; the messaging layer replays the pending state).
+    await db.emailMessage.create({
+      data: {
+        userId: userA,
+        templateId: tmpl.id,
+        toEmail: email,
+        subject: "s",
+        status: "pending",
+        attempts: 5, // MAX_SEND_ATTEMPTS — adoption cap exhausted
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(welcomeKey),
+        requestFingerprint: idem.computeRequestFingerprint({
+          to: email,
+          templateSlug: tmpl.slug,
+          variables: { email },
+          environment: "production",
+          mailClass: "marketing",
+          source: "api_v1",
+        }),
+        updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60 * 1000), // stale
+      },
+    });
+
+    // The messaging layer (mocked at the boundary) returns the cap-refusal
+    // replay EXACTLY as the real one does: the SAME row identity, still
+    // pending, no send.
+    const cappedRow = await db.emailMessage.findFirstOrThrow({
+      where: { userId: userA, idempotencyKeyHash: idem.hashIdempotencyKey(welcomeKey) },
+    });
+    vi.mocked(sendTransactionalEmail).mockResolvedValue({
+      messageId: cappedRow.messageId,
+      status: "pending",
+      replay: true,
+      created: false,
+    });
+
+    const payload = buildPayload({ email });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+    await processOtpVerifiedJob(queuedJob);
+
+    const fresh = await db.jobQueue.findUniqueOrThrow({ where: { id: row.id } });
+    // Truthful outcome: the job FAILS (operator intervention), never pretends
+    // the welcome went out.
+    expect(fresh.status).toBe("failed");
+    expect(fresh.lastError).toContain("welcome_send_stalled");
+
+    // The capped row itself is untouched (still pending — operator domain).
+    const welcomeRow = await db.emailMessage.findFirstOrThrow({
+      where: { userId: userA, idempotencyKeyHash: idem.hashIdempotencyKey(welcomeKey) },
+    });
+    expect(welcomeRow.status).toBe("pending");
   });
 
   // ---- Error classification --------------------------------------------

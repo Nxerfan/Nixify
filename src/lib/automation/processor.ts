@@ -40,6 +40,7 @@ import {
   safeErrorForPersistence,
   type QueuedJob,
 } from "./queue";
+import { PENDING_TAKEOVER_MS } from "@/lib/messaging/service";
 
 // ---- OtpVerified payload ---------------------------------------------------
 
@@ -221,12 +222,19 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // user-provided key space.
     const idempotencyKey = welcomeDedupeKey;
 
-    // Build the built-in variables. email is always provided. name only if
-    // the Contact has a non-empty name.
-    const variables: Record<string, unknown> = { email };
-    if (contactResult.contact.name && contactResult.contact.name.trim() !== "") {
-      variables.name = contactResult.contact.name;
-    }
+    // Build the built-in variables. Re-audit A8b — VALUE-BASED COMPATIBILITY:
+    // `name` is ALWAYS provided. The old code omitted `name` for a nameless
+    // contact (variable-LIST-based compatibility), so a {{name}} template
+    // permanently failed every nameless contact with
+    // missing_template_variables even though the renderer's missing check is
+    // KEY-presence-based — an empty string satisfies {{name}} (renders as an
+    // empty value). A genuinely absent variable with no default still fails
+    // (unchanged); templates requiring non-built-in variables are refused
+    // earlier by the automation compatibility gate (automation_incompatible).
+    const variables: Record<string, unknown> = {
+      email,
+      name: contactResult.contact.name ?? "",
+    };
 
     // The welcome automation is MARKETING-class lifecycle mail:
     //   - suppressed for EVERY active suppression reason (unsubscribe
@@ -296,7 +304,36 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
       sendResult.status === "sent" ||
       (sendResult.replay && sendResult.status === "pending")
     ) {
-      await completeJob(job.jobId, job.lockedBy);
+      // Re-audit A8c — a `replay && pending` outcome is only a safe completion
+      // when the pending row is FRESH (an in-flight attempt owns it). The
+      // messaging layer returns replay/pending ALSO when it tried to ADOPT a
+      // stale pending row and the adoption CAS refused it (attempts cap
+      // exhausted, MAX_SEND_ATTEMPTS) — the old code completed the job there,
+      // so a capped stale-pending welcome was silently lost forever: the job
+      // "completed" without a send and nothing ever resumed the row. Re-read
+      // the row: a STALE pending row (no live sender refreshed it within the
+      // takeover window) means the send cannot proceed — fail the job
+      // truthfully (operator intervention, mirroring the messaging layer's
+      // "cap refusal replays pending state" contract) instead of claiming
+      // success. A FRESH pending row still completes (genuine in-flight).
+      const replayedRow = await db.emailMessage.findFirst({
+        where: { userId, messageId: sendResult.messageId },
+        select: { status: true, updatedAt: true },
+      });
+      const stalePendingReplay =
+        sendResult.replay &&
+        sendResult.status === "pending" &&
+        replayedRow?.status === "pending" &&
+        Date.now() - replayedRow.updatedAt.getTime() > PENDING_TAKEOVER_MS;
+      if (!stalePendingReplay) {
+        await completeJob(job.jobId, job.lockedBy);
+        return;
+      }
+      await failJob(
+        job.jobId,
+        "welcome_send_stalled [stale pending claim cannot be adopted: send attempts exhausted — operator intervention required]",
+        job.lockedBy,
+      );
       return;
     }
 

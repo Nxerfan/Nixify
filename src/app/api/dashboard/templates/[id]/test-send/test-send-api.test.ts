@@ -51,6 +51,7 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 
 vi.mock("@/lib/entitlements/engine", () => ({
+  getUserPlan: vi.fn(),
   canAccess: vi.fn(),
   peekUsage: vi.fn(),
   checkUsage: vi.fn(),
@@ -78,7 +79,7 @@ vi.mock("@/lib/db", () => ({
 import { POST } from "@/app/api/dashboard/templates/[id]/test-send/route";
 
 const { getAuthenticatedUser } = await import("@/lib/auth/session");
-const { canAccess, checkUsage } = await import("@/lib/entitlements/engine");
+const { canAccess, checkUsage, getUserPlan } = await import("@/lib/entitlements/engine");
 const { FEATURE_KEYS } = await import("@/lib/entitlements/config");
 const { db } = await import("@/lib/db");
 const {
@@ -115,6 +116,9 @@ function fakeTemplateRow(id = 1, slug = "welcome") {
 /** Set up the "everything passes" default mocks. */
 function setupHappyPath() {
   vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(55));
+  // Retained-resource read-only layer: the test-send write gate resolves the
+  // plan via getUserPlan before consulting canAccess.
+  vi.mocked(getUserPlan).mockResolvedValue("PRO");
   vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
   vi.mocked(db.transactionalTemplate.findFirst).mockResolvedValue(fakeTemplateRow(7, "welcome") as any);
   vi.mocked(sendTransactionalEmail).mockResolvedValue({

@@ -34,6 +34,9 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 
 vi.mock("@/lib/entitlements/engine", () => ({
+  // Retained-resource read-only layer: mutation gates resolve the plan via
+  // getUserPlan first (default paid plan → canAccess decides, as before).
+  getUserPlan: vi.fn(async () => "PRO"),
   canAccess: vi.fn(async () => ({ allowed: true })),
 }));
 

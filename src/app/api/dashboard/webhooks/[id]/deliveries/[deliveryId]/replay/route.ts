@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { scheduleReplayDelivery, resolveOwnedDelivery } from "@/lib/dx/webhooks";
 
@@ -66,12 +66,9 @@ export async function POST(
       );
     }
 
-    const access = await canAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+    const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "write");
     if (!access.allowed) {
-      return NextResponse.json(
-        { error: { code: "feature_not_available", message: "Webhooks are not available on your current account." } },
-        { status: 403 },
-      );
+      return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhooks are not available on your current account.");
     }
 
     // scheduleReplayDelivery re-verifies ownership + the L4 parent binding

@@ -108,6 +108,25 @@ export async function checkRateLimit(
   return { allowed, count: existing.count, limit, retryAfterSeconds: Math.max(retryAfterSeconds, 1) };
 }
 
+/**
+ * Re-audit OTP-L2 — ROLLBACK API. Give one consumed slot back to a bucket.
+ *
+ * A single atomic decrement guarded on the CURRENT window (windowStart >=
+ * cutoff): a bucket from an EXPIRED window has nothing to refund (the next
+ * consume resets it to 1 anyway), and GREATEST(count-1, 0) can never drive
+ * the count negative or fabricate capacity. Returns true when a live bucket
+ * was decremented.
+ */
+export async function releaseRateLimit(key: string, windowMs: number): Promise<boolean> {
+  const cutoff = new Date(Date.now() - windowMs);
+  const released = await db.$executeRaw`
+    UPDATE "RateLimitBucket"
+    SET "count" = GREATEST("count" - 1, 0)
+    WHERE "key" = ${key} AND "windowStart" >= ${cutoff}
+  `;
+  return released > 0;
+}
+
 // ---- Named helpers for the OTP flow (§8.6) -------------------------------
 
 function envIntLimit(name: string, fallback: number): number {
@@ -135,26 +154,109 @@ export const RATE_LIMITS = {
   OTP_GLOBAL_PER_DAY: envIntLimit("OTP_GLOBAL_DAILY_LIMIT", 20_000),
 } as const;
 
-/** OTP send: 3/min and 10/hour per email + the platform-wide volume ceiling. Returns the first failing limit. */
-export async function enforceOtpSendLimits(email: string): Promise<RateLimitResult> {
-  const perMin = await rateLimit(`otp_send_min:${email}`, RATE_LIMITS.OTP_SEND_PER_MIN, 60_000);
+/** OTP send: 3/min and 10/hour per email+purpose + the platform-wide volume ceiling. Returns the first failing limit. */
+export async function enforceOtpSendLimits(email: string, purpose: string = "default"): Promise<RateLimitResult> {
+  const keys = otpSendLimitKeys(email, purpose);
+  const windows = OTP_SEND_LIMIT_WINDOWS;
+  // Re-audit OTP-L2 — consumed-slot tracking for the rollback contract: a
+  // denial at a LATER gate (hour/global) must not leave the EARLIER consumed
+  // buckets charged (the request was refused — unfair consumption). The
+  // denying bucket itself keeps its count: the attempt genuinely hit it.
+  const consumed: Array<{ key: string; windowMs: number }> = [];
+
+  const perMin = await rateLimit(keys.min, RATE_LIMITS.OTP_SEND_PER_MIN, windows.min);
   if (!perMin.allowed) return perMin;
-  const perHour = await rateLimit(`otp_send_hour:${email}`, RATE_LIMITS.OTP_SEND_PER_HOUR, 3_600_000);
-  if (!perHour.allowed) return perHour;
+  consumed.push({ key: keys.min, windowMs: windows.min });
+
+  const perHour = await rateLimit(keys.hour, RATE_LIMITS.OTP_SEND_PER_HOUR, windows.hour);
+  if (!perHour.allowed) {
+    await releaseConsumedOtpBuckets(consumed);
+    return perHour;
+  }
+  consumed.push({ key: keys.hour, windowMs: windows.hour });
+
   // Re-audit OTP-B1 — system-level buckets (single platform-wide keys).
   // Fail-closed for free: rateLimit throws on DB failure, callers surface 5xx.
   const globalHour = await rateLimit(
-    "otp_send_global_hour",
+    keys.globalHour,
     RATE_LIMITS.OTP_GLOBAL_PER_HOUR,
-    3_600_000,
+    windows.globalHour,
   );
-  if (!globalHour.allowed) return globalHour;
+  if (!globalHour.allowed) {
+    await releaseConsumedOtpBuckets(consumed);
+    return globalHour;
+  }
+  consumed.push({ key: keys.globalHour, windowMs: windows.globalHour });
+
   const globalDay = await rateLimit(
-    "otp_send_global_day",
+    keys.globalDay,
     RATE_LIMITS.OTP_GLOBAL_PER_DAY,
-    86_400_000,
+    windows.globalDay,
   );
+  if (!globalDay.allowed) {
+    await releaseConsumedOtpBuckets(consumed);
+  }
   return globalDay;
+}
+
+/** Window sizes for the OTP-send buckets (kept in one place for rollback). */
+const OTP_SEND_LIMIT_WINDOWS = {
+  min: 60_000,
+  hour: 3_600_000,
+  globalHour: 3_600_000,
+  globalDay: 86_400_000,
+} as const;
+
+/**
+ * Re-audit OTP-L2 — the OTP-send bucket keys, including PURPOSE in the
+ * per-email keys (purpose fairness: 3 signup sends/min and 3 login sends/min
+ * are independent budgets — one flow's burst can no longer starve another).
+ * The global platform-ceiling keys stay un-purposed: they are a platform
+ * budget, and per-purpose globals would silently multiply the ceiling.
+ * Callers that have no purpose context share the stable "default" bucket.
+ */
+export function otpSendLimitKeys(email: string, purpose: string): {
+  min: string;
+  hour: string;
+  globalHour: string;
+  globalDay: string;
+} {
+  const p = purpose && purpose.trim().length > 0 ? purpose.trim().toLowerCase() : "default";
+  return {
+    min: `otp_send_min:${p}:${email}`,
+    hour: `otp_send_hour:${p}:${email}`,
+    globalHour: "otp_send_global_hour",
+    globalDay: "otp_send_global_day",
+  };
+}
+
+/** Best-effort rollback of earlier-consumed buckets (releaseRateLimit is atomic and GREATEST-guarded). */
+async function releaseConsumedOtpBuckets(consumed: Array<{ key: string; windowMs: number }>): Promise<void> {
+  for (const { key, windowMs } of consumed) {
+    try {
+      await releaseRateLimit(key, windowMs);
+    } catch {
+      // Rollback is fairness bookkeeping, never a new failure mode.
+    }
+  }
+}
+
+/**
+ * Re-audit OTP-L2 — refund ALL four buckets a full enforceOtpSendLimits()
+ * pass consumed. Wired into src/app/api/v1/otp/send/route.ts so a LATER-STAGE
+ * denial (the entitlements quota/rate gate inside issueOtp — a pure
+ * commercial gate, not real send work) gives the earlier-consumed buckets
+ * back. GREATEST-guarded decrements on live windows only, so over-release is
+ * impossible and an expired-window bucket is a no-op.
+ */
+export async function releaseOtpSendLimits(email: string, purpose: string = "default"): Promise<void> {
+  const keys = otpSendLimitKeys(email, purpose);
+  await releaseConsumedOtpBuckets([
+    { key: keys.min, windowMs: OTP_SEND_LIMIT_WINDOWS.min },
+    { key: keys.hour, windowMs: OTP_SEND_LIMIT_WINDOWS.hour },
+    { key: keys.globalHour, windowMs: OTP_SEND_LIMIT_WINDOWS.globalHour },
+    { key: keys.globalDay, windowMs: OTP_SEND_LIMIT_WINDOWS.globalDay },
+  ]);
 }
 
 /** OTP verify: 5/min per email. */

@@ -103,6 +103,58 @@ function assertNoUnknownFlags(command, args) {
   return true;
 }
 
+/**
+ * RE-AUDIT round 2 — SURPLUS POSITIONAL GUARD. assertNoUnknownFlags only
+ * checked `--flags`; extra POSITIONAL arguments (`send-otp a@b.com junk`)
+ * were silently ignored — the user believed a send/verify happened with the
+ * arguments they typed. Count the non-flag positionals left after removing
+ * flags AND their consumed values; anything beyond `max` is a hard error.
+ * Flags that consume a value are declared per command (the same names
+ * COMMAND_FLAGS already allows).
+ */
+const FLAG_CONSUMES_VALUE = new Set([
+  "--purpose",
+  "--idempotency-key",
+  "--var",
+  "--key",
+]);
+
+function countPositionals(args) {
+  let n = 0;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith("--")) {
+      // `--flag=value` consumes only itself; `--flag value` consumes both.
+      if (!a.includes("=") && FLAG_CONSUMES_VALUE.has(a.split("=")[0])) i++;
+      continue;
+    }
+    n++;
+  }
+  return n;
+}
+
+function assertNoSurplusPositionals(command, args, max, usage) {
+  const n = countPositionals(args);
+  if (n > max) {
+    const surplus = [];
+    let seen = 0;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a.startsWith("--")) {
+        if (!a.includes("=") && FLAG_CONSUMES_VALUE.has(a.split("=")[0])) i++;
+        continue;
+      }
+      seen++;
+      if (seen > max) surplus.push(a);
+    }
+    process.stderr.write(
+      `Error: ${command} takes at most ${max} positional argument${max === 1 ? "" : "s"} — got ${n}${surplus.length ? ` (unexpected: ${surplus.join(", ")})` : ""}.\n${usage}\n`,
+    );
+    return false;
+  }
+  return true;
+}
+
 // NOTE: config paths are computed lazily via `getConfigDir()` / `getConfigFile()`
 // so tests can point HOME at a temp dir between tests. They honor
 // `process.env.HOME` at call-time, not at module-load time.
@@ -479,18 +531,59 @@ function cmdLogin(args) {
   return persistLogin(apiKey);
 }
 
-/** Shared login persistence: save the key, report, return the exit code. */
-function persistLogin(apiKey) {
-  const existing = loadConfig() || {};
+/**
+ * RE-AUDIT round 2 — LOGIN VERIFIES THE KEY. The pre-fix persistLogin saved
+ * whatever string it was handed WITHOUT any API call, so a typo'd/revoked key
+ * looked "Logged in" and every later command failed with a confusing 401 far
+ * from the mistake. Verification is a cheap authenticated GET (paginated
+ * contacts list, limit 1 — read scope, zero side effects, works for both
+ * full and read_only keys); only a verified key is persisted.
+ */
+async function verifyApiKeyWithServer(apiKey, baseUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    saveConfig({ apiKey, baseUrl: existing.baseUrl || DEFAULT_BASE_URL });
+    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/api/v1/contacts?limit=1`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+    if (res.status === 200 || res.status === 201) return { ok: true };
+    if (res.status === 401) return { ok: false, error: "The API key was rejected by the server (401 unauthorized)." };
+    if (res.status === 403) return { ok: false, error: "The API key is valid but lacks access (403 — revoked, wrong environment, or scope-denied)." };
+    return { ok: false, error: `Unexpected server response during login verification: HTTP ${res.status}.` };
+  } catch (e) {
+    if (e && (e.name === "AbortError" || /abort/i.test(String(e.message || "")))) {
+      return { ok: false, error: "Login verification timed out after 15s — check your network or the configured base URL." };
+    }
+    return { ok: false, error: `Could not reach the Nixify API to verify the key: ${e && e.message ? e.message : "network error"}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Shared login persistence: VERIFY, then save, report, return the exit code. */
+async function persistLogin(apiKey) {
+  const existing = loadConfig() || {};
+  const baseUrl = existing.baseUrl || DEFAULT_BASE_URL;
+  process.stderr.write("Verifying the API key with the server...\n");
+  const check = await verifyApiKeyWithServer(apiKey, baseUrl);
+  if (!check.ok) {
+    // The key was NOT saved — a failed login must not leave a broken key on
+    // disk masquerading as a working session.
+    process.stderr.write(`Error: ${check.error}\n`);
+    process.stderr.write("The key was NOT saved.\n");
+    return 1;
+  }
+  try {
+    saveConfig({ apiKey, baseUrl });
   } catch (e) {
     // deep-audit M-SC-6 — refused write (e.g. planted symlink): clear error,
     // nothing was written.
     process.stderr.write(`Error: ${e.message}\n`);
     return 1;
   }
-  process.stdout.write(`Logged in. API key saved to ${getConfigFile()}\n`);
+  process.stdout.write(`Logged in. API key verified and saved to ${getConfigFile()}\n`);
   process.stdout.write(`Try: nixify send-otp user@example.com\n`);
   return 0;
 }
@@ -557,6 +650,7 @@ async function cmdSendOtp(args) {
     return 1;
   }
   if (!assertNoUnknownFlags("send-otp", args)) return 1;
+  if (!assertNoSurplusPositionals("send-otp", args, 1, "Usage: nixify send-otp <email> [--purpose signup|login|reset] [--idempotency-key <key>]")) return 1;
   const purpose = parsePurposeArg(args) || "signup";
   if (!VALID_PURPOSES.includes(purpose)) {
     process.stderr.write(`Invalid purpose: ${purpose}. Must be one of: signup, login, reset.\n`);
@@ -583,6 +677,7 @@ async function cmdVerifyOtp(args) {
     return 1;
   }
   if (!assertNoUnknownFlags("verify-otp", args)) return 1;
+  if (!assertNoSurplusPositionals("verify-otp", args, 2, "Usage: nixify verify-otp <email> <code> [--purpose signup|login|reset]")) return 1;
   // STRICT-RECHECK ITEM 25 — the purpose is sent EXPLICITLY (default signup,
   // the same default as send-otp). Verification matches (targetEmail,
   // purpose): sending it explicitly keeps the default deterministic on both
@@ -615,6 +710,7 @@ async function cmdSendMessage(args) {
     return 1;
   }
   if (!assertNoUnknownFlags("send-message", args)) return 1;
+  if (!assertNoSurplusPositionals("send-message", args, 2, "Usage: nixify send-message <to> <template-slug> [--var key=value]... [--idempotency-key <key>]")) return 1;
   let variables;
   try {
     variables = parseVarArgs(args.slice(2));

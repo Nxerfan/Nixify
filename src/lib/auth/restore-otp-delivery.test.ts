@@ -209,8 +209,13 @@ describe("HOTFIX(restore-otp-delivery) — deploy pipeline runs migrations SAFEL
     // package.json `build` script (and therefore the migration runner) for
     // every Vercel deployment. The migration command itself stays out of
     // vercel.json — it runs via the gated runner.
+    // RE-AUDIT ROUND-2 CORRECTION: vercel.json now also declares the import
+    // process/purge crons (in-repo scheduler for staged import rows); the
+    // buildCommand pin and the no-inline-migration rule are unchanged.
     const vercelJson = readSrc("vercel.json");
-    expect(JSON.parse(vercelJson)).toEqual({ buildCommand: "npm run build" });
+    const vj = JSON.parse(vercelJson) as Record<string, unknown>;
+    expect(vj.buildCommand).toBe("npm run build");
+    expect(Object.keys(vj).sort()).toEqual(["buildCommand", "crons"]);
     expect(vercelJson).not.toContain("migrate deploy");
   });
 });

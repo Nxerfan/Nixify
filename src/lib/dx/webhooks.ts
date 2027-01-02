@@ -515,22 +515,36 @@ export async function processWebhookQueue(): Promise<{
       });
     } catch (jobErr) {
       // An in-process exception escaped processOneJob. Contain it, log it
-      // with safe classification only, and TERMINAL-FAIL the job (CAS-guarded
-      // on lockedBy=workerId — a superseded/stale job is untouched): a poison
-      // job (corrupted secret envelope) must not cycle claim → throw →
-      // stale-recover forever. If the terminalization itself fails (the DB is
-      // likely down — the probable cause of the throw), the 5-minute
-      // stale-lock recovery remains the safety net and is still bounded by
-      // maxRetries. Either way THE BATCH CONTINUES.
+      // with safe classification only, and CAS-guarded on lockedBy=workerId —
+      // a superseded/stale job is untouched. Either way THE BATCH CONTINUES.
+      //
+      // Re-audit WH-A2 — TRANSIENT-VS-POISON CLASSIFICATION. The old catch
+      // TERMINAL-FAILED every escaped exception with code
+      // "configuration_error", so a TRANSIENT DB outage (Prisma connection
+      // class — P1001 unreachable / P1008 timeout / P1017 closed connection /
+      // P2024 pool timeout) that interrupted a persist helper rethrow was
+      // permanently failed mid-incident: the job died with a LIE in
+      // lastError and a dead delivery row. Now transient DB errors keep the
+      // job claimable (retryable with backoff, safe "database_error" code);
+      // everything else — notably the LOUD decrypt failure of a tampered
+      // secret envelope (the poison job) and unknown throws — stays
+      // terminal-failed exactly as the WH-A1 poison regression pins.
+      const transientDb = isTransientDbError(jobErr);
       logger.error("webhook_job_processing_failed", {
         component: "webhook-queue",
         jobId: job.id,
         endpointId: job.endpointId,
-        error: safeErrorRep(jobErr, "internal_error"),
+        error: safeErrorRep(jobErr, transientDb ? "database_error" : "internal_error"),
+        transientDb,
       });
       try {
-        const terminated = await markJobFailedCAS(job, workerId, "configuration_error", job.attempts, null);
-        if (terminated) result.failed++;
+        if (transientDb) {
+          const requeued = await markJobRetryableCAS(job, workerId, job.attempts);
+          if (requeued) result.retried++;
+        } else {
+          const terminated = await markJobFailedCAS(job, workerId, "configuration_error", job.attempts, null);
+          if (terminated) result.failed++;
+        }
       } catch (termErr) {
         logger.error("webhook_job_terminate_failed", {
           component: "webhook-queue",
@@ -842,6 +856,95 @@ async function markJobFailedCAS(
     logger.error("webhook_delivery_persist_failed", {
       component: "webhook-queue",
       operation: "failed",
+      jobId: job.id,
+      error: safeErrorRep(err, "database_error"),
+    });
+    throw err;
+  }
+}
+
+/**
+ * Re-audit WH-A2 — TRANSIENT DB ERROR DETECTION (bounded, no raw-text leak).
+ *
+ * Recognizes the Prisma connection-class failures that make a job's persist
+ * step fail without ANY information loss (the job can simply be retried):
+ * known request-error codes P1001 (can't reach DB), P1002 (timed out
+ * fetching), P1008 (operation timeout), P1009 (db does not exist is NOT here
+ * — that is config), P1017 (server closed the connection), P2024 (pool
+ * timeout), plus the initialization error class and a narrow set of
+ * connection-refused/reset messages surfaced by the driver. A decrypt
+ * failure of a tampered secret envelope NEVER matches (it throws a plain
+ * Error with an auth-tag message) — poison stays terminal.
+ */
+const TRANSIENT_PRISMA_ERROR_CODES = new Set([
+  "P1001", // can't reach the database server
+  "P1002", // timed out fetching a new connection / db connection
+  "P1008", // operation timed out
+  "P1017", // server closed the connection unexpectedly
+  "P2024", // timed out fetching a new connection from the pool
+]);
+
+function isTransientDbError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === "string" && TRANSIENT_PRISMA_ERROR_CODES.has(code)) return true;
+  const name = (err as { name?: unknown }).name;
+  if (name === "PrismaClientInitializationError") return true;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes("can't reach database server") ||
+      msg.includes("timed out fetching a new connection") ||
+      msg.includes("too many database connections") ||
+      msg.includes("connection terminated unexpectedly") ||
+      msg.includes("server closed the connection")
+    );
+  }
+  return false;
+}
+
+/**
+ * Re-audit WH-A2 — put a batch-escaped TRANSIENT failure back on the retry
+ * schedule instead of terminal-failing it. Same stale-worker CAS discipline
+ * as markJobFailedCAS: the queue row is reset to pending with exponential
+ * backoff and the delivery row stays pending/claimable (never `failed`).
+ */
+async function markJobRetryableCAS(
+  job: { id: number; deliveryId: number; attempts?: number },
+  workerId: string,
+  attempts: number,
+): Promise<JobOutcome> {
+  const backoff = Math.min(BACKOFF_BASE_MS * Math.pow(3, Math.max(attempts, 1) - 1), 90_000);
+  try {
+    const updated = await db.$transaction(async (tx) => {
+      const queueResult = await tx.webhookQueue.updateMany({
+        where: { id: job.id, status: "processing", lockedBy: workerId },
+        data: {
+          status: "pending",
+          nextRetryAt: new Date(Date.now() + backoff),
+          lastError: "database_error",
+          lockedAt: null,
+          lockedBy: null,
+        },
+      });
+      if (queueResult.count === 0) return false; // superseded
+      await tx.webhookDelivery.updateMany({
+        where: { id: job.deliveryId },
+        data: {
+          status: "pending",
+          attempts: attempts, // truthful attempt count for this attempt
+          lastError: "database_error",
+        },
+      });
+      return true;
+    });
+    return updated ? "retried" : "superseded";
+  } catch (err) {
+    // The rollback itself failed (DB likely still degraded) — rethrow so the
+    // 5-minute stale-lock recovery remains the bounded safety net.
+    logger.error("webhook_delivery_persist_failed", {
+      component: "webhook-queue",
+      operation: "retryable",
       jobId: job.id,
       error: safeErrorRep(err, "database_error"),
     });

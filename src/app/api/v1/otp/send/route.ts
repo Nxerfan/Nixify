@@ -10,7 +10,7 @@ import {
 import { getSandboxSimulation, type SandboxSimulation } from "@/lib/dx/sandbox";
 import { deliverWebhook, type WebhookEvent } from "@/lib/dx/webhooks";
 import { issueOtp } from "@/lib/otp/verifier";
-import { enforceOtpSendLimits, enforceOtpSandboxLimits, OtpSandboxRateLimitError } from "@/lib/ratelimit";
+import { enforceOtpSendLimits, releaseOtpSendLimits, enforceOtpSandboxLimits, OtpSandboxRateLimitError } from "@/lib/ratelimit";
 import { generateOtpCode, hashOtpCode } from "@/lib/otp/generator";
 import { db } from "@/lib/db";
 
@@ -160,8 +160,9 @@ export const POST = withApiKey(
       sandboxCode = issued.code;
     } else {
       // Production key: real issuance via issueOtp.
-      // Per-email rate limit (3/min, 10/hour) — checked here before any work.
-      const emailLimit = await enforceOtpSendLimits(email);
+      // Per-email rate limit (3/min, 10/hour per email+purpose — Re-audit
+      // OTP-L2 purpose-fair buckets) — checked here before any work.
+      const emailLimit = await enforceOtpSendLimits(email, purpose);
       if (!emailLimit.allowed) {
         const res = errorResponse(
           ctx.requestId,
@@ -197,6 +198,17 @@ export const POST = withApiKey(
       } catch (err) {
         const msg = err instanceof Error ? err.message : "unknown";
         const retryAfter = (err as { retryAfter?: number })?.retryAfter;
+        if (msg === "rate_limited" || msg === "quota_exceeded" || msg === "service_unavailable") {
+          // Re-audit OTP-L2 — LATER-STAGE DENIAL ROLLBACK: the entitlements
+          // quota/rate gate inside issueOtp refused the request BEFORE any
+          // real send work. A pure commercial gate must not leave this
+          // request's OTP-send limiter slots consumed (the earlier-consumed
+          // buckets are refunded with GREATEST-guarded decrements — the
+          // safe, never-negative rollback). Genuine send failures
+          // (complaint, lockout, SMTP throw) keep their buckets per the
+          // documented "failed attempts are real work" contract.
+          await releaseOtpSendLimits(email, purpose).catch(() => {});
+        }
         if (msg === "rate_limited") {
           const res = errorResponse(
             ctx.requestId,

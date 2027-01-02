@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   createBroadcast,
@@ -25,10 +25,10 @@ const createSchema = z.object({
 export async function GET(req: NextRequest) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available", message: "Broadcasts not available." } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available", message: "Broadcasts not available." } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "read");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   const url = new URL(req.url);
   const page = Number(url.searchParams.get("page") ?? "1");
@@ -52,10 +52,10 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available", message: "Broadcasts not available." } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available", message: "Broadcasts not available." } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "write");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   let body: z.infer<typeof createSchema>;
   try {

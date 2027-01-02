@@ -30,6 +30,7 @@ vi.mock("@/lib/deliverability/service", async (importOriginal) => {
 });
 import { acquireDelivery } from "@/lib/deliverability/service";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
+import { checkUsage } from "@/lib/entitlements/engine";
 import type { EmailProvider, ProviderSendInput, ProviderSendResult } from "@/lib/messaging/providers/provider";
 
 /**
@@ -372,5 +373,295 @@ describe.skipIf(!RUN)("Messaging M1 — claimed-send recovery (DB)", () => {
     expect(result.replay).toBe(true);
     expect(result.status).toBe("failed"); // capped — replays the terminal failure
     expect(provider.calls.length).toBe(0); // NO provider call at the cap
+  });
+
+  // ---- Re-audit A8a — QUOTA/RATE-REJECTED ROWS ARE RE-CLAIMABLE -------------
+
+  it("A8a sync — a quota-REJECTED row is re-claimed by the replay and genuinely re-sends; a provider-refused rejected row stays terminal", async () => {
+    const idem = await import("@/lib/messaging/idempotency");
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "m1-recovery-welcome" },
+      select: { id: true },
+    });
+    const fingerprint = idem.computeRequestFingerprint({
+      to: RECIPIENT,
+      templateSlug: "m1-recovery-welcome",
+      variables: { name: "Alice" },
+      environment: "production",
+      mailClass: null,
+      source: "api_v1",
+    });
+
+    // Arm 1: quota-rejected row → the replay re-claims it and REALLY sends.
+    // FAIL-OLD: the old re-claim SQL required status='failed', so the replay
+    // of a rejected row hit the plain replay branch and returned the stored
+    // rejection forever (no genuine re-send even after quota recovered).
+    const quotaKey = `m1-a8a-quota-${Date.now()}`;
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "rejected",
+        errorCode: "quota_exhausted",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(quotaKey),
+        requestFingerprint: fingerprint,
+      },
+    });
+    const quotaReplay = await sendTransactionalEmail(buildSend({ idempotencyKey: quotaKey }), provider);
+    expect(quotaReplay.status).toBe("sent");
+    expect(quotaReplay.replay).toBe(false); // the re-claimed send REALLY ran
+    expect(provider.calls.length).toBe(1);
+    const quotaRow = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: idem.hashIdempotencyKey(quotaKey) },
+    });
+    expect(quotaRow.status).toBe("sent");
+    expect(quotaRow.attempts).toBe(2); // the re-claim consumed attempt #2
+
+    // Arm 2 (the safety boundary): a PROVIDER-refused rejection
+    // (provider_error classification) must stay terminal — never re-claimed.
+    const refusedKey = `m1-a8a-refused-${Date.now()}`;
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "rejected",
+        errorCode: "provider_error",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(refusedKey),
+        requestFingerprint: fingerprint,
+      },
+    });
+    const refusedReplay = await sendTransactionalEmail(buildSend({ idempotencyKey: refusedKey }), provider);
+    expect(refusedReplay.replay).toBe(true);
+    expect(refusedReplay.status).toBe("rejected");
+    expect(refusedReplay.errorCode).toBe("provider_error"); // A8a: surfaced on replays
+    expect(provider.calls.length).toBe(1); // NO second provider call
+  });
+
+  // ---- Re-audit M2 — ADOPTED-ROW PRE-SEND RECOVERY --------------------------
+
+  it("M2: a template DELETED between claim and adoption finalizes the adopted row (template_not_found) and refunds the unit — never stuck pending", async () => {
+    const idem = await import("@/lib/messaging/idempotency");
+    const key = `m1-m2-deleted-${Date.now()}`;
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "m1-recovery-welcome" },
+      select: { id: true },
+    });
+    // Simulate the original attempt: claimed (pending, stale — adoptable) and
+    // one quota unit consumed, then the process died before the provider call.
+    const consumed = await checkUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(consumed.allowed).toBe(true);
+    const usageAfterOriginalConsume = await usageCount();
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "pending",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(key),
+        requestFingerprint: idem.computeRequestFingerprint({
+          to: RECIPIENT,
+          templateSlug: "m1-recovery-welcome",
+          variables: { name: "Alice" },
+          environment: "production",
+          mailClass: null,
+          source: "api_v1",
+        }),
+        updatedAt: new Date(Date.now() - 11 * 60 * 1000), // stale — adoptable
+      },
+    });
+
+    // The template is DELETED before the replay adopts the row. The row
+    // survives (templateId is onDelete: SetNull) — the pre-send template
+    // resolve (by slug) now fails inside the ADOPTED send.
+    await db.transactionalTemplate.deleteMany({ where: { userId, slug: "m1-recovery-welcome" } });
+
+    const telemetry = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider)).rejects.toThrow();
+    const recoveryLines = telemetry.mock.calls.filter((c) =>
+      String(c[0]).includes("claimed_send_recovered"),
+    );
+    telemetry.mockRestore();
+
+    // FAIL-OLD PROBE: the pre-fix pipeline escaped with the adopted row still
+    // `pending` (stuck until the next 10-minute stale window) and the
+    // ORIGINAL attempt's consumed unit leaked. The fix finalizes truthfully.
+    const row = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: idem.hashIdempotencyKey(key) },
+    });
+    expect(row.status).toBe("failed");
+    expect(row.errorCode).toBe("template_not_found"); // truthful, terminal (not re-claimable)
+    // The consumed unit is refunded (guarded decrement).
+    expect(await usageCount()).toBe(usageAfterOriginalConsume - 1);
+    expect(recoveryLines.length).toBe(1);
+
+    // Restore the shared template for the sibling tests below.
+    await createTemplate(userId, {
+      slug: "m1-recovery-welcome",
+      name: "M1 Recovery Welcome",
+      subject: "Hello {{name}}",
+      html: "<p>Hi {{name}}</p>",
+      text: "Hi {{name}}",
+    });
+  });
+
+  it("M2: an UNEXPECTED pre-send exception on an ADOPTED row finalizes pipeline_retryable and refunds the unit", async () => {
+    const idem = await import("@/lib/messaging/idempotency");
+    const key = `m1-m2-unexpected-${Date.now()}`;
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "m1-recovery-welcome" },
+      select: { id: true },
+    });
+    const consumed = await checkUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    expect(consumed.allowed).toBe(true);
+    const usageAfterOriginalConsume = await usageCount();
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "pending",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(key),
+        requestFingerprint: idem.computeRequestFingerprint({
+          to: RECIPIENT,
+          templateSlug: "m1-recovery-welcome",
+          variables: { name: "Alice" },
+          environment: "production",
+          mailClass: null,
+          source: "api_v1",
+        }),
+        updatedAt: new Date(Date.now() - 11 * 60 * 1000), // stale — adoptable
+      },
+    });
+
+    // Inject the post-adopt exception at a REAL boundary: the template lookup
+    // (getTemplateBySlug) hits the DB — a one-shot rejection simulates any
+    // transient infrastructure failure inside the pre-send pipeline.
+    const findUniqueSpy = vi.spyOn(db.transactionalTemplate, "findUnique").mockRejectedValueOnce(
+      new Error("transient pre-send failure"),
+    );
+    const telemetry = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider)).rejects.toThrow(
+      "transient pre-send failure",
+    );
+    findUniqueSpy.mockRestore();
+
+    // FAIL-OLD PROBE: the pre-fix pipeline escaped with the adopted row still
+    // `pending` and no recovery telemetry. The fix finalizes it truthfully.
+    const row = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: idem.hashIdempotencyKey(key) },
+    });
+    expect(row.status).toBe("failed");
+    expect(row.errorCode).toBe("pipeline_retryable"); // provably not sent — re-claimable
+    expect(await usageCount()).toBe(usageAfterOriginalConsume - 1); // refunded
+
+    // Telemetry: one structured recovery line, safe fields only (read BEFORE
+    // the spy is restored — mockRestore clears the call history).
+    const recoveryLines = telemetry.mock.calls.filter((c) =>
+      String(c[0]).includes("claimed_send_recovered"),
+    );
+    expect(recoveryLines.length).toBe(1);
+    expect((recoveryLines[0][1] as Record<string, unknown>).stage).toBe("pre_send");
+    expect(JSON.stringify(recoveryLines[0])).not.toContain("transient pre-send failure");
+    telemetry.mockRestore();
+  });
+
+  // ---- Re-audit M1-2 — RECOVERY REFUND IS CAS-GATED -------------------------
+
+  it("M1-2: a recovery CAS LOSER does NOT refund (no double-refund on the winner side)", async () => {
+    const idem = await import("@/lib/messaging/idempotency");
+    const key = `m1-m12-caslost-${Date.now()}`;
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "m1-recovery-welcome" },
+      select: { id: true },
+    });
+    const staleRow = await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "pending",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: idem.hashIdempotencyKey(key),
+        requestFingerprint: idem.computeRequestFingerprint({
+          to: RECIPIENT,
+          templateSlug: "m1-recovery-welcome",
+          variables: { name: "Alice" },
+          environment: "production",
+          mailClass: null,
+          source: "api_v1",
+        }),
+        updatedAt: new Date(Date.now() - 11 * 60 * 1000), // stale — adoptable
+      },
+    });
+
+    const usageBaseline = await usageCount();
+
+    // Simulate the RECOVERY RACE at the REAL boundary: by the time this
+    // worker's exception reaches the net, a concurrent recovery has ALREADY
+    // won the finalize CAS (row pending → failed/pipeline_retryable). The
+    // loser's own step-9 consumption (one unit) is the only consumption in
+    // this scenario; the winner already did its own accounting.
+    const passthrough = realAcquireDelivery;
+    vi.mocked(acquireDelivery).mockImplementationOnce(async (input) => {
+      await db.emailMessage.updateMany({
+        where: { id: staleRow.id, status: "pending" },
+        data: {
+          status: "failed",
+          failedAt: new Date(),
+          errorCode: "pipeline_retryable",
+        },
+      });
+      throw new Error("transient acquire failure");
+    });
+    const telemetry = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider)).rejects.toThrow(
+      "transient acquire failure",
+    );
+    const casLostLines = telemetry.mock.calls.filter((c) =>
+      String(c[0]).includes("claimed_send_recovery_cas_lost"),
+    );
+    telemetry.mockRestore();
+    if (passthrough) {
+      vi.mocked(acquireDelivery).mockImplementation(
+        (input: Parameters<typeof passthrough>[0]) => passthrough(input),
+      );
+    }
+
+    // The loser logged the CAS loss truthfully...
+    expect(casLostLines.length).toBe(1);
+
+    // ...and did NOT refund: the net counter must be baseline + 1 (exactly the
+    // loser's own step-9 consumption, kept — the safe direction). FAIL-OLD:
+    // the old net refunded UNCONDITIONALLY even when finalized.count === 0,
+    // so the CAS loser refunded a unit the WINNER's accounting already
+    // handled — the counter would land at the BASELINE (a fabricated refund
+    // / double refund on the race).
+    expect(await usageCount()).toBe(usageBaseline + 1);
+
+    // The winner's terminal state was preserved (the loser never touched it).
+    const after = await db.emailMessage.findUniqueOrThrow({ where: { id: staleRow.id } });
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("pipeline_retryable");
   });
 });

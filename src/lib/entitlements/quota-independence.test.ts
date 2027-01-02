@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import { db } from "@/lib/db";
 import { checkUsage, peekUsage, canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
@@ -206,5 +206,243 @@ describe.skipIf(SKIP)("Quota Independence Tests", () => {
     // Broadcast emails: nothing consumed in this suite — no row exists.
     const refunded = await refundUsage(userId, FEATURE_KEYS.BROADCAST_EMAILS);
     expect(refunded).toBe(false);
+  });
+});
+
+describe.skipIf(SKIP)("Unlimited-plan usage IS counted (re-audit — quota truth on MAX)", () => {
+  let maxUserId: number;
+
+  beforeAll(async () => {
+    // MAX plan: OTP_EMAILS quota === Infinity — the old engine returned
+    // before ANY write, so a MAX account's usage was never measured and
+    // peekUsage always reported used: 0.
+    const user = await db.user.create({
+      data: {
+        email: "quota-max-usage-test@nixify-test.com",
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "MAX",
+      },
+    });
+    maxUserId = user.id;
+    await db.usageTracking.deleteMany({
+      where: { userId: maxUserId, featureKey: "otp_emails" },
+    });
+  });
+
+  afterAll(async () => {
+    if (maxUserId) {
+      await db.usageTracking.deleteMany({
+        where: { userId: maxUserId, featureKey: "otp_emails" },
+      });
+      await db.user.delete({ where: { id: maxUserId } }).catch(() => {});
+    }
+    await db.$disconnect();
+  });
+
+  it("checkUsage on an unlimited plan still increments the usage row (never DENIED, never UNMEASURED)", async () => {
+    const first = await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    expect(first.allowed).toBe(true); // unlimited = never denied
+    expect(first.remaining).toBe("unlimited");
+
+    await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+
+    // DB truth: three real consumptions recorded for the billing period.
+    const now = new Date();
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const row = await db.usageTracking.findUnique({
+      where: {
+        userId_featureKey_periodStart: {
+          userId: maxUserId,
+          featureKey: "otp_emails",
+          periodStart,
+        },
+      },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.count).toBe(3);
+  });
+
+  it("peekUsage reports the REAL used count on an unlimited plan (the old code hard-coded used: 0)", async () => {
+    const peek = await peekUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    expect(peek.quota).toBe("unlimited");
+    expect(peek.remaining).toBe("unlimited");
+    expect(peek.used).toBeGreaterThanOrEqual(3); // the consumptions above
+  });
+});
+
+describe.skipIf(SKIP)("Concurrent first use — P2002 savepoint race (DB proof)", () => {
+  // Re-audit F-B1 follow-up: the find-or-create P2002 handling inside the
+  // interactive transaction had NO database-level proof. This test fires
+  // TRULY concurrent first consumptions against a real Postgres so the
+  // unique-constraint race (both transactions see no row → both create →
+  // the loser must catch P2002, re-read, and fall through to the guarded
+  // increment) is exercised against the real constraint, not a mock.
+  let freshUserId: number;
+
+  beforeAll(async () => {
+    const user = await db.user.create({
+      data: {
+        email: "quota-p2002-race-test@nixify-test.com",
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "PRO",
+      },
+    });
+    freshUserId = user.id;
+    await db.usageTracking.deleteMany({
+      where: { userId: freshUserId, featureKey: "messaging_emails" },
+    });
+  });
+
+  afterAll(async () => {
+    if (freshUserId) {
+      await db.usageTracking.deleteMany({
+        where: { userId: freshUserId, featureKey: "messaging_emails" },
+      });
+      await db.user.delete({ where: { id: freshUserId } }).catch(() => {});
+    }
+    await db.$disconnect();
+  });
+
+  it("N concurrent first consumeQuota calls on a fresh (user, feature): ALL succeed, exactly one row, no spurious db_error", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        checkUsage(freshUserId, FEATURE_KEYS.MESSAGING_EMAILS),
+      ),
+    );
+
+    // No spurious "db_error" denial for a legitimate first use.
+    const dbErrors = results.filter((r) => r.reason === "db_error");
+    expect(dbErrors).toHaveLength(0);
+
+    // Every concurrent caller was admitted (quota 10_000 ≫ 6) and consumed.
+    const allowed = results.filter((r) => r.allowed);
+    expect(allowed).toHaveLength(6);
+
+    // DB truth: EXACTLY ONE usage row for the period, count === 6.
+    const now = new Date();
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const rows = await db.usageTracking.findMany({
+      where: { userId: freshUserId, featureKey: "messaging_emails" },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].count).toBe(6);
+    expect(rows[0].periodStart.getTime()).toBe(periodStart.getTime());
+  });
+});
+
+// ─── RE-AUDIT round 2: refund period-of-consumption + idempotency ledger ───
+// (DB-backed: the ledger's unique-token claim, the P2002 race and the
+// month-boundary attribution are exactly what mocks cannot prove)
+
+describe.skipIf(SKIP)("refundUsage — period-of-consumption + idempotency ledger (DB)", () => {
+  const EMAIL = "refund-ledger@test.com";
+  let uid: number;
+  const FEATURE = "messaging_emails";
+
+  const periodOf = (at: Date) => new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1));
+
+  beforeAll(async () => {
+    const { db } = await import("@/lib/db");
+    uid = (await db.user.create({ data: { email: EMAIL, passwordHash: "x" } })).id;
+  });
+
+  afterAll(async () => {
+    const { db } = await import("@/lib/db");
+    await db.refundLedger.deleteMany({ where: { userId: uid } });
+    await db.usageTracking.deleteMany({ where: { userId: uid } });
+    await db.user.deleteMany({ where: { id: uid } });
+    await db.$disconnect();
+  });
+
+  beforeEach(async () => {
+    const { db } = await import("@/lib/db");
+    await db.refundLedger.deleteMany({ where: { userId: uid } });
+    await db.usageTracking.deleteMany({ where: { userId: uid } });
+  });
+
+  it("a refund attributes to the period OF CONSUMPTION, not the period of the refund call", async () => {
+    const { db } = await import("@/lib/db");
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+
+    // Consumption happened LAST month (the month-boundary case: a unit
+    // consumed 23:59 on the last day, refunded after the calendar rolled).
+    const consumedAt = new Date();
+    consumedAt.setUTCMonth(consumedAt.getUTCMonth() - 1, 15); // mid-previous-month
+    const prevPeriod = periodOf(consumedAt);
+    const currPeriod = periodOf(new Date());
+    await db.usageTracking.create({
+      data: { userId: uid, featureKey: FEATURE, count: 5, periodStart: prevPeriod, periodEnd: new Date(prevPeriod.getTime() + 31 * 24 * 3600 * 1000) },
+    });
+    // A current-period row exists too — the refund must NOT touch it.
+    await db.usageTracking.create({
+      data: { userId: uid, featureKey: FEATURE, count: 3, periodStart: currPeriod, periodEnd: new Date(currPeriod.getTime() + 31 * 24 * 3600 * 1000) },
+    });
+
+    const refunded = await refundUsage(uid, FEATURE, { consumedAt, refundToken: "t-period" });
+    expect(refunded).toBe(true);
+
+    const prev = await db.usageTracking.findUnique({ where: { userId_featureKey_periodStart: { userId: uid, featureKey: FEATURE, periodStart: prevPeriod } } });
+    const curr = await db.usageTracking.findUnique({ where: { userId_featureKey_periodStart: { userId: uid, featureKey: FEATURE, periodStart: currPeriod } } });
+    expect(prev!.count).toBe(4); // the OLD period's quota was given back
+    expect(curr!.count).toBe(3); // the current period untouched
+    // The ledger records the consumption period.
+    const entry = await db.refundLedger.findUnique({ where: { token: "t-period" } });
+    expect(entry!.periodStart.getTime()).toBe(prevPeriod.getTime());
+  });
+
+  it("the same refundToken refunds EXACTLY once (duplicate → truthful false, no second decrement)", async () => {
+    const { db } = await import("@/lib/db");
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const periodStart = periodOf(new Date());
+    await db.usageTracking.create({
+      data: { userId: uid, featureKey: FEATURE, count: 2, periodStart, periodEnd: new Date(periodStart.getTime() + 31 * 24 * 3600 * 1000) },
+    });
+
+    expect(await refundUsage(uid, FEATURE, { refundToken: "t-once" })).toBe(true);
+    expect(await refundUsage(uid, FEATURE, { refundToken: "t-once" })).toBe(false);
+    const row = await db.usageTracking.findUnique({ where: { userId_featureKey_periodStart: { userId: uid, featureKey: FEATURE, periodStart } } });
+    expect(row!.count).toBe(1); // decremented once, not twice
+  });
+
+  it("CONCURRENT refunds with the same token: exactly one wins (unique-index claim, real Postgres)", async () => {
+    const { db } = await import("@/lib/db");
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const periodStart = periodOf(new Date());
+    await db.usageTracking.create({
+      data: { userId: uid, featureKey: FEATURE, count: 3, periodStart, periodEnd: new Date(periodStart.getTime() + 31 * 24 * 3600 * 1000) },
+    });
+
+    const results = await Promise.all([
+      refundUsage(uid, FEATURE, { refundToken: "t-race" }),
+      refundUsage(uid, FEATURE, { refundToken: "t-race" }),
+      refundUsage(uid, FEATURE, { refundToken: "t-race" }),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1); // exactly one refund
+    const row = await db.usageTracking.findUnique({ where: { userId_featureKey_periodStart: { userId: uid, featureKey: FEATURE, periodStart } } });
+    expect(row!.count).toBe(2); // one decrement total
+  });
+
+  it("a claimed token is RELEASED when the decrement finds nothing (corrected retry not blocked)", async () => {
+    const { db } = await import("@/lib/db");
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    // No usage row at all → the refund cannot decrement.
+    expect(await refundUsage(uid, FEATURE, { refundToken: "t-release" })).toBe(false);
+    const claim = await db.refundLedger.findUnique({ where: { token: "t-release" } });
+    expect(claim).toBeNull(); // released — a corrected retry (right consumedAt) can claim it again
+  });
+
+  it("no-token refunds keep the legacy guarded-decrement contract (no ledger rows)", async () => {
+    const { db } = await import("@/lib/db");
+    const { refundUsage } = await import("@/lib/entitlements/engine");
+    const periodStart = periodOf(new Date());
+    await db.usageTracking.create({
+      data: { userId: uid, featureKey: FEATURE, count: 1, periodStart, periodEnd: new Date(periodStart.getTime() + 31 * 24 * 3600 * 1000) },
+    });
+    expect(await refundUsage(uid, FEATURE)).toBe(true);
+    expect(await refundUsage(uid, FEATURE)).toBe(false); // guarded decrement: nothing left
+    expect(await db.refundLedger.count({ where: { userId: uid } })).toBe(0);
   });
 });

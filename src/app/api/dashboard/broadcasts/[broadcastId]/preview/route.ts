@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { previewBroadcast } from "@/lib/broadcasts/service";
 import { db } from "@/lib/db";
@@ -30,10 +30,10 @@ export async function POST(_req: NextRequest, { params }: { params: Promise<{ br
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "read");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   const preview = await previewBroadcast(user.id, broadcastId);
   if (!preview) return NextResponse.json({ error: { code: "broadcast_not_found", message: "Broadcast not found." } }, { status: 404 });

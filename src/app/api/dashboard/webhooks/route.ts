@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS, FEATURE_LIMITS } from "@/lib/entitlements/config";
 import { generateWebhookSecret } from "@/lib/dx/webhooks";
 import { validateWebhookDestination } from "@/lib/dx/ssrf";
@@ -133,12 +133,9 @@ export async function POST(req: NextRequest) {
   }
 
   // Access-gated: WEBHOOK_ENDPOINTS is PRO+ only.
-  const access = await canAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Webhook endpoints are not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhook endpoints are not available on your current account.");
   }
 
   let body: z.infer<typeof createSchema>;

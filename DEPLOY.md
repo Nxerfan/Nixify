@@ -18,7 +18,7 @@ today — not legacy instructions.
 | Canonical production origin | `https://nixify.ir` |
 | Email delivery | SMTP via Nodemailer (configurable provider) |
 | Rate limiting | DB-backed buckets (serverless-safe — no Redis required) |
-| Scheduled jobs | **External cron service** (e.g. cron-job.org) hitting `POST /api/webhooks/process-queue` AND `POST /api/broadcasts/process-queue`. Vercel Cron is **not** used. |
+| Scheduled jobs | **External cron service** (e.g. cron-job.org) hitting `POST /api/webhooks/process-queue` AND `POST /api/broadcasts/process-queue` every 1–2 minutes (all internal cron routes authenticate with `CRON_SECRET` via `verifyCronSecret` — `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret`). **Import jobs run on Vercel Cron** (declared in `vercel.json` → `crons`): `GET /api/internal/imports/process` every 2 minutes (claims + processes queued contact imports) and `GET /api/internal/imports/purge` daily at 03:00 UTC (purges stale staged import PII — `purgeStaleImportRows`). Vercel Cron injects `Authorization: Bearer CRON_SECRET` automatically when the `CRON_SECRET` env var is configured; self-hosted deployments without Vercel Cron must schedule both paths with their external cron service instead (POST works identically). |
 
 The Prisma schema (`prisma/schema.prisma`) is PostgreSQL-only. The repository
 ships committed Prisma migrations under `prisma/migrations/` — these are the

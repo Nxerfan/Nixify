@@ -125,7 +125,7 @@ describe("STRICT-RECHECK ITEM 25 — CLI hardening", () => {
   });
 
   it("verify-otp sends `purpose` EXPLICITLY (default signup) — never relies on the server default", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     await cli.cmdVerifyOtp(["a@b.com", "123456"]);
     expect(JSON.parse(lastFetch.init.body).purpose).toBe("signup");
     await cli.cmdVerifyOtp(["a@b.com", "123456", "--purpose", "login"]);
@@ -190,15 +190,15 @@ describe("Nixify CLI branding + defaults", () => {
 
 describe("config file operations", () => {
   it("login saves the key (redacted on print) and the default base URL", async () => {
-    const code = cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     expect(code).toBe(0);
     const cfg = cli.loadConfig();
     expect(cfg.apiKey).toBe("mg_live_testkey_1234567890");
     expect(cfg.baseUrl).toBe("https://nixify.ir");
   });
 
-  it("config set baseUrl persists", () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+  it("config set baseUrl persists", async () => {
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = cli.cmdConfig(["set", "baseUrl", "http://localhost:3000"]);
     expect(code).toBe(0);
     expect(cli.loadConfig().baseUrl).toBe("http://localhost:3000");
@@ -241,7 +241,7 @@ describe("Idempotency-Key resolution (flag > env > UUID)", () => {
 
 describe("send-otp", () => {
   it("forwards email + purpose and the Idempotency-Key header", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = await cli.cmdSendOtp(["alice@example.com", "--purpose", "login", "--idempotency-key", "k-1"]);
     expect(code).toBe(0);
     expect(lastFetch.url).toBe("https://nixify.ir/api/v1/otp/send");
@@ -252,13 +252,13 @@ describe("send-otp", () => {
 
   it("uses NIXIFY_IDEMPOTENCY_KEY from the environment when no flag", async () => {
     process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key-2";
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     await cli.cmdSendOtp(["alice@example.com"]);
     expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("env-key-2");
   });
 
   it("generates a fresh UUID key when neither flag nor env is set", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     await cli.cmdSendOtp(["alice@example.com"]);
     const key1 = headersOf(lastFetch.init)["Idempotency-Key"];
     await cli.cmdSendOtp(["alice@example.com"]);
@@ -284,14 +284,14 @@ describe("verify-otp", () => {
   // deterministic on both ends and a login/reset OTP verified without
   // --purpose fails with an actionable hint instead of a bare not_found.
   it("forwards email + code with the EXPLICIT default purpose signup (no server-side implicit default)", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = await cli.cmdVerifyOtp(["alice@example.com", "123456"]);
     expect(code).toBe(0);
     expect(JSON.parse(lastFetch.init.body)).toEqual({ email: "alice@example.com", code: "123456", purpose: "signup" });
   });
 
   it("forwards --purpose when given (required for login|reset OTPs)", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = await cli.cmdVerifyOtp(["alice@example.com", "123456", "--purpose", "login"]);
     expect(code).toBe(0);
     expect(JSON.parse(lastFetch.init.body)).toEqual({
@@ -302,7 +302,7 @@ describe("verify-otp", () => {
   });
 
   it("supports the --purpose= form and rejects invalid values", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     await cli.cmdVerifyOtp(["alice@example.com", "123456", "--purpose=reset"]);
     expect(JSON.parse(lastFetch.init.body).purpose).toBe("reset");
 
@@ -311,7 +311,7 @@ describe("verify-otp", () => {
   });
 
   it("sends NO Idempotency-Key on verify (not a send flow)", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     await cli.cmdVerifyOtp(["alice@example.com", "123456"]);
     expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBeUndefined();
   });
@@ -321,7 +321,7 @@ describe("verify-otp", () => {
 
 describe("send-message", () => {
   it("forwards to + template_slug + variables + Idempotency-Key", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     const code = await cli.cmdSendMessage([
       "alice@example.com",
       "welcome",
@@ -352,7 +352,7 @@ describe("send-message", () => {
   });
 
   it("falls back to env key then UUID for the required header", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     process.env.NIXIFY_IDEMPOTENCY_KEY = "env-key-3";
     await cli.cmdSendMessage(["alice@example.com", "welcome"]);
     expect(headersOf(lastFetch.init)["Idempotency-Key"]).toBe("env-key-3");
@@ -367,7 +367,7 @@ describe("send-message", () => {
 
 describe("API error surface", () => {
   it("surfaces the server error message + code and exits 1", async () => {
-    cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     stubFetch(async () => ({
       ok: false,
       status: 402,
@@ -411,6 +411,37 @@ function captureStdout(fn) {
   }
 }
 
+// RE-AUDIT round 2 — async variants: login verification is async, so the
+// writers must stay swapped until the promise settles (the sync variants
+// restore in `finally` before any awaited write lands).
+async function captureStderrAsync(fn) {
+  const orig = process.stderr.write;
+  let out = "";
+  process.stderr.write = (c) => {
+    out += String(c);
+    return true;
+  };
+  try {
+    return { result: await fn(), out };
+  } finally {
+    process.stderr.write = orig;
+  }
+}
+
+async function captureStdoutAsync(fn) {
+  const orig = process.stdout.write;
+  let out = "";
+  process.stdout.write = (c) => {
+    out += String(c);
+    return true;
+  };
+  try {
+    return { result: await fn(), out };
+  } finally {
+    process.stdout.write = orig;
+  }
+}
+
 /**
  * Swap process.stdin for a fake stream (vitest exposes stdin as a getter-only
  * property, so plain assignment throws — defineProperty works and restores the
@@ -430,12 +461,15 @@ function swapStdin(fake) {
 describe("M-SC-5 — argv key exposure + muted (hidden-input) prompt", () => {
   const ARGV_KEY = "mg_live_argv_secret_DO_NOT_ECHO_0123456789";
 
-  it("login via argv prints a WARNING to stderr and NEVER echoes the key (still saves it)", () => {
-    const cap = captureStdout(() => captureStderr(() => cli.cmdLogin([ARGV_KEY])));
+  // RE-AUDIT round 2: login now VERIFIES the key over the wire before saving
+  // (the stubbed fetch answers 200), so the flow is async end to end.
+  it("login via argv prints a WARNING to stderr and NEVER echoes the key (still saves it)", async () => {
+    const cap = await captureStdoutAsync(() => captureStderrAsync(() => cli.cmdLogin([ARGV_KEY])));
     const stderrOut = cap.result.out;
     const stdoutOut = cap.out;
 
-    // Backward compatible: the argv key is still accepted and saved.
+    // Backward compatible: the argv key is still accepted (after verification)
+    // and saved.
     expect(cap.result.result).toBe(0);
     expect(cli.loadConfig().apiKey).toBe(ARGV_KEY);
 
@@ -613,9 +647,9 @@ describe("M-SC-6 — config file symlink safety + 0o600 tightening", () => {
     expect(fs.lstatSync(cli.getConfigFile()).isSymbolicLink()).toBe(true);
   });
 
-  it("cmdLogin exits 1 with a clear error when the config file is a planted symlink", () => {
+  it("cmdLogin exits 1 with a clear error when the config file is a planted symlink", async () => {
     plantConfigSymlink();
-    const cap = captureStderr(() => cli.cmdLogin(["mg_live_testkey_1234567890"]));
+    const cap = await captureStderrAsync(() => cli.cmdLogin(["mg_live_testkey_1234567890"]));
     expect(cap.result).toBe(1);
     expect(cap.out).toMatch(/symlink/);
     // Still nothing persisted through the link.
@@ -658,8 +692,8 @@ describe("M-SC-6 — config file symlink safety + 0o600 tightening", () => {
     expect(cli.loadConfig().apiKey).toBe("mg_test_mode_fix_1234567890");
   });
 
-  it("a fresh save still lands on 0o600 and normal (non-symlink) paths keep working", () => {
-    const code = cli.cmdLogin(["mg_live_testkey_1234567890"]);
+  it("a fresh save still lands on 0o600 and normal (non-symlink) paths keep working", async () => {
+    const code = await cli.cmdLogin(["mg_live_testkey_1234567890"]);
     expect(code).toBe(0);
     expect(fs.statSync(cli.getConfigFile()).mode & 0o777).toBe(0o600);
     const cfg = cli.loadConfig();
@@ -699,5 +733,77 @@ describe("re-audit B-1.1 — 2xx non-JSON / unparseable body never resolves as s
     }));
     const code = await cli.cmdSendOtp(["alice@example.com"]);
     expect(code).not.toBe(0); // command wrappers surface errors as exit codes
+  });
+});
+
+// ─── RE-AUDIT round 2: login VERIFIES the key; surplus positionals rejected ───
+
+describe("round 2 — login verification + positional strictness", () => {
+  it("a key REJECTED by the server (401) is NOT saved (pre-fix: saved blind)", async () => {
+    stubFetch(async () => ({
+      ok: false,
+      status: 401,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({ error: { code: "unauthorized", message: "Invalid API key." } }),
+    }));
+    const cap = await captureStdoutAsync(() => captureStderrAsync(() => cli.cmdLogin(["mg_live_bogus_key_1234567890"])));
+    expect(cap.result.result).toBe(1);
+    expect(cap.result.out).toMatch(/401|rejected/i);
+    expect(cap.result.out).toMatch(/NOT saved/i);
+    expect(cli.loadConfig()).toBe(null); // nothing persisted
+  });
+
+  it("a NETWORK failure during verification is not saved either", async () => {
+    stubFetch(async () => {
+      throw new Error("ECONNREFUSED");
+    });
+    const cap = await captureStdoutAsync(() => captureStderrAsync(() => cli.cmdLogin(["mg_live_x_key_1234567890"])));
+    expect(cap.result.result).toBe(1);
+    expect(cap.result.out).toMatch(/Could not reach the Nixify API/i);
+    expect(cli.loadConfig()).toBe(null);
+  });
+
+  it("verification uses a cheap authenticated GET (contacts list, no OTP sent)", async () => {
+    let seen = null;
+    stubFetch(async (url, init) => {
+      seen = { url, method: init && init.method, body: init && init.body, init };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([["content-type", "application/json"]]),
+        json: async () => ({ contacts: [] }),
+      };
+    });
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    expect(seen.method).toBe("GET");
+    expect(String(seen.url)).toMatch(/\/api\/v1\/contacts\?limit=1$/);
+    expect(seen.body).toBeUndefined(); // GET has no body — nothing was sent
+    expect(headersOf(seen.init)["Authorization"]).toBe("Bearer mg_live_testkey_1234567890");
+  });
+
+  it("send-otp rejects a SURPLUS positional argument (pre-fix: silently ignored)", async () => {
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdSendOtp(["a@b.com", "junk"]);
+    expect(code).toBe(1);
+    // Nothing was sent to the API.
+    expect(lastFetch.url).not.toMatch(/otp\/send/);
+  });
+
+  it("verify-otp rejects surplus positionals beyond email+code", async () => {
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdVerifyOtp(["a@b.com", "123456", "junk"]);
+    expect(code).toBe(1);
+  });
+
+  it("send-message rejects surplus positionals beyond to+template", async () => {
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdSendMessage(["a@b.com", "welcome", "junk"]);
+    expect(code).toBe(1);
+  });
+
+  it("flag VALUES are not miscounted as positionals (send-otp with purpose+idempotency passes)", async () => {
+    await cli.cmdLogin(["mg_live_testkey_1234567890"]);
+    const code = await cli.cmdSendOtp(["a@b.com", "--purpose", "login", "--idempotency-key", "k"]);
+    expect(code).toBe(0);
   });
 });

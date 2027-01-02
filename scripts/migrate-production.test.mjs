@@ -326,8 +326,15 @@ describe("build wiring — production migrations must stay wired into the build"
     expect(readJson("vercel.json").buildCommand).toBe("npm run build");
   });
 
-  it("vercel.json contains ONLY buildCommand (no cron, no other configuration)", () => {
+  // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): crons for
+  // the import process/purge paths are now REQUIRED in vercel.json (staged
+  // import PII previously had no scheduler); buildCommand stays the ONLY
+  // other key.
+  it("vercel.json contains buildCommand + the two import crons (nothing else)", () => {
     expect.hasAssertions();
-    expect(Object.keys(readJson("vercel.json"))).toEqual(["buildCommand"]);
+    const vj = readJson("vercel.json");
+    expect(Object.keys(vj).sort()).toEqual(["buildCommand", "crons"]);
+    expect(vj.buildCommand).toBe("npm run build");
+    expect(vj.crons).toHaveLength(2);
   });
 });

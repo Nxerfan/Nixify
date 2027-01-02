@@ -203,10 +203,10 @@ describe.skipIf(!RUN)("Import Service — DB integration", () => {
   async function runFullImport(
     userId: number,
     parseResult: ReturnType<typeof parseTxt>,
-    opts: { targetGroupId?: number | null } = {},
+    opts: { targetGroupId?: number | null; updateExisting?: boolean } = {},
   ) {
     const summary = await createImport(buildImportInput(userId, parseResult, opts));
-    const confirmed = await confirmImport(userId, summary.importId, opts.targetGroupId ?? undefined);
+    const confirmed = await confirmImport(userId, summary.importId, opts.targetGroupId ?? undefined, opts.updateExisting === true);
     expect(confirmed.confirmed).toBe(true);
     const result = await processImports();
     return { summary, result };
@@ -694,6 +694,99 @@ describe.skipIf(!RUN)("Import Service — DB integration", () => {
     expect(contact!.marketingStatus).toBe("subscribed"); // preserved
     expect(contact!.marketingConsentSource).toBe("dashboard"); // preserved
     expect(contact!.marketingConsentAt).toBeInstanceOf(Date); // preserved
+  });
+
+  // ===== Audit item 4b — update-existing-contacts mode ====================
+
+  it("CORRECTION (updateExisting: true): duplicate emails UPDATE name/attributes on the retained contact", async () => {
+    // The old behavior was hard-coded: duplicates were marked "existing" and
+    // never updated (processRow skipped them) — there was NO way to refresh
+    // contact data via import. With updateExisting the imported values are
+    // applied (least-destructive merge) and an idempotent
+    // contact.import_updated event records the mutation.
+    const existingEmail = "update-mode@example.com";
+    await upsertContact(userA, {
+      email: existingEmail,
+      name: "Original Name",
+      attributes: { plan: "free" },
+      source: "api" as any,
+    });
+    await db.contact.updateMany({
+      where: { userId: userA, email: existingEmail },
+      data: { marketingStatus: "subscribed", marketingConsentSource: "dashboard", marketingConsentAt: new Date() },
+    });
+
+    const parseResult = parseJson(JSON.stringify([
+      { email: existingEmail, name: "Imported Name", attributes: { plan: "pro" } },
+    ]));
+    await runFullImport(userA, parseResult, { updateExisting: true });
+
+    const contact = await db.contact.findFirst({
+      where: { userId: userA, email: existingEmail },
+    });
+    expect(contact).not.toBeNull();
+    expect(contact!.name).toBe("Imported Name"); // UPDATED
+    expect(contact!.attributes).toEqual({ plan: "pro" }); // UPDATED
+    // Non-file fields are NOT touched by the update mode.
+    expect(contact!.source).toBe("api"); // preserved
+    expect(contact!.marketingStatus).toBe("subscribed"); // preserved
+
+    // Row truth: terminal "existing" (no new contact created).
+    const imp = await db.contactImport.findFirst({ where: { userId: userA } });
+    const row = await db.contactImportRow.findFirst({ where: { importId: imp!.id } });
+    expect(row!.status).toBe("existing");
+
+    // Event truth: one idempotent contact.import_updated event.
+    const events = await db.contactEvent.findMany({
+      where: { contactId: contact!.id, type: "contact.import_updated" },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].dedupeKey).toBe(`import:${imp!.importId}:update:${contact!.id}`);
+  });
+
+  it("updateExisting mode: a null name/attributes in the file leaves the existing values untouched (least-destructive merge)", async () => {
+    const existingEmail = "update-merge@example.com";
+    await upsertContact(userA, {
+      email: existingEmail,
+      name: "Keep Me",
+      attributes: { tier: "gold" },
+      source: "api" as any,
+    });
+    // File provides NO name and NO attributes (txt rows have neither).
+    const parseResult = parseTxt(existingEmail);
+    await runFullImport(userA, parseResult, { updateExisting: true });
+
+    const contact = await db.contact.findFirst({ where: { userId: userA, email: existingEmail } });
+    expect(contact!.name).toBe("Keep Me"); // null in file → preserved
+    expect(contact!.attributes).toEqual({ tier: "gold" }); // null in file → preserved
+  });
+
+  it("updateExisting mode marks matching staged rows 'existing_update' at confirm and keeps them in existingContacts", async () => {
+    const existingEmail = "update-preview@example.com";
+    await upsertContact(userA, { email: existingEmail, name: undefined, source: "api" as any });
+
+    const parseResult = parseJson(JSON.stringify([
+      { email: existingEmail, name: "New Name" },
+    ]));
+    const summary = await createImport(buildImportInput(userA, parseResult));
+
+    // Before confirm: plain "existing" preview.
+    let rows = await getImportRows(userA, summary.importId);
+    expect(rows!.rows[0].previewStatus).toBe("existing");
+
+    await confirmImport(userA, summary.importId, undefined, true);
+
+    // After confirm: the row carries the update marker (schema-free mode
+    // transport) and the summary still counts it as an existing contact.
+    rows = await getImportRows(userA, summary.importId);
+    expect(rows!.rows[0].previewStatus).toBe("existing_update");
+    const detail = await getImport(userA, summary.importId);
+    expect(detail!.existingContacts).toBe(1);
+    expect(detail!.newContacts).toBe(0);
+
+    await processImports();
+    const contact = await db.contact.findFirst({ where: { userId: userA, email: existingEmail } });
+    expect(contact!.name).toBe("New Name");
   });
 
   // ===== Duplicate file rows =============================================

@@ -47,7 +47,9 @@ export async function POST(req: Request) {
     // request count as a real address (the pre-fix path never rate-limited —
     // an existence oracle through rate-limit behavior).
     if (!user) {
-      const limit = await enforceOtpSendLimits(email);
+      // Re-audit OTP-L2 — purpose-qualified buckets; the parity consumption
+      // must hit the SAME purpose-keyed bucket the real path uses.
+      const limit = await enforceOtpSendLimits(email, purpose);
       if (!limit.allowed) {
         return apiError(
           ERROR_CODES.RATE_LIMITED,

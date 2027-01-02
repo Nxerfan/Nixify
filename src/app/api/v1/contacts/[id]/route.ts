@@ -13,6 +13,7 @@ import {
   getContactTimeline,
   MAX_NAME_LENGTH,
   ContactValidationError,
+  ContactConflictError,
 } from "@/lib/contacts";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
@@ -167,6 +168,11 @@ export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest
   } catch (e) {
     if (e instanceof ContactValidationError) {
       return errorResponse(ctx.requestId, 400, "validation_failed", e.message, req, ctx.apiKey.keyId);
+    }
+    if (e instanceof ContactConflictError) {
+      // CORRECTION (audit item 5 — lost-update guard): truthful conflict
+      // instead of a silent last-writer-wins clobber (see updateContact).
+      return errorResponse(ctx.requestId, 409, "conflict", "Contact was modified concurrently. Re-read and retry.", req, ctx.apiKey.keyId);
     }
     return errorResponse(ctx.requestId, 500, "internal_error", "Failed to update contact.", req, ctx.apiKey.keyId);
   }

@@ -41,6 +41,7 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 
 vi.mock("@/lib/entitlements/engine", () => ({
+  getUserPlan: vi.fn(),
   canAccess: vi.fn(),
   checkUsage: vi.fn(),
   peekUsage: vi.fn(),
@@ -141,7 +142,7 @@ import { GET as logsEventsDetailGET } from "@/app/api/dashboard/logs/events/[eve
 import { GET as logsWebhooksGET } from "@/app/api/dashboard/logs/webhooks/route";
 
 const { getAuthenticatedUser } = await import("@/lib/auth/session");
-const { canAccess } = await import("@/lib/entitlements/engine");
+const { canAccess, getUserPlan } = await import("@/lib/entitlements/engine");
 const { validateWebhookDestination } = await import("@/lib/dx/ssrf");
 const {
   generateWebhookSecret,
@@ -179,6 +180,9 @@ function mockParams(id: string, deliveryId?: string): any {
 /** Default happy-path: authenticated user, full entitlements, allowed usage. */
 function setupHappyPath(userId = 1) {
   vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(userId));
+  // Retained-resource read-only layer: the mutation gates resolve the plan
+  // via getUserPlan BEFORE consulting canAccess (default paid plan).
+  vi.mocked(getUserPlan).mockResolvedValue("PRO");
   vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" } as any);
   vi.mocked(validateWebhookDestination).mockResolvedValue({ ok: true });
   vi.mocked(generateWebhookSecret).mockReturnValue("mg_whsec_generated_secret_value");
@@ -743,14 +747,49 @@ describe("Dashboard Webhooks + Logs API (Phase 7)", () => {
     expect(db.webhookEndpoint.create).not.toHaveBeenCalled();
   });
 
-  it("GET /webhooks/:id/deliveries with no WEBHOOK_ENDPOINTS entitlement → 403", async () => {
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" } as any);
+  // CORRECTION (retained-resource read-only layer): the old expectation here
+  // encoded the defect — a downgraded (FREE) account got 403 on the delivery
+  // LOG (a read of its own retained webhook history). The required contract:
+  // reads keep working after downgrade; only mutations are denied.
+  it("downgraded (FREE) user CAN read endpoint deliveries — reads keep working", async () => {
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(db.webhookEndpoint.findFirst).mockResolvedValue(fakeEndpointRow(1, 1) as any);
+    vi.mocked(db.webhookDelivery.findMany).mockResolvedValue([] as any);
     const res = await deliveriesGET(
       mockReq("/api/dashboard/webhooks/1/deliveries"),
       { params: mockParams("1") },
     );
+    expect(res.status).toBe(200);
+  });
+
+  it("downgraded (FREE) user CANNOT PATCH a retained endpoint → 403 retained read-only (gate ADDED — none existed)", async () => {
+    // The PATCH/DELETE [id] routes previously had NO entitlement gate at all:
+    // a downgraded account could keep mutating retained endpoints. The gate
+    // fires AFTER the ownership probe (404 for foreign ids is unchanged).
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(db.webhookEndpoint.findFirst).mockResolvedValue(fakeEndpointRow(1, 1) as any);
+    const res = await detailPATCH(
+      mockReq("/api/dashboard/webhooks/1", { method: "PATCH", body: { events: ["nixify.event.received"] } }),
+      { params: mockParams("1") },
+    );
     expect(res.status).toBe(403);
-    expect(db.webhookDelivery.findMany).not.toHaveBeenCalled();
+    const data = await res.json();
+    expect(data.error.code).toBe("feature_not_available");
+    expect(data.error.message).toMatch(/retained but read-only/i);
+    expect(db.webhookEndpoint.update).not.toHaveBeenCalled();
+  });
+
+  it("downgraded (FREE) user CANNOT DELETE a retained endpoint → 403 retained read-only (gate ADDED — none existed)", async () => {
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(db.webhookEndpoint.findFirst).mockResolvedValue(fakeEndpointRow(1, 1) as any);
+    const res = await detailDELETE(
+      mockReq("/api/dashboard/webhooks/1", { method: "DELETE" }),
+      { params: mockParams("1") },
+    );
+    expect(res.status).toBe(403);
+    const data = await res.json();
+    expect(data.error.message).toMatch(/retained but read-only/i);
+    expect(db.webhookEndpoint.update).not.toHaveBeenCalled();
   });
 
   it("GET /logs/events/:id for non-existent event → 404 (dashboard read, no EVENTS_API entitlement required)", async () => {

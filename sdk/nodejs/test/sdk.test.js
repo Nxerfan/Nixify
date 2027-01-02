@@ -1008,3 +1008,63 @@ describe("re-audit B-1.2 — OTP convenience methods validate fields synchronous
     expect(nixify.apiKey).toBe("mg_live_test123");
   });
 });
+
+// ─── RE-AUDIT round 2: ctor timeout/maxRetries validation + scalar-JSON guard ───
+
+describe("re-audit round 2 — constructor validates timeout/maxRetries", () => {
+  const { Nixify, NixifyError } = require("../index.js");
+
+  it("maxRetries: Infinity throws invalid_max_retries at CONSTRUCTION (pre-fix: unbounded 429 retry loop)", () => {
+    expect(() => new Nixify("mg_live_test123", { maxRetries: Infinity })).toThrow(NixifyError);
+    expect(() => new Nixify("mg_live_test123", { maxRetries: Infinity })).toThrow(/maxRetries/);
+  });
+
+  it("timeout: Infinity / NaN / 0 / negative throw invalid_timeout at CONSTRUCTION (pre-fix: broken abort timer)", () => {
+    for (const bad of [Infinity, NaN, 0, -5, "5000"]) {
+      expect(() => new Nixify("mg_live_test123", { timeout: bad }), `timeout=${bad}`).toThrow(/timeout/);
+    }
+  });
+
+  it("valid finite timeout + integer maxRetries still construct", () => {
+    expect(() => new Nixify("mg_live_test123", { timeout: 5000, maxRetries: 3 })).not.toThrow();
+  });
+});
+
+describe("re-audit round 2 — scalar JSON 2xx body is NOT success", () => {
+  const { Nixify, NixifyError } = require("../index.js");
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  async function withBody(body, contentType = "application/json") {
+    const nixify = new Nixify("mg_live_test123", { maxRetries: 0 });
+    globalThis.fetch = async () => ({
+      status: 200,
+      ok: true,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? contentType : null) },
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+    return nixify.otp.send({ email: "user@example.com" });
+  }
+
+  it("a scalar `123` 2xx body throws invalid_response (pre-fix: resolved 123 as success)", async () => {
+    await expect(withBody(123)).rejects.toBeInstanceOf(NixifyError);
+    await expect(withBody(123)).rejects.toThrow(/non-object JSON body/);
+  });
+
+  it("a `\"ok\"` string and `true` 2xx body are failures too", async () => {
+    await expect(withBody("ok")).rejects.toThrow(/non-object JSON body/);
+    await expect(withBody(true)).rejects.toThrow(/non-object JSON body/);
+  });
+
+  it("an ARRAY body is rejected (not a valid Nixify response shape)", async () => {
+    await expect(withBody([1, 2])).rejects.toThrow(/non-object JSON body/);
+  });
+
+  it("a normal object body still succeeds", async () => {
+    await expect(withBody({ otp_request_id: "otp-1", request_id: "r" })).resolves.toBeTruthy();
+  });
+});
