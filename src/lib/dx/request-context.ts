@@ -193,7 +193,22 @@ export function withApiKey(
         res.headers.set("Retry-After", String(hourly.retryAfterSeconds ?? 60));
         return res;
       }
-      entitlement = await checkUsage(apiKey.userId, FEATURE_KEYS.API_MESSAGES);
+      if (apiKey.environment === "development") {
+        // Re-audit OTP-B2 — SANDBOX REQUESTS DO NOT CONSUME REAL QUOTA. A
+        // dev (mg_test_) key runs the documented sandbox surface ("without
+        // sending real emails or consuming real quotas" — src/lib/dx/
+        // sandbox.ts), yet its requests consumed the owner's monthly
+        // API_MESSAGES counter exactly like live traffic: sandbox testing
+        // burned real quota. Dev keys are structurally confined to
+        // non-production runtimes (verifyApiKey env gate), so exempting them
+        // here cannot leak production volume. The per-KEY burst + hourly
+        // buckets above still bound sandbox request rate/volume — sandbox
+        // OTP rows are additionally capped by the dedicated sandbox
+        // issuance limits (enforceOtpSandboxLimits).
+        entitlement = { allowed: true, remaining: "unlimited", resetAt: null };
+      } else {
+        entitlement = await checkUsage(apiKey.userId, FEATURE_KEYS.API_MESSAGES);
+      }
     } else {
       // SYSTEM KEY (no owner) — M-Auth-5 (deep audit): previously these keys
       // were TRULY unlimited (no plan, no quota, no per-key budget) — an

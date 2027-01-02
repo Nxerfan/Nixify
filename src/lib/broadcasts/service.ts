@@ -47,6 +47,7 @@ import {
   BROADCAST_BATCH_SIZE,
   BROADCAST_STALE_LOCK_TIMEOUT_MS,
   BROADCAST_DISPATCH_TIMEOUT_MS,
+  BROADCAST_UNKNOWN_HARD_AGE_MS,
   BROADCAST_REVIEW_THRESHOLD,
   SEND_ERROR_CODES,
   IDEMPOTENCY_KEY_MIN,
@@ -634,7 +635,7 @@ export async function launchBroadcast(
       }
 
       // CAS: only transition draft → queued/review_pending.
-      const claimed = await tx.broadcast.updateMany({
+      let claimed = await tx.broadcast.updateMany({
         where: { id: broadcast.id, status: BROADCAST_STATUSES.DRAFT },
         data: {
           // Tentatively queued — we'll downgrade to review_pending if the count
@@ -676,7 +677,24 @@ export async function launchBroadcast(
             requiresReview: current.status === BROADCAST_STATUSES.REVIEW_PENDING,
           };
         }
-        throw new BroadcastValidationError("Broadcast is no longer in draft status (concurrent launch).");
+        // Re-audit BC-A5 — the CAS winner ABORTED (its transaction rolled
+        // back and the row is still draft). The old code threw "Broadcast is
+        // no longer in draft status (concurrent launch)" — a FALSE statement
+        // about a still-draft broadcast. Retry the CAS once instead.
+        if (current && current.status === BROADCAST_STATUSES.DRAFT) {
+          claimed = await tx.broadcast.updateMany({
+            where: { id: broadcast.id, status: BROADCAST_STATUSES.DRAFT },
+            data: {
+              status: BROADCAST_STATUSES.QUEUED,
+              reviewStatus: REVIEW_STATUSES.NOT_REQUIRED,
+              launchedAt: now,
+              scheduledAt: opts.scheduledAt ?? null,
+            },
+          });
+        }
+        if (claimed.count === 0) {
+          throw new BroadcastValidationError("Broadcast is no longer in draft status (concurrent launch).");
+        }
       }
 
       // DB-side audience snapshot via INSERT...SELECT...ON CONFLICT DO NOTHING.
@@ -887,6 +905,22 @@ export async function cancelBroadcast(
         newStatus = cancelled ? BROADCAST_STATUSES.CANCELLED : currentBroadcast.status;
       }
 
+      // Re-audit BC-A5 — a cancelled campaign must not leave PENDING
+      // recipients behind: they can never be claimed (the scheduler never
+      // selects a cancelled campaign), so pendingCount stayed > 0 forever and
+      // the derived recipient counts lied about the campaign. Terminal-ize
+      // them INSIDE the same transaction (never re-claimed, never sent).
+      if (cancelled) {
+        await tx.broadcastRecipient.updateMany({
+          where: { broadcastId: broadcast.id, status: RECIPIENT_STATUSES.PENDING },
+          data: {
+            status: RECIPIENT_STATUSES.SKIPPED,
+            skipReason: SKIP_REASONS.BROADCAST_CANCELLED,
+            updatedAt: now,
+          },
+        });
+      }
+
       // Persist idempotency outcome INSIDE the same transaction, while the lock is held.
       if (keyHash) {
         await tx.broadcastMutationIdempotency.create({
@@ -932,8 +966,10 @@ export async function cancelBroadcast(
  * by `recoverStaleRecipients()` (processing only — NOT dispatching).
  */
 export async function claimRecipientBatch(broadcastId: number, workerId: string, batchSize: number = BROADCAST_BATCH_SIZE): Promise<number[]> {
+  // Re-audit BC-A1-b — capped rows are not claim candidates at all (belt and
+  // braces alongside recoverStaleRecipients' terminal-fail at the cap).
   const candidates = await db.broadcastRecipient.findMany({
-    where: { broadcastId, status: RECIPIENT_STATUSES.PENDING },
+    where: { broadcastId, status: RECIPIENT_STATUSES.PENDING, attempts: { lt: MAX_RECIPIENT_ATTEMPTS } },
     orderBy: { id: "asc" },
     take: batchSize,
     select: { id: true },
@@ -970,16 +1006,40 @@ export async function recoverStaleRecipients(): Promise<number> {
   const cutoff = new Date(Date.now() - BROADCAST_STALE_LOCK_TIMEOUT_MS);
   const stale = await db.broadcastRecipient.findMany({
     where: { status: RECIPIENT_STATUSES.PROCESSING, lockedAt: { lt: cutoff } },
-    select: { id: true },
+    select: { id: true, attempts: true },
   });
   let recovered = 0;
+  const now = new Date();
   for (const row of stale) {
+    // Re-audit BC-A1-b — the re-pend is ATTEMPTS-BOUNDED. Pre-dispatch
+    // exceptions (JWE mint failure, eligibility DB error, ...) used to leave
+    // the row in `processing` with attempts untouched (attempts was only
+    // incremented at the dispatching CAS), so recoverStaleRecipients
+    // re-pended it unconditionally and claimRecipientBatch re-claimed it:
+    // a PERSISTENT pre-dispatch failure looped claim→throw→stale-repend
+    // every cycle forever, wedging the campaign in `sending` with no
+    // diagnostic. Claim-phase failures now consume attempt slots too; at
+    // the cap the row goes TERMINAL failed (never re-queued).
+    if (row.attempts >= MAX_RECIPIENT_ATTEMPTS) {
+      const failed = await db.broadcastRecipient.updateMany({
+        where: { id: row.id, status: RECIPIENT_STATUSES.PROCESSING, lockedAt: { lt: cutoff } },
+        data: {
+          status: RECIPIENT_STATUSES.FAILED,
+          errorCode: SEND_ERROR_CODES.UNKNOWN,
+          attemptedAt: now,
+          failedAt: now,
+        },
+      });
+      if (failed.count === 1) recovered++;
+      continue;
+    }
     const result = await db.broadcastRecipient.updateMany({
       where: { id: row.id, status: RECIPIENT_STATUSES.PROCESSING, lockedAt: { lt: cutoff } },
       data: {
         status: RECIPIENT_STATUSES.PENDING,
         lockedAt: null,
         lockedBy: null,
+        attempts: { increment: 1 },
       },
     });
     if (result.count === 1) recovered++;
@@ -1017,15 +1077,27 @@ export async function recoverAbandonedDispatches(): Promise<number> {
     // BLOCKER #3: skip recipients whose EmailDelivery is in `unknown` state.
     // Provider.send() succeeded but DB persistence failed — the email may
     // have been delivered. Auto-failing would be incorrect.
+    //
+    // Re-audit BC-A1 — the skip is TIME-BOUNDED. No operator surface resolves
+    // `unknown` rows and (with the default SMTP provider) no webhook ever
+    // advances them: the recipient stayed DISPATCHING forever, the campaign
+    // never finalized, and the scheduler selected the zombie campaign every
+    // cron tick. After BROADCAST_UNKNOWN_HARD_AGE_MS the recipient goes
+    // TERMINAL failed/provider_outcome_unknown (audit fields preserved —
+    // never re-queued, never re-sent; the ambiguous outcome is disclosed in
+    // the errorCode).
     const unknownDelivery = await db.emailDelivery.findFirst({
       where: {
         userId: row.userId,
         broadcastRecipientId: row.id,
         currentStatus: DELIVERY_STATUSES.UNKNOWN,
       },
-      select: { id: true },
+      select: { id: true, createdAt: true },
     });
-    if (unknownDelivery) {
+    const unknownStillPending =
+      unknownDelivery !== null &&
+      Date.now() - unknownDelivery.createdAt.getTime() < BROADCAST_UNKNOWN_HARD_AGE_MS;
+    if (unknownStillPending) {
       // Skip — leave in DISPATCHING for manual intervention. The recipient
       // is NOT retried (dispatching is terminal w.r.t. auto-requeue).
       continue;
@@ -1388,6 +1460,32 @@ async function processRecipient(
     return;
   }
 
+  // Re-audit BC-A4 — POST-CLAIM SUPPRESSION RECHECK (mirrors M-Messaging-4 on
+  // the transactional path). The pre-claim eligibility check (above) ran
+  // BEFORE the JWE mint, the render, and the dispatching CAS; an unsubscribe
+  // or suppression that commits during that window used to be ignored and
+  // the email still went out. Re-run the SAME gate now — after the dispatching
+  // CAS (single-flight: no concurrent worker can slip past) and BEFORE quota
+  // consumption (no unit to refund on a late block). Runs from the dispatching
+  // state, so the skip transition is the dispatching-scoped one.
+  {
+    // Re-audit BC-A4 TEST-ONLY fault: the recheck observes an ineligible
+    // recipient deterministically (the pre-CAS window race cannot be
+    // interleaved externally). NODE_ENV-guarded (see test-fault.ts).
+    const fault = __getDeliverabilityTestFault();
+    const postCasEligibility =
+      fault === "broadcast-post-cas-suppressed"
+        ? { eligible: false, reason: "suppressed" as const }
+        : await getMarketingEligibility(recipient.userId, recipient.contactId);
+    if (!postCasEligibility.eligible) {
+      const reason =
+        postCasEligibility.reason === "suppressed" ? SKIP_REASONS.SUPPRESSED : SKIP_REASONS.NOT_SUBSCRIBED;
+      const won = await markRecipientSkippedFromDispatching(recipientId, workerId, reason);
+      if (won) result.skipped++;
+      return;
+    }
+  }
+
   // We are now the exclusive dispatcher. Consume quota.
   const usage = await checkUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
   if (!usage.allowed) {
@@ -1415,6 +1513,12 @@ async function processRecipient(
           status: RECIPIENT_STATUSES.PENDING,
           lockedAt: null,
           lockedBy: null,
+          // Re-audit BC-A5 — a quota pause is NOT a provider dispatch attempt.
+          // Undo the dispatching-CAS increment so the cap stays meaningful for
+          // genuine provider re-queues (a recipient paused 3x by quota used to
+          // burn the whole attempts budget and later be denied a legitimate
+          // provider_retryable re-queue).
+          attempts: { decrement: 1 },
         },
       });
       // Set quotaPaused only if we actually won the sending → paused_quota CAS,
@@ -1448,6 +1552,9 @@ async function processRecipient(
           status: RECIPIENT_STATUSES.PENDING,
           lockedAt: null,
           lockedBy: null,
+          // Re-audit BC-A5 — a rate-limit pause is NOT a provider dispatch
+          // attempt either (see the quota-pause note above).
+          attempts: { decrement: 1 },
         },
       });
       return;

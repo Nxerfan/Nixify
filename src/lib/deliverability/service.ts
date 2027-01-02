@@ -1267,6 +1267,7 @@ async function lookupDeliveryEmail(
     where: { userId_id: { userId, id: deliveryId } },
     select: {
       sourceType: true,
+      sourceId: true,
       broadcastRecipientId: true,
       emailMessageId: true,
     },
@@ -1294,6 +1295,22 @@ async function lookupDeliveryEmail(
     });
     if (!msg || msg.userId !== userId) return null;
     return msg.toEmail;
+  }
+  // Re-audit OTP-A2 — OTP deliveries resolve their recipient too. The OTP
+  // path records EmailDelivery rows (sourceType 'otp', sourceId =
+  // OtpCode.requestId) precisely so OTP bounces/complaints flow through the
+  // SAME provider-event + suppression machinery — but this resolver returned
+  // null for OTP, so ingestProviderEvent's suppression block silently did
+  // nothing for OTP mail: a complaint or hard bounce on an OTP email NEVER
+  // suppressed the address (OTP was the only mail class whose bounces could
+  // not drive suppression at all). OtpCode.requestId is @unique — resolve by
+  // it directly (tenant isolation: the delivery row is already userId-scoped).
+  if (delivery.sourceType === DELIVERY_SOURCES.OTP && delivery.sourceId) {
+    const otp = await tx.otpCode.findUnique({
+      where: { requestId: delivery.sourceId },
+      select: { targetEmail: true },
+    });
+    return otp?.targetEmail ?? null;
   }
   return null;
 }

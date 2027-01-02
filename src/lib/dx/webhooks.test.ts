@@ -847,6 +847,56 @@ describe.skipIf(!RUN)("Phase 7 Webhook system — DB integration", () => {
   // SECTION: Safe error classification (section 20)
   // ====================================================================
 
+  describe("Re-audit WH — per-job batch isolation", () => {
+    it("a POISON job (undecryptable secret envelope) does not abort the batch: healthy jobs deliver, poison goes terminal", async () => {
+      // FAIL-OLD: processOneJob's helpers re-throw on persist failure and
+      // decryptWebhookSecret throws LOUD on a tampered envelope — the old
+      // loop had NO per-job try/catch, so the first poison job aborted the
+      // whole batch (processWebhookQueue rejected, healthy jobs stalled).
+      const epHealthy = await createEndpoint({ userId: userA, events: "*" });
+      const epPoison = await createEndpoint({ userId: userA, events: "*" });
+
+      const ev1 = makeEvent();
+      const ev2 = makeEvent();
+      await scheduleUserWebhookDeliveries(userA, ev1); // both endpoints match
+      await scheduleUserWebhookDeliveries(userA, ev2); // both endpoints match
+
+      // NOW corrupt the poison endpoint's encrypted secret (auth-tag
+      // corruption): signing happens at ATTEMPT time, so the poison
+      // endpoint's jobs throw inside processOneJob while the healthy ones
+      // deliver. (Scheduling itself decrypts — the corruption must come
+      // after scheduling.)
+      const { encryptWebhookSecret } = await import("@/lib/dx/webhook-secret-crypto");
+      await db.webhookEndpoint.update({
+        where: { id: epPoison.id },
+        data: { secret: encryptWebhookSecret(epPoison.secret).slice(0, -4) + "AAAA" },
+      });
+
+      const result = await processWebhookQueue(); // must RESOLVE (old: rejected)
+
+      // 4 jobs claimed (2 events x 2 endpoints): 2 healthy delivered, 2 poison failed.
+      expect(result.processed).toBe(4);
+      expect(result.delivered).toBe(2);
+      expect(result.failed).toBe(2);
+
+      // Healthy endpoint's queue rows are done; poison rows are TERMINAL failed.
+      const healthy = await db.webhookQueue.findMany({ where: { endpointId: epHealthy.id } });
+      expect(healthy.every((j) => j.status === "done")).toBe(true);
+      const poison = await db.webhookQueue.findMany({ where: { endpointId: epPoison.id } });
+      expect(poison.length).toBe(2);
+      expect(poison.every((j) => j.status === "failed")).toBe(true);
+      expect(poison.every((j) => j.lastError === "configuration_error")).toBe(true);
+
+      // The delivery rows for the poison jobs are terminal too (no orphans).
+      const poisonDeliveries = await db.webhookDelivery.findMany({ where: { endpointId: epPoison.id } });
+      expect(poisonDeliveries.length).toBe(2);
+      expect(poisonDeliveries.every((d) => d.status === "failed")).toBe(true);
+
+      // The healthy endpoint's HTTP attempts really happened (2 events).
+      expect(vi.mocked(pinnedWebhookFetch).mock.calls.filter((c) => String(c[0]).includes("example.com")).length).toBe(2);
+    });
+  });
+
   describe("Safe error persistence", () => {
     it("classifyFetchError: timeout error → 'timeout'", () => {
       const err = new Error("Request timed out after 10000ms");

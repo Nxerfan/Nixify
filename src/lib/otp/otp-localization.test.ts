@@ -1359,6 +1359,13 @@ describe.skipIf(!RUN)("OTP delivery-state-machine integration (M-DOTP-3)", () =>
   });
 
   it("M-DOTP-3: an OTP transport failure is recorded on the delivery row (failed, safe classification)", async () => {
+    // Re-audit OTP-A1 — CORRECTED CONTRACT (the old assertion encoded the
+    // defect): a synchronous 5xx reject is a REAL BOUNCE, not a neutral
+    // "failed" row. The OTP path now drives the SAME synchronous-bounce
+    // machinery as the transactional/broadcast paths — the delivery
+    // transitions queued→bounced AND the address gets a hard_bounce
+    // suppression (previously: no bounce event, no suppression — the OTP
+    // class never stopped burning sender reputation on a dead address).
     const userId = await makeUser("fail");
     const { transport } = makeTestTransport({ fail: true });
     const email = `otp-dotp3-fail-${Date.now()}@example.com`;
@@ -1374,9 +1381,85 @@ describe.skipIf(!RUN)("OTP delivery-state-machine integration (M-DOTP-3)", () =>
       where: { userId, sourceType: "otp" },
     });
     expect(row).not.toBeNull();
-    expect(row!.currentStatus).toBe("failed");
-    expect(row!.failedAt).not.toBeNull();
-    expect(row!.lastErrorCode).toBeTruthy();
+    expect(row!.currentStatus).toBe("bounced"); // hard 5xx reject — bounced
+    expect(row!.bouncedAt).not.toBeNull();
+    expect(row!.lastErrorCode).toBe("bounce_hard");
+
+    // The hard bounce produced a real suppression for the address.
+    const suppression = await db.suppressionEntry.findFirst({
+      where: { userId, email },
+    });
+    expect(suppression).not.toBeNull();
+    expect(suppression!.reason).toBe("hard_bounce");
+
+    // Re-audit OTP-A4 — the code never reached the mailbox: the row is dead
+    // (consumed) and can never be verified by anyone who learns it.
+    const otpRow = await db.otpCode.findFirst({ where: { userId, targetEmail: email } });
+    expect(otpRow).not.toBeNull();
+    expect(otpRow!.consumedAt).not.toBeNull();
+
+    // The OtpEvent audit trail carries the safe bounce classification
+    // (never the raw SMTP response text).
+    const event = await db.otpEvent.findFirst({
+      where: { requestId: otpRow!.requestId, eventType: "sent", status: "error" },
+    });
+    expect(event).not.toBeNull();
+    expect(event!.detail).toBe("otp_bounce_hard");
+  });
+
+  it("re-audit OTP-A3: a transport that RESOLVES with the recipient rejected[] is NOT success — same bounce + suppression machinery", async () => {
+    const userId = await makeUser("resolvedreject");
+    const email = `otp-dotp3-resolved-${Date.now()}@example.com`;
+    const transport = {
+      send: async (msg: MailMessage) => ({
+        messageId: "test-resolved",
+        accepted: [],
+        rejected: [
+          { recipient: String(msg.to ?? "").toLowerCase(), response: "550 5.1.1 User unknown" },
+        ],
+      }),
+    };
+
+    await expect(
+      issueOtp({
+        email, purpose: "login", userId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow("otp_recipient_rejected");
+
+    // Same contract as a thrown 5xx: bounced + suppressed + dead code.
+    const row = await db.emailDelivery.findFirst({ where: { userId, sourceType: "otp" } });
+    expect(row!.currentStatus).toBe("bounced");
+    const suppression = await db.suppressionEntry.findFirst({ where: { userId, email } });
+    expect(suppression!.reason).toBe("hard_bounce");
+    const otpRow = await db.otpCode.findFirst({ where: { userId, targetEmail: email } });
+    expect(otpRow!.consumedAt).not.toBeNull();
+  });
+
+  it("re-audit OTP-A1: a transport CONFIGURATION failure (EAUTH) does NOT suppress — delivery failed, no bounce event", async () => {
+    const userId = await makeUser("eauth");
+    const email = `otp-dotp3-eauth-${Date.now()}@example.com`;
+    const transport = {
+      send: async () => {
+        throw Object.assign(new Error("535 Authentication failed"), {
+          code: "EAUTH",
+        });
+      },
+    };
+
+    await expect(
+      issueOtp({
+        email, purpose: "login", userId, locale: "en",
+        transport, skipEmailRateLimit: true, ip: null,
+      }),
+    ).rejects.toThrow();
+
+    const row = await db.emailDelivery.findFirst({ where: { userId, sourceType: "otp" } });
+    expect(row!.currentStatus).toBe("failed"); // config error — no bounce semantics
+    const suppression = await db.suppressionEntry.findFirst({ where: { userId, email } });
+    expect(suppression).toBeNull(); // never suppress on a configuration error
+    const otpRow = await db.otpCode.findFirst({ where: { userId, targetEmail: email } });
+    expect(otpRow!.consumedAt).not.toBeNull();
   });
 
   it("M-DOTP-3: a COMPLAINT recorded by ANOTHER tenant blocks OTP issue for the same email (the old gate was tenant-scoped + ownerless-skipping)", async () => {
@@ -1409,5 +1492,71 @@ describe.skipIf(!RUN)("OTP delivery-state-machine integration (M-DOTP-3)", () =>
     expect(
       await db.emailDelivery.count({ where: { userId: otpUserId, sourceType: "otp" } }),
     ).toBe(0);
+  });
+
+  // ---- Re-audit OTP-B1/B2 — platform-wide OTP quota + sandbox limits ------
+
+  it("re-audit OTP-B1: the platform-wide hourly OTP ceiling denies sends when the system bucket is exhausted", async () => {
+    const { RATE_LIMITS, enforceOtpSendLimits } = await import("@/lib/ratelimit");
+    // Pre-exhaust the GLOBAL hourly bucket (single platform-wide key).
+    await db.$executeRaw`
+      INSERT INTO "RateLimitBucket" ("key", "count", "windowStart")
+      VALUES ('otp_send_global_hour', ${RATE_LIMITS.OTP_GLOBAL_PER_HOUR}, NOW())
+      ON CONFLICT ("key") DO UPDATE SET "count" = ${RATE_LIMITS.OTP_GLOBAL_PER_HOUR}, "windowStart" = NOW()
+    `;
+    try {
+      const result = await enforceOtpSendLimits(`otp-global-${Date.now()}@example.com`);
+      expect(result.allowed).toBe(false);
+      expect(result.limit).toBe(RATE_LIMITS.OTP_GLOBAL_PER_HOUR);
+    } finally {
+      await db.rateLimitBucket.deleteMany({ where: { key: "otp_send_global_hour" } });
+    }
+  });
+
+  it("re-audit OTP-B1: the platform-wide daily ceiling denies sends when the day bucket is exhausted (hour OK)", async () => {
+    const { RATE_LIMITS, enforceOtpSendLimits } = await import("@/lib/ratelimit");
+    await db.$executeRaw`
+      INSERT INTO "RateLimitBucket" ("key", "count", "windowStart")
+      VALUES ('otp_send_global_day', ${RATE_LIMITS.OTP_GLOBAL_PER_DAY}, NOW())
+      ON CONFLICT ("key") DO UPDATE SET "count" = ${RATE_LIMITS.OTP_GLOBAL_PER_DAY}, "windowStart" = NOW()
+    `;
+    try {
+      const result = await enforceOtpSendLimits(`otp-global-day-${Date.now()}@example.com`);
+      expect(result.allowed).toBe(false);
+      expect(result.limit).toBe(RATE_LIMITS.OTP_GLOBAL_PER_DAY);
+    } finally {
+      await db.rateLimitBucket.deleteMany({ where: { key: "otp_send_global_day" } });
+    }
+  });
+
+  it("re-audit OTP-B1: a normal send is still allowed when the system buckets have headroom", async () => {
+    const { enforceOtpSendLimits } = await import("@/lib/ratelimit");
+    const result = await enforceOtpSendLimits(`otp-global-ok-${Date.now()}@example.com`);
+    expect(result.allowed).toBe(true);
+  });
+
+  it("re-audit OTP-B2: the sandbox per-email issuance limit trips after the 5th request", async () => {
+    const { enforceOtpSandboxLimits, OtpSandboxRateLimitError } = await import("@/lib/ratelimit");
+    const email = `otp-sandbox-peremail-${Date.now()}@example.com`;
+    for (let i = 0; i < 5; i++) {
+      await enforceOtpSandboxLimits(email); // within the per-minute cap
+    }
+    await expect(enforceOtpSandboxLimits(email)).rejects.toBeInstanceOf(OtpSandboxRateLimitError);
+  });
+
+  it("re-audit OTP-B2: the sandbox platform-wide daily cap denies a fresh email when the day bucket is exhausted", async () => {
+    const { OTP_SANDBOX_LIMITS, enforceOtpSandboxLimits, OtpSandboxRateLimitError } = await import("@/lib/ratelimit");
+    await db.$executeRaw`
+      INSERT INTO "RateLimitBucket" ("key", "count", "windowStart")
+      VALUES ('otp_sandbox_global_day', ${OTP_SANDBOX_LIMITS.GLOBAL_PER_DAY}, NOW())
+      ON CONFLICT ("key") DO UPDATE SET "count" = ${OTP_SANDBOX_LIMITS.GLOBAL_PER_DAY}, "windowStart" = NOW()
+    `;
+    try {
+      await expect(
+        enforceOtpSandboxLimits(`otp-sandbox-day-${Date.now()}@example.com`),
+      ).rejects.toBeInstanceOf(OtpSandboxRateLimitError);
+    } finally {
+      await db.rateLimitBucket.deleteMany({ where: { key: "otp_sandbox_global_day" } });
+    }
   });
 });

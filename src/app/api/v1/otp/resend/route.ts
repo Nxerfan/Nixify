@@ -10,7 +10,7 @@ import {
 import { getSandboxSimulation, type SandboxSimulation } from "@/lib/dx/sandbox";
 import { deliverWebhook, type WebhookEvent } from "@/lib/dx/webhooks";
 import { issueOtp } from "@/lib/otp/verifier";
-import { enforceOtpSendLimits } from "@/lib/ratelimit";
+import { enforceOtpSendLimits, enforceOtpSandboxLimits, OtpSandboxRateLimitError } from "@/lib/ratelimit";
 import { generateOtpCode, hashOtpCode } from "@/lib/otp/generator";
 import { db } from "@/lib/db";
 
@@ -123,7 +123,26 @@ export const POST = withApiKey(
     let sandboxCode: string | undefined;
 
     if (isDev) {
-      const issued = await issueSandboxOtp(email, purpose, ctx.ip, ctx.apiKey.userId ?? null);
+      let issued;
+      try {
+        issued = await issueSandboxOtp(email, purpose, ctx.ip, ctx.apiKey.userId ?? null);
+      } catch (e) {
+        // Re-audit OTP-B2 — sandbox issuance is rate-limited (per-email +
+        // platform-wide daily cap); same 429 contract as the production path.
+        if (e instanceof OtpSandboxRateLimitError) {
+          const res = errorResponse(
+            ctx.requestId,
+            429,
+            "rate_limited",
+            "Sandbox OTP limit exceeded. Please retry later.",
+            req,
+            ctx.apiKey.keyId,
+          );
+          res.headers.set("Retry-After", String(e.retryAfterSeconds));
+          return res;
+        }
+        throw e;
+      }
       requestId = issued.requestId;
       expiresAt = issued.expiresAt;
       sandboxCode = issued.code;
@@ -244,6 +263,10 @@ async function issueSandboxOtp(
   ip: string | null,
   userId: number | null = null,
 ) {
+  // Re-audit OTP-B2 — sandbox sends write REAL OTP rows and were entirely
+  // unlimited. Both ceilings are DB-backed and fail-closed; the caller maps
+  // the marker error to 429.
+  await enforceOtpSandboxLimits(email);
   const code = generateOtpCode();
   const codeHash = hashOtpCode(code);
   const now = new Date();

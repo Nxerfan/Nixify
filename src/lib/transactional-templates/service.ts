@@ -24,6 +24,9 @@ import { db } from "@/lib/db";
 import {
   MAX_NAME_LENGTH,
   MAX_DESCRIPTION_LENGTH,
+  MAX_SUBJECT_LENGTH,
+  MAX_HTML_BYTES,
+  MAX_TEXT_BYTES,
   type CreateTemplateInput,
   type PatchTemplateInput,
 } from "./validation";
@@ -143,6 +146,28 @@ export const TEMPLATE_VERSION_RETENTION = 50;
 // ---- Create (section 22) ---------------------------------------------------
 
 /**
+ * Re-audit TP-B1 — SERVICE-LAYER content caps (defense-in-depth; see the
+ * createTemplate/updateTemplate call sites). Mirrors the zod route schemas'
+ * budget so no future internal caller (seed, import, admin tool) can
+ * silently bypass the 200 / 100 KB / 50 KB content caps.
+ */
+function assertTemplateContentCaps(
+  subject: string | undefined,
+  html: string | undefined | null,
+  text: string | undefined | null,
+): void {
+  if (subject !== undefined && subject.length > MAX_SUBJECT_LENGTH) {
+    throw new TemplateValidationError(`Subject must be at most ${MAX_SUBJECT_LENGTH} characters.`);
+  }
+  if (html !== undefined && html !== null && Buffer.byteLength(html, "utf8") > MAX_HTML_BYTES) {
+    throw new TemplateValidationError(`HTML must be at most ${MAX_HTML_BYTES} bytes.`);
+  }
+  if (text !== undefined && text !== null && Buffer.byteLength(text, "utf8") > MAX_TEXT_BYTES) {
+    throw new TemplateValidationError(`Text must be at most ${MAX_TEXT_BYTES} bytes.`);
+  }
+}
+
+/**
  * Create a template + version 1 atomically.
  * Sanitizes the HTML before storage, extracts variables from subject+html+text.
  */
@@ -150,6 +175,14 @@ export async function createTemplate(
   userId: number,
   input: CreateTemplateInput,
 ): Promise<CreateResult> {
+  // Re-audit TP-B1 — SERVICE-LAYER content caps (defense-in-depth). The caps
+  // were enforced ONLY in the zod route schemas: today every production
+  // caller is one of the two zod-guarded routes, but any future internal
+  // caller (seed, import, admin tool) would have silently bypassed the
+  // 200/100KB/50KB content budget. Mirror validateVariableValues' two-layer
+  // enforcement: the service re-checks BEFORE sanitize/persist.
+  assertTemplateContentCaps(input.subject, input.html, input.text);
+
   // Slug uniqueness is enforced at the DB level (@@unique([userId, slug])).
   // We catch P2002 and throw a friendly validation error.
 
@@ -358,6 +391,13 @@ export async function updateTemplate(
   templateId: number,
   input: PatchTemplateInput,
 ): Promise<UpdateResult> {
+  // Re-audit TP-B1 — service-layer content caps (see createTemplate).
+  assertTemplateContentCaps(
+    input.subject ?? undefined,
+    input.html ?? undefined,
+    input.text ?? undefined,
+  );
+
   const template = await db.transactionalTemplate.findFirst({
     where: { id: templateId, userId },
   });

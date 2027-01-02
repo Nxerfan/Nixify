@@ -661,6 +661,31 @@ describe("Dashboard Templates API", () => {
     expect(renderTransactionalTemplate).toHaveBeenCalled();
   });
 
+  it("re-audit TP-B2: the preview response RE-SANITIZES rendered HTML — post-substitution scheme injection is stripped (send-path contract)", async () => {
+    // FAIL-OLD: the old preview returned rendered.html verbatim. The send
+    // path (messaging service step 6 / broadcast renderer step 3) re-sanitizes
+    // AFTER substitution precisely because a variable value can inject a
+    // scheme into an attribute (href="{{u}}" + u="javascript:...").
+    vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
+    vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    vi.mocked(renderTransactionalTemplate).mockReturnValue({
+      ok: true,
+      subject: "Injected",
+      html: '<a href="javascript:alert(1)">x</a>',
+      text: "x",
+    });
+
+    const res = await previewPOST(
+      mockReq("/api/dashboard/templates/preview", {
+        method: "POST",
+        body: { subject: "Hi", html: "<p>Hi {{u}}</p>", variables: { u: "javascript:alert(1)" } },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.html).not.toContain("javascript:");
+  });
+
   it("POST preview NEVER calls any mail transport — response is render-only", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });

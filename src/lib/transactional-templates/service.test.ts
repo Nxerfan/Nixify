@@ -779,4 +779,70 @@ describe.skipIf(!RUN)("Transactional Templates Service", () => {
       expect(pageBeyond!.total).toBe(3);
     });
   });
+
+  // ---- Re-audit TP-B1 — service-layer content caps (defense-in-depth) ----
+
+  describe("Re-audit TP-B1 — service-layer content caps", () => {
+    it("createTemplate enforces the 100KB HTML cap at the SERVICE layer (no route schema required)", async () => {
+      const oversized = "<p>" + "x".repeat(100 * 1024) + "</p>";
+      await expect(
+        createTemplate(userA, {
+          name: "Oversized Html",
+          slug: "cap-html-" + Date.now(),
+          subject: "S",
+          html: oversized,
+        }),
+      ).rejects.toBeInstanceOf(TemplateValidationError);
+      // Nothing persisted.
+      expect(
+        await db.transactionalTemplate.count({ where: { userId: userA, slug: { startsWith: "cap-html-" } } }),
+      ).toBe(0);
+    });
+
+    it("createTemplate enforces the 50KB text cap at the SERVICE layer", async () => {
+      const oversizedText = "y".repeat(50 * 1024 + 1);
+      await expect(
+        createTemplate(userA, {
+          name: "Oversized Text",
+          slug: "cap-text-" + Date.now(),
+          subject: "S",
+          html: "<p>ok</p>",
+          text: oversizedText,
+        }),
+      ).rejects.toBeInstanceOf(TemplateValidationError);
+    });
+
+    it("createTemplate enforces the 200-char subject cap at the SERVICE layer", async () => {
+      await expect(
+        createTemplate(userA, {
+          name: "Oversized Subject",
+          slug: "cap-subject-" + Date.now(),
+          subject: "s".repeat(201),
+          html: "<p>ok</p>",
+        }),
+      ).rejects.toBeInstanceOf(TemplateValidationError);
+    });
+
+    it("updateTemplate enforces the caps too (a future internal caller cannot bypass via PATCH)", async () => {
+      const { template } = await createTemplate(userA, {
+        name: "Cap Update",
+        slug: "cap-update-" + Date.now(),
+        subject: "S",
+        html: "<p>ok</p>",
+      });
+      await expect(
+        updateTemplate(userA, template.id, { html: "<p>" + "x".repeat(100 * 1024) + "</p>" }),
+      ).rejects.toBeInstanceOf(TemplateValidationError);
+    });
+
+    it("normal-sized content still persists (caps are an upper bound, not a regression)", async () => {
+      const created = await createTemplate(userA, {
+        name: "Cap Ok",
+        slug: "cap-ok-" + Date.now(),
+        subject: "S",
+        html: "<p>ok</p>",
+      });
+      expect(created.template.id).toBeGreaterThan(0);
+    });
+  });
 });
