@@ -162,8 +162,36 @@ model User {
   // interaction with the onboarding flow.
   onboardingProgress OnboardingProgress?
 
+  // ---- RE-AUDIT: per-session registry (logout / idle PER SESSION) ----
+  // Sessions were JWT-only with a generation counter: logout bumped
+  // sessionVersion (killing EVERY device) and the idle timeout lived on
+  // User.lastActiveAt (any active device refreshed every device's window).
+  // UserSession gives each login its own `sid` (embedded in the JWT), its
+  // own idle clock (lastSeenAt) and per-session revocation. Legacy JWTs
+  // without an sid keep the old global semantics until they expire.
+  sessions UserSession[]
+
   @@index([email])
   @@index([plan])
+}
+
+/// RE-AUDIT: per-session registry backing sid-bearing JWTs.
+/// One row per issued session (login / login-otp / verify-email). Revocation
+/// is per-session (logout) or generational (logout-all / security bumps via
+/// User.sessionVersion, which the authoritative check rejects anyway).
+model UserSession {
+  id         Int       @id @default(autoincrement())
+  userId     Int
+  sid        String    @unique
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  ip         String?
+  userAgent  String?
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([lastSeenAt])
 }
 
 // ---- Contacts (Phase 1) -----------------------------------------------

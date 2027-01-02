@@ -25,6 +25,45 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Mock the DB so getAuthenticatedUser can be exercised without a real DB.
 const mockUserFindUnique = vi.fn();
+
+// RE-AUDIT: an in-memory UserSession registry so the per-session flow is
+// exercised for REAL (setSessionCookie mints a row; getAuthenticatedUser
+// reads + refreshes it; revocation kills it) without a database.
+const { sessionRegistry, mockUserSession } = vi.hoisted(() => {
+  const registry = new Map<
+    string,
+    { userId: number; sid: string; createdAt: Date; lastSeenAt: Date; revokedAt: Date | null }
+  >();
+  return {
+    sessionRegistry: registry,
+    mockUserSession: {
+      create: vi.fn(async ({ data }: { data: { userId: number; sid: string; ip?: string | null; userAgent?: string | null } }) => {
+        const row = { userId: data.userId, sid: data.sid, createdAt: new Date(), lastSeenAt: new Date(), revokedAt: null as Date | null };
+        registry.set(data.sid, row);
+        return row;
+      }),
+      findUnique: vi.fn(async ({ where }: { where: { sid: string } }) => registry.get(where.sid) ?? null),
+      update: vi.fn(async ({ where }: { where: { sid: string } }) => {
+        const row = registry.get(where.sid);
+        if (row) row.lastSeenAt = new Date();
+        return row;
+      }),
+      updateMany: vi.fn(async ({ where }: { where: { sid?: string; userId?: number; revokedAt?: null } }) => {
+        let n = 0;
+        for (const [sid, row] of registry) {
+          if (row.revokedAt) continue;
+          if (where.sid !== undefined && sid !== where.sid) continue;
+          if (where.userId !== undefined && row.userId !== where.userId) continue;
+          row.revokedAt = new Date();
+          n += 1;
+        }
+        return { count: n };
+      }),
+      deleteMany: vi.fn(async () => ({ count: 0 })),
+    },
+  };
+});
+
 vi.mock("@/lib/db", () => ({
   db: {
     user: {
@@ -33,6 +72,7 @@ vi.mock("@/lib/db", () => ({
       // lastActiveAt — the mock must accept it.
       update: vi.fn(() => Promise.resolve({ id: 1 })),
     },
+    userSession: mockUserSession,
   },
 }));
 
@@ -64,6 +104,7 @@ beforeEach(() => {
   process.env.JWT_SECRET = TEST_SECRET;
   (process.env as Record<string, string | undefined>).NODE_ENV = "test";
   mockCookieStore._cookie = undefined;
+  sessionRegistry.clear();
   mockUserFindUnique.mockReset();
 });
 
@@ -281,5 +322,86 @@ describe("issuance type-level enforcement", () => {
     // The following would be a COMPILE ERROR (missing sessionVersion):
     //   const invalid: IssuancePayload = { sub: "1", email: "u@e.com", emailVerified: true };
     // We don't write it as runnable code — the type system enforces it.
+  });
+});
+
+// ---- RE-AUDIT: per-session logout + per-session idle runtime contract ------
+
+import { revokeSessionBySid } from "@/lib/auth/session";
+
+describe("RE-AUDIT: per-session logout + idle (UserSession registry)", () => {
+  it("issued JWTs carry an sid claim backed by a UserSession row", async () => {
+    mockDbUser({ sessionVersion: 0 });
+    await setSession(0);
+    const session = await getSession();
+    expect(session!.sid).toBeTruthy();
+    const row = sessionRegistry.get(session!.sid!);
+    expect(row).toBeDefined();
+    expect(row!.userId).toBe(42);
+    expect(row!.revokedAt).toBeNull();
+  });
+
+  it("revoking the CURRENT sid rejects that session only — the other device stays valid", async () => {
+    mockDbUser({ sessionVersion: 2 });
+    // Device A logs in.
+    await setSession(2);
+    const tokenA = mockCookieStore._cookie;
+    const sidA = (await getSession())!.sid!;
+    // Device B logs in (a fresh issuance).
+    await setSession(2);
+    const tokenB = mockCookieStore._cookie;
+    const sidB = (await getSession())!.sid!;
+    expect(sidA).not.toBe(sidB);
+
+    // Device A logs out — ONLY its sid is revoked (per-session contract).
+    expect(await revokeSessionBySid(42, sidA)).toBe(true);
+
+    mockCookieStore._cookie = tokenA;
+    expect(await getAuthenticatedUser()).toBeNull(); // A is dead
+    mockCookieStore._cookie = tokenB;
+    expect(await getAuthenticatedUser()).not.toBeNull(); // B survives
+  });
+
+  it("a revoked sid row cannot be resurrected (revokedAt checked)", async () => {
+    mockDbUser({ sessionVersion: 1 });
+    await setSession(1);
+    const sid = (await getSession())!.sid!;
+    await revokeSessionBySid(42, sid);
+    // Double revoke: the row is already revoked → count 0.
+    expect(await revokeSessionBySid(42, sid)).toBe(false);
+    mockDbUser({ sessionVersion: 1 });
+    mockCookieStore._cookie = mockCookieStore._cookie; // cookie unchanged
+    expect(await getAuthenticatedUser()).toBeNull();
+  });
+
+  it("session idle is PER SESSION: one active device does not refresh another's window", async () => {
+    mockDbUser({ sessionVersion: 0 });
+    await setSession(0);
+    const tokenA = mockCookieStore._cookie;
+    const sidA = (await getSession())!.sid!;
+    // Device B logs in and goes IDLE far past the window.
+    await setSession(0);
+    const tokenB = mockCookieStore._cookie;
+    const sidB = (await getSession())!.sid!;
+    const rowB = sessionRegistry.get(sidB)!;
+    rowB.lastSeenAt = new Date(Date.now() - 13 * 60 * 60 * 1000); // 13h idle > 12h default
+    // Device A is ACTIVE (just refreshed)…
+    mockCookieStore._cookie = tokenA;
+    expect(await getAuthenticatedUser()).not.toBeNull();
+    // …but device B's OWN idle window has elapsed → rejected.
+    mockCookieStore._cookie = tokenB;
+    expect(await getAuthenticatedUser()).toBeNull();
+    // The stale row was marked revoked (cannot be resurrected).
+    expect(sessionRegistry.get(sidB)!.revokedAt).not.toBeNull();
+    void sidA;
+  });
+
+  it("a sid whose row belongs to a DIFFERENT user is rejected (binding)", async () => {
+    mockDbUser({ sessionVersion: 0 });
+    await setSession(0);
+    // Tamper: the row now belongs to another user (forged/rotated row).
+    const sid = (await getSession())!.sid!;
+    sessionRegistry.get(sid)!.userId = 999;
+    expect(await getAuthenticatedUser()).toBeNull();
   });
 });

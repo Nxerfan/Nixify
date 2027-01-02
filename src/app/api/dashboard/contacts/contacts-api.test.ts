@@ -248,6 +248,14 @@ describe("Dashboard Contacts API", () => {
   it("PATCH only passes name and attributes (mass-assignment protection)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: the route now runs a read-only ownership probe
+    // (getContactById) BEFORE the plan gate — it must resolve an owned row for
+    // the update to proceed.
+    vi.mocked(getContactById).mockResolvedValue({
+      id: 1, userId: 1, email: "a@b.com", name: "Old", attributes: {}, source: "dashboard",
+      marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
     vi.mocked(updateContact).mockResolvedValue({
       id: 1, userId: 1, email: "a@b.com", name: "New Name", attributes: {}, source: "dashboard",
       marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
@@ -291,6 +299,12 @@ describe("Dashboard Contacts API", () => {
   it("PATCH passes empty name (allows clearing)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getContactById) precedes the plan gate.
+    vi.mocked(getContactById).mockResolvedValue({
+      id: 1, userId: 1, email: "a@b.com", name: "Old", attributes: {}, source: "dashboard",
+      marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
     vi.mocked(updateContact).mockResolvedValue({
       id: 1, userId: 1, email: "a@b.com", name: null, attributes: {}, source: "dashboard",
       marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
@@ -323,6 +337,12 @@ describe("Dashboard Contacts API", () => {
   it("DELETE uses authenticated userId", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(42));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getContactById) precedes the plan gate.
+    vi.mocked(getContactById).mockResolvedValue({
+      id: 5, userId: 42, email: "a@b.com", name: null, attributes: {}, source: "dashboard",
+      marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
     vi.mocked(deleteContact).mockResolvedValue(true);
 
     await detailDELETE(mockReq("/api/dashboard/contacts/5", { method: "DELETE" }), { params: mockParams("5") });
@@ -333,6 +353,12 @@ describe("Dashboard Contacts API", () => {
   it("DELETE returns success when service returns true", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getContactById) precedes the plan gate.
+    vi.mocked(getContactById).mockResolvedValue({
+      id: 1, userId: 1, email: "a@b.com", name: null, attributes: {}, source: "dashboard",
+      marketingStatus: "unknown", marketingConsentSource: null, marketingConsentAt: null,
+      createdAt: new Date(), updatedAt: new Date(),
+    } as any);
     vi.mocked(deleteContact).mockResolvedValue(true);
 
     const res = await detailDELETE(mockReq("/api/dashboard/contacts/1", { method: "DELETE" }), { params: mockParams("1") });

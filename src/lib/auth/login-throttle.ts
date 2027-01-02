@@ -101,13 +101,25 @@ export async function registerLoginFailure(email: string): Promise<boolean> {
     // convert a PERMANENT admin lock (lockedReason="admin", lockedUntil=null)
     // into a temporary brute-force lock — an unauthenticated attacker must
     // not be able to burn 10 wrong passwords and thereby make an admin's
-    // permanent lock auto-expire after 15 minutes. The WHERE clause only
-    // matches rows that are NOT permanently admin-locked.
-    await db.user.updateMany({
+    // permanent lock auto-expire after 15 minutes.
+    //
+    // RE-AUDIT FIX (NULL arm): the clause below used to be
+    //   OR: [{ lockedReason: { not: "admin" } }, { lockedUntil: { not: null } }]
+    // SQL `<>` semantics exclude NULL, so a user with NULL lock fields — i.e.
+    // EVERY normal account — matched NEITHER arm and the lock updated ZERO
+    // rows: the first-ever password-path lockout silently failed open (the
+    // same latent bug class fixed as M-OTP-4 in lockAccountForBruteForce,
+    // src/lib/security/index.ts). The positive-inclusion arm
+    // { lockedReason: null } makes normal accounts match arm 1; the other two
+    // arms keep expiring brute-force locks re-lockable while excluding the
+    // permanent admin lock. The {count} result is now checked: a 0-row update
+    // (admin-locked row) is logged as SUPPRESSED, never reported as a lockout.
+    const lockResult = await db.user.updateMany({
       where: {
         email,
         failedLoginAttempts: { gte: LOGIN_FAILURE_LOCK_THRESHOLD },
         OR: [
+          { lockedReason: null },
           { lockedReason: { not: "admin" } },
           { lockedUntil: { not: null } },
         ],
@@ -121,6 +133,18 @@ export async function registerLoginFailure(email: string): Promise<boolean> {
         sessionVersion: { increment: 1 },
       },
     });
+    if (lockResult.count === 0) {
+      // The row is permanently admin-locked (H2 guard matched nothing) or a
+      // parallel successful login reset the counter — NEVER report a lockout
+      // that did not happen (the pre-fix code logged `true` unconditionally).
+      logger.info("login_failure_lockout_suppressed", {
+        component: "auth",
+        route: "/api/auth/login",
+        attemptCount: count,
+        lockMs,
+      });
+      return false;
+    }
     logger.warn("login_failure_lockout", {
       component: "auth",
       route: "/api/auth/login",

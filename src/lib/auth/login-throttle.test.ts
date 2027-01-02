@@ -123,7 +123,7 @@ describe("login-throttle module behavior (mocked db + rateLimit)", () => {
   });
 
   it("registerLoginFailure locks with 15min at the first threshold crossing and escalates", async () => {
-    const updateMany = vi.fn();
+    const updateMany = vi.fn(async (..._args: unknown[]) => ({ count: 1 }));
     const counts = [9, 10, 20, 30, 40, 50, 100];
     let i = 0;
     vi.doMock("@/lib/db", () => ({
@@ -145,7 +145,7 @@ describe("login-throttle module behavior (mocked db + rateLimit)", () => {
 
     // count 10 → first crossing → 15 min lock, brute_force reason
     expect(await registerLoginFailure("x@y.z")).toBe(true);
-    let arg = updateMany.mock.calls[0][0];
+    let arg = updateMany.mock.calls[0]?.[0] as any;
     expect(arg.where.email).toBe("x@y.z");
     expect(arg.where.failedLoginAttempts).toEqual({ gte: 10 });
     expect(arg.data.lockedReason).toBe("brute_force");
@@ -155,21 +155,86 @@ describe("login-throttle module behavior (mocked db + rateLimit)", () => {
 
     // count 20 → second crossing → 30 min
     expect(await registerLoginFailure("x@y.z")).toBe(true);
-    let thirty = updateMany.mock.calls[1][0].data.lockedUntil.getTime() - Date.now();
+    let thirty = (updateMany.mock.calls[1]?.[0] as any).data.lockedUntil.getTime() - Date.now();
     expect(thirty).toBeGreaterThan(29 * 60 * 1000);
 
     // count 30 → third crossing → 60 min
     expect(await registerLoginFailure("x@y.z")).toBe(true);
-    let sixty = updateMany.mock.calls[2][0].data.lockedUntil.getTime() - Date.now();
+    let sixty = (updateMany.mock.calls[2]?.[0] as any).data.lockedUntil.getTime() - Date.now();
     expect(sixty).toBeGreaterThan(59 * 60 * 1000);
 
     // count 40, 50, 100 → capped at 24h
     await registerLoginFailure("x@y.z");
     await registerLoginFailure("x@y.z");
     await registerLoginFailure("x@y.z");
-    const last = updateMany.mock.calls[5][0].data.lockedUntil.getTime() - Date.now();
+    const last = (updateMany.mock.calls[5]?.[0] as any).data.lockedUntil.getTime() - Date.now();
     expect(last).toBeGreaterThan(23 * 60 * 60 * 1000);
     expect(last).toBeLessThan(25 * 60 * 60 * 1000);
+  });
+
+  it("RE-AUDIT HIGH: the escalating-lock WHERE clause includes the { lockedReason: null } arm (NULL-semantics bypass path)", async () => {
+    // EXACT BYPASS PATH (fail-old by construction): the pre-fix clause was
+    //   OR: [{ lockedReason: { not: "admin" } }, { lockedUntil: { not: null } }]
+    // SQL `<>` excludes NULL, so EVERY normal account (lockedReason = NULL,
+    // lockedUntil = NULL) matched NEITHER arm → updateMany matched 0 rows →
+    // the first-ever password-path lockout silently failed open. The clause
+    // must carry the positive-inclusion arm { lockedReason: null } so normal
+    // accounts match arm 1, while the remaining arms keep expiring locks
+    // re-lockable and keep excluding the permanent admin lock (H2).
+    const updateMany = vi.fn(async (..._args: unknown[]) => ({ count: 1 }));
+    vi.doMock("@/lib/db", () => ({
+      db: {
+        user: {
+          update: vi.fn(async () => ({ failedLoginAttempts: 10 })),
+          updateMany,
+        },
+      },
+    }));
+    vi.doMock("@/lib/logger", () => ({
+      logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
+    }));
+    const { registerLoginFailure } = await import("@/lib/auth/login-throttle");
+    await registerLoginFailure("null-arms@test.com");
+    const arg = updateMany.mock.calls[0]?.[0] as any;
+    expect(arg).toBeDefined();
+    // SQL three-valued-logic proof, row (lockedReason=NULL, lockedUntil=NULL):
+    //   arm1 `lockedReason = NULL`  → MATCHES (positive inclusion — was missing)
+    //   arm2 `lockedReason <> 'admin'` → NULL → not true
+    //   arm3 `lockedUntil IS NOT NULL` → false
+    // Old OR: (NULL, false) → no match → 0 rows → no lock. New OR: match.
+    expect(arg.where.OR).toContainEqual({ lockedReason: null });
+    expect(arg.where.OR).toContainEqual({ lockedReason: { not: "admin" } });
+    expect(arg.where.OR).toContainEqual({ lockedUntil: { not: null } });
+  });
+
+  it("RE-AUDIT HIGH: a 0-row lock update is reported as SUPPRESSED (false success removed)", async () => {
+    // The pre-fix code logged `login_failure_lockout` and returned true
+    // UNCONDITIONALLY — even when the update matched 0 rows (admin-locked
+    // row, or a parallel successful login that reset the counter). The fix
+    // checks the {count} result: suppressed lockout → `false` + a distinct
+    // `login_failure_lockout_suppressed` info log, never a fake lockout.
+    const updateMany = vi.fn(async (..._args: unknown[]) => ({ count: 0 }));
+    const warn = vi.fn();
+    const info = vi.fn();
+    vi.doMock("@/lib/db", () => ({
+      db: {
+        user: {
+          update: vi.fn(async () => ({ failedLoginAttempts: 10 })),
+          updateMany,
+        },
+      },
+    }));
+    vi.doMock("@/lib/logger", () => ({ logger: { warn, error: vi.fn(), info } }));
+    const { registerLoginFailure } = await import("@/lib/auth/login-throttle");
+    expect(await registerLoginFailure("admin-locked@test.com")).toBe(false);
+    expect(warn).not.toHaveBeenCalledWith(
+      "login_failure_lockout",
+      expect.objectContaining({ attemptCount: 10 }),
+    );
+    expect(info).toHaveBeenCalledWith(
+      "login_failure_lockout_suppressed",
+      expect.objectContaining({ attemptCount: 10 }),
+    );
   });
 
   it("DUMMY_PASSWORD_HASH is a real cost-12 bcrypt hash that never verifies a guess", async () => {

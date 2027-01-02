@@ -12,7 +12,11 @@ import { getConsentSummary, getConsentHistory } from "@/lib/consent/service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-async function checkAccess(ctx: ApiContext, req: NextRequest) {
+/**
+ * Tenant-identity guard: system keys (userId=null) have no tenant to scope a
+ * contact to. This is an AUTH guard (not a plan gate) and stays first.
+ */
+async function requireOwner(ctx: ApiContext, req: NextRequest) {
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
@@ -23,7 +27,16 @@ async function checkAccess(ctx: ApiContext, req: NextRequest) {
       ctx.apiKey.keyId,
     );
   }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
+  return null;
+}
+
+/**
+ * RE-AUDIT L3: the CONTACTS plan gate is applied AFTER the tenant-scoped
+ * ownership lookup in the handler below (a foreign/unknown id must answer
+ * the uniform 404 contact_not_found before any entitlement signal).
+ */
+async function checkPlanAccess(ctx: ApiContext, req: NextRequest) {
+  const access = await canAccess(ctx.apiKey.userId!, FEATURE_KEYS.CONTACTS);
   if (!access.allowed) {
     return errorResponse(
       ctx.requestId,
@@ -56,18 +69,24 @@ function extractId(req: NextRequest): number | null {
  * part of API_MESSAGES (the existing v1 entitlement, enforced by withApiKey).
  */
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const id = extractId(req);
   if (!id) {
     return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid contact ID.", req, ctx.apiKey.keyId);
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown id must answer
+  // the uniform 404 contact_not_found before any entitlement signal (403).
   const summary = await getConsentSummary(ctx.apiKey.userId!, id);
   if (!summary) {
     return errorResponse(ctx.requestId, 404, "contact_not_found", "Contact not found.", req, ctx.apiKey.keyId);
   }
+
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   const { events } = await getConsentHistory(ctx.apiKey.userId!, id, { limit: 20 });
 

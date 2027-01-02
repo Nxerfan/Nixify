@@ -36,6 +36,7 @@ function extractIdempotencyKey(req: NextRequest): string | null {
  * Read-only fetch — `read_only` API keys may use this.
  */
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
+  // Tenant-identity guard (auth, not a plan gate) — stays first.
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
@@ -46,6 +47,21 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
       ctx.apiKey.keyId,
     );
   }
+
+  const suppressionId = extractSuppressionId(req);
+  if (!suppressionId) {
+    return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid suppression ID.", req, ctx.apiKey.keyId);
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown suppressionId
+  // must answer the uniform 404 suppression_not_found before any entitlement
+  // signal (403).
+  const entry = await getSuppressionByPublicId(ctx.apiKey.userId, suppressionId);
+  if (!entry) {
+    return errorResponse(ctx.requestId, 404, "suppression_not_found", "Suppression entry not found.", req, ctx.apiKey.keyId);
+  }
+
   const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
   if (!access.allowed) {
     return errorResponse(
@@ -56,16 +72,6 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
       req,
       ctx.apiKey.keyId,
     );
-  }
-
-  const suppressionId = extractSuppressionId(req);
-  if (!suppressionId) {
-    return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid suppression ID.", req, ctx.apiKey.keyId);
-  }
-
-  const entry = await getSuppressionByPublicId(ctx.apiKey.userId, suppressionId);
-  if (!entry) {
-    return errorResponse(ctx.requestId, 404, "suppression_not_found", "Suppression entry not found.", req, ctx.apiKey.keyId);
   }
 
   return okResponse(ctx.requestId, {
@@ -91,23 +97,13 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
  * Uses standard `Idempotency-Key` header.
  */
 export const DELETE = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
+  // Tenant-identity guard (auth, not a plan gate) — stays first.
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
       403,
       "feature_not_available",
       "This API key cannot manage suppressions. Use a user-owned API key.",
-      req,
-      ctx.apiKey.keyId,
-    );
-  }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return errorResponse(
-      ctx.requestId,
-      403,
-      "feature_not_available",
-      "Contacts is not available on your plan.",
       req,
       ctx.apiKey.keyId,
     );
@@ -132,6 +128,27 @@ export const DELETE = withApiKey("full", async (ctx: ApiContext, req: NextReques
   }
 
   const idempotencyKey = extractIdempotencyKey(req);
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the CONTACTS plan gate — a foreign/unknown
+  // suppressionId answers the uniform 404 suppression_not_found;
+  // unsuppressByPublicId still returns not_suppressed (404) on a race.
+  const existing = await getSuppressionByPublicId(ctx.apiKey.userId, suppressionId);
+  if (!existing) {
+    return errorResponse(ctx.requestId, 404, "suppression_not_found", "Suppression entry not found.", req, ctx.apiKey.keyId);
+  }
+
+  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return errorResponse(
+      ctx.requestId,
+      403,
+      "feature_not_available",
+      "Contacts is not available on your plan.",
+      req,
+      ctx.apiKey.keyId,
+    );
+  }
 
   try {
     const result = await unsuppressByPublicId(ctx.apiKey.userId, suppressionId, CONSENT_SOURCES.API, {

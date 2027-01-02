@@ -1353,14 +1353,19 @@ describe.skipIf(SKIP_DB)(
       }
     });
 
-    it("PRO user → launch rejected at entitlement gate (403)", async () => {
+    it("PRO user + unknown broadcastId → 404 broadcast_not_found (ownership before entitlement gate)", async () => {
       expect.hasAssertions();
       const userId = await createBillingTestUser("PRO");
       createdUserIds.push(userId);
       await setupAuthMocksForUser(userId);
 
-      // Use a random broadcastId — the route should reject BEFORE
-      // looking up the broadcast (entitlement check is first).
+      // Use a random broadcastId — RE-AUDIT L3 moved the CONTACTS/
+      // BROADCAST_EMAILS gates BELOW the tenant-scoped broadcast lookup, so a
+      // foreign/unknown broadcastId must now answer the uniform 404
+      // broadcast_not_found (the shape every other broadcast route uses)
+      // BEFORE any entitlement signal. The old expectation here (403
+      // feature_not_available for ANY id) was the gate-first ordering the L3
+      // audit item removes.
       const req = new NextRequest(
         "http://localhost/api/dashboard/broadcasts/nonexistent-broadcast-id/launch",
         {
@@ -1374,12 +1379,9 @@ describe.skipIf(SKIP_DB)(
         params: Promise.resolve({ broadcastId: "nonexistent-broadcast-id" }),
       });
 
-      // PRO BROADCAST_EMAILS access=false → route returns 403 with
-      // { error: { code: "feature_not_available" } } BEFORE calling
-      // launchBroadcast. The broadcast doesn't even need to exist.
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(404);
       const body = await res.json();
-      expect(body.error.code).toBe("feature_not_available");
+      expect(body.error.code).toBe("broadcast_not_found");
     });
 
     it("MAX user → launch passes entitlement gate (response not 403)", async () => {

@@ -51,14 +51,6 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId } = await params;
   if (!groupId) {
     return NextResponse.json(
@@ -67,11 +59,22 @@ export async function GET(
     );
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the GROUPS plan gate moved
+  // below the tenant-scoped lookup — a foreign/unknown groupId must answer the
+  // uniform 404 group_not_found before any entitlement signal (403).
   const group = await getGroup(user.id, groupId);
   if (!group) {
     return NextResponse.json(
       { error: { code: "group_not_found", message: "Group not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -101,14 +104,6 @@ export async function PATCH(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId } = await params;
   if (!groupId) {
     return NextResponse.json(
@@ -133,6 +128,25 @@ export async function PATCH(
     return NextResponse.json(
       { error: { code: "validation_failed", message: "Invalid JSON body." } },
       { status: 400 },
+    );
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the GROUPS plan gate — a foreign/unknown
+  // groupId answers the uniform 404; updateGroup still re-checks ownership.
+  const existing = await getGroup(user.id, groupId);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "group_not_found", message: "Group not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -190,19 +204,29 @@ export async function DELETE(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId } = await params;
   if (!groupId) {
     return NextResponse.json(
       { error: { code: "validation_failed", message: "groupId is required." } },
       { status: 400 },
+    );
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only ownership probe
+  // before the GROUPS plan gate — deleteGroup still re-checks ownership.
+  const existing = await getGroup(user.id, groupId);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "group_not_found", message: "Group not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 

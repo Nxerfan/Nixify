@@ -24,20 +24,25 @@ export async function GET(
       { status: 401 },
     );
   }
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Deliverability dashboard not available." } },
-      { status: 403 },
-    );
-  }
 
   const { deliveryId } = await params;
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown deliveryId must
+  // answer the uniform 404 before any entitlement signal (403).
   const delivery = await getDelivery(user.id, deliveryId);
   if (!delivery) {
     return NextResponse.json(
       { error: { code: "not_found", message: "Delivery not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Deliverability dashboard not available." } },
+      { status: 403 },
     );
   }
 

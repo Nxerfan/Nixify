@@ -424,19 +424,89 @@ describe("§9 Temporary Account Lock", () => {
     await db.user.deleteMany({ where: { email } });
   });
 
+  // ─── RE-AUDIT: admin lock CAS / false success ───
+  // The pre-fix functions ignored the updateMany {count}: locking a
+  // NONEXISTENT email still wrote an account_locked_admin audit row and the
+  // route answered 200 "locked." — a false success. Now the functions report
+  // whether a row actually changed and skip the audit row on 0 updates.
+  it("RE-AUDIT: adminLockAccount on an UNKNOWN email returns locked:false and writes NO audit row", async () => {
+    const before = await db.securityEvent.count({ where: { type: "account_locked_admin" } });
+    const result = await adminLockAccount("ghost-lock@test.com");
+    expect(result).toEqual({ locked: false });
+    const after = await db.securityEvent.count({ where: { type: "account_locked_admin" } });
+    expect(after).toBe(before); // no false audit row for an account that does not exist
+    expect(await db.user.findUnique({ where: { email: "ghost-lock@test.com" } })).toBeNull();
+  });
+
+  it("RE-AUDIT: adminUnlockAccount on an UNKNOWN email returns unlocked:false and writes NO audit row", async () => {
+    const before = await db.securityEvent.count({ where: { type: "account_unlocked_admin" } });
+    const result = await adminUnlockAccount("ghost-unlock@test.com");
+    expect(result).toEqual({ unlocked: false });
+    const after = await db.securityEvent.count({ where: { type: "account_unlocked_admin" } });
+    expect(after).toBe(before);
+  });
+
+  it("RE-AUDIT: adminUnlockAccount on a KNOWN, never-locked account clears nothing but reports unlocked:true", async () => {
+    const email = "lock5@test.com";
+    await db.user.create({ data: { email, passwordHash: "x" } });
+    const result = await adminUnlockAccount(email);
+    expect(result).toEqual({ unlocked: true }); // a real row was updated
+    const user = await db.user.findUnique({ where: { email } });
+    expect(user?.lockedReason).toBeNull();
+    await db.user.deleteMany({ where: { email } });
+  });
+
   // ─── Deep-audit H2: brute-force must NEVER downgrade an admin lock ───
 
+  // RE-AUDIT CORRECTION (old assertion encoded the false-success defect): the
+  // pre-fix registerLoginFailure logged/returned `true` UNCONDITIONALLY — even
+  // when the escalating-lock update matched 0 rows. This test asserted that
+  // false success (`expect(locked).toBe(true)` with the comment "log only").
+  // The fix makes the return value report whether the lock ACTUALLY landed:
+  // for a permanently admin-locked row the update is suppressed → `false`,
+  // and the admin lock stays intact. The real H2 invariant is unchanged.
   it("H2: 10 wrong passwords (registerLoginFailure) do NOT convert a permanent admin lock into a brute-force lock", async () => {
     const email = "h2-lock-a@test.com";
     await db.user.create({ data: { email, passwordHash: "x", failedLoginAttempts: 10 } });
     await adminLockAccount(email);
     // Brute force fires AFTER the permanent admin lock exists.
     const locked = await registerLoginFailure(email);
-    expect(locked).toBe(true); // the threshold WAS crossed (log only)
+    // Suppressed, not fake-successful: the threshold was crossed, but the
+    // no-downgrade guard matched 0 rows, so NO lockout happened (pre-fix this
+    // returned true — a lockout report for a lock that never landed).
+    expect(locked).toBe(false);
     const user = await db.user.findUnique({ where: { email } });
     // The permanent admin lock is untouched — no downgrade to brute_force.
     expect(user?.lockedReason).toBe("admin");
     expect(user?.lockedUntil).toBeNull();
+    await db.user.deleteMany({ where: { email } });
+  });
+
+  // ─── RE-AUDIT HIGH: password-path lockout on a NORMAL account ───
+  // EXACT BYPASS PATH (real DB): every normal account has lockedReason=NULL
+  // and lockedUntil=NULL. The pre-fix escalating-lock clause used
+  // `OR: [{ lockedReason: { not: "admin" } }, { lockedUntil: { not: null } }]`
+  // — SQL `<>` excludes NULL, so such a row matched NEITHER arm → the
+  // first-ever password-path lockout updated ZERO rows and silently failed
+  // open (same bug class as M-OTP-4). The fix adds the { lockedReason: null }
+  // arm. This test FAILS against the old clause: the lock never landed.
+  it("RE-AUDIT HIGH: registerLoginFailure actually locks a NORMAL account (NULL lock fields) at threshold", async () => {
+    const email = "h2-lock-e@test.com";
+    // Fresh account — both lock fields NULL (the exact bypass state).
+    await db.user.create({ data: { email, passwordHash: "x", failedLoginAttempts: 9 } });
+    const before = await db.user.findUnique({ where: { email } });
+    expect(before?.lockedReason).toBeNull();
+    expect(before?.lockedUntil).toBeNull();
+    const locked = await registerLoginFailure(email); // crosses the threshold (10)
+    expect(locked).toBe(true); // the lock REALLY landed now
+    const user = await db.user.findUnique({ where: { email } });
+    expect(user?.lockedReason).toBe("brute_force");
+    expect(user?.lockedUntil).not.toBeNull();
+    expect(user?.lockedAt).not.toBeNull();
+    // The lock revokes sessions (canonical brute-force semantics).
+    const lock = await checkAccountLock(email);
+    expect(lock.locked).toBe(true);
+    expect(lock.reason).toBe("brute_force");
     await db.user.deleteMany({ where: { email } });
   });
 

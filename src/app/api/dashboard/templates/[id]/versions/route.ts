@@ -30,14 +30,6 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { id: idStr } = await params;
   const id = Number(idStr);
   if (!Number.isInteger(id) || id <= 0) {
@@ -66,11 +58,22 @@ export async function GET(
     page = parsed;
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the MESSAGING_EMAILS plan
+  // gate moved below the tenant-scoped lookup — a foreign/unknown id must
+  // answer the uniform 404 template_not_found before any entitlement signal.
   const result = await listVersions(user.id, id, { page });
   if (result === null) {
     return NextResponse.json(
       { error: { code: "template_not_found", message: "Template not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
+      { status: 403 },
     );
   }
 

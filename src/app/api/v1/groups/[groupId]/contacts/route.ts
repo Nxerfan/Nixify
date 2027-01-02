@@ -29,7 +29,11 @@ const addSchema = z
     { message: "Provide contactId or a non-empty contactIds array." },
   );
 
-async function checkGroupAccess(ctx: ApiContext, req: NextRequest) {
+/**
+ * Tenant-identity guard: system keys (userId=null) have no tenant to scope a
+ * group to. This is an AUTH guard (not a plan gate) and stays first.
+ */
+async function requireOwner(ctx: ApiContext, req: NextRequest) {
   if (!ctx.apiKey.userId) {
     return errorResponse(
       ctx.requestId,
@@ -40,7 +44,16 @@ async function checkGroupAccess(ctx: ApiContext, req: NextRequest) {
       ctx.apiKey.keyId,
     );
   }
-  const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.GROUPS);
+  return null;
+}
+
+/**
+ * RE-AUDIT L3: the GROUPS plan gate is applied AFTER the tenant-scoped
+ * ownership lookup in every handler below (a foreign/unknown groupId must
+ * answer the uniform 404 group_not_found before any entitlement signal).
+ */
+async function checkPlanAccess(ctx: ApiContext, req: NextRequest) {
+  const access = await canAccess(ctx.apiKey.userId!, FEATURE_KEYS.GROUPS);
   if (!access.allowed) {
     return errorResponse(
       ctx.requestId,
@@ -70,8 +83,8 @@ function extractGroupId(req: NextRequest): string | null {
  * belongs to another tenant.
  */
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkGroupAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const groupId = extractGroupId(req);
   if (!groupId) {
@@ -92,6 +105,9 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
     return errorResponse(ctx.requestId, 400, "validation_failed", "pageSize must be a positive integer.", req, ctx.apiKey.keyId);
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the GROUPS plan gate moved
+  // below the tenant-scoped lookup — a foreign/unknown groupId must answer the
+  // uniform 404 group_not_found before any entitlement signal (403).
   const result = await listMembers(ctx.apiKey.userId!, groupId, {
     page: Math.min(page, 10000),
     pageSize: Math.min(pageSize, 100),
@@ -99,6 +115,9 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
   if (!result) {
     return errorResponse(ctx.requestId, 404, "group_not_found", "Group not found.", req, ctx.apiKey.keyId);
   }
+
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   return okResponse(ctx.requestId, {
     contacts: result.members.map((m) => ({
@@ -125,8 +144,8 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
  * existing member is a no-op. Bulk capped at MAX_BULK_ADD (100).
  */
 export const POST = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
-  const accessErr = await checkGroupAccess(ctx, req);
-  if (accessErr) return accessErr;
+  const ownerErr = await requireOwner(ctx, req);
+  if (ownerErr) return ownerErr;
 
   const groupId = extractGroupId(req);
   if (!groupId) {
@@ -146,10 +165,16 @@ export const POST = withApiKey("full", async (ctx: ApiContext, req: NextRequest)
     return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid JSON body.", req, ctx.apiKey.keyId);
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the GROUPS plan gate — a foreign/unknown
+  // groupId answers the uniform 404; the add services still re-check.
   const existing = await getGroup(ctx.apiKey.userId!, groupId);
   if (!existing) {
     return errorResponse(ctx.requestId, 404, "group_not_found", "Group not found.", req, ctx.apiKey.keyId);
   }
+
+  const accessErr = await checkPlanAccess(ctx, req);
+  if (accessErr) return accessErr;
 
   if (body.contactId !== undefined) {
     const r = await addContactToGroup(ctx.apiKey.userId!, groupId, body.contactId, "api");

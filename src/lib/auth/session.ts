@@ -1,5 +1,6 @@
 import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
 import { cookies } from "next/headers";
+import { randomUUID } from "crypto";
 import { db } from "@/lib/db";
 import { signSession, verifySession, getSessionVersion, SESSION_COOKIE, SESSION_MAX_AGE, type SessionPayload, type IssuancePayload } from "@/lib/auth/jwt";
 
@@ -54,10 +55,43 @@ const COOKIE_OPTIONS = {
   maxAge: SESSION_MAX_AGE,
 };
 
-export async function setSessionCookie(payload: IssuancePayload): Promise<void> {
-  const token = await signSession(payload);
+export async function setSessionCookie(
+  payload: IssuancePayload,
+  meta?: { ip?: string | null; userAgent?: string | null },
+): Promise<void> {
+  // RE-AUDIT (logout / session idle PER SESSION): every issued session gets
+  // a per-session identity (`sid`) embedded in the JWT AND a UserSession row
+  // — the registry that lets logout revoke exactly THIS session, logout-all
+  // revoke every row, and the idle timeout run per session instead of per
+  // user. The row write is intentionally NOT best-effort: a JWT whose sid
+  // row is missing would be rejected by the authoritative check, so a failed
+  // write must fail the login (500) rather than mint an immediately-dead
+  // session.
+  const sid = randomUUID();
+  await db.userSession.create({
+    data: {
+      userId: Number(payload.sub),
+      sid,
+      ip: meta?.ip ?? null,
+      userAgent: meta?.userAgent ? meta.userAgent.slice(0, 300) : null,
+    },
+  });
+  const token = await signSession({ ...payload, sid });
   const store = await cookies();
   store.set(SESSION_COOKIE, token, COOKIE_OPTIONS);
+  // Lazy GC: drop this user's dead sessions (revoked, or created longer ago
+  // than the absolute JWT TTL). Best-effort — never blocks the login.
+  db.userSession
+    .deleteMany({
+      where: {
+        userId: Number(payload.sub),
+        OR: [
+          { revokedAt: { not: null } },
+          { createdAt: { lt: new Date(Date.now() - (SESSION_MAX_AGE + 86_400) * 1000) } },
+        ],
+      },
+    })
+    .catch(() => {});
 }
 
 export async function clearSessionCookie(): Promise<void> {
@@ -155,20 +189,42 @@ export async function getAuthenticatedUser() {
     // changed when the lock was applied.
   }
 
-  // 4. SESSION IDLE TIMEOUT (deep-audit L12) — a 7-day JWT must not stay
-  //    valid for a user who has been inactive the whole time. `lastActiveAt`
-  //    is written (throttled) on every authenticated request; a session
-  //    whose owner has been idle longer than SESSION_IDLE_TIMEOUT_MS is
-  //    rejected. NULL (legacy rows / never-active users) is treated as
-  //    active until the first observed request writes the timestamp.
+  // 4. SESSION IDLE TIMEOUT (deep-audit L12; RE-AUDIT: per session).
+  //    - sid-bearing sessions (all new logins): the idle clock is the
+  //      session's OWN lastSeenAt — one active device no longer refreshes
+  //      every other device's window, and logout revokes exactly this row.
+  //      A missing/revoked/stale row rejects the session.
+  //    - Legacy JWTs (no sid claim): the pre-re-audit global semantics —
+  //      User.lastActiveAt with NULL treated as active until first write.
   const now = Date.now();
-  if (
+  if (session.sid) {
+    const row = await db.userSession.findUnique({ where: { sid: session.sid } });
+    if (!row || row.userId !== user.id || row.revokedAt) return null;
+    if (now - row.lastSeenAt.getTime() > SESSION_IDLE_TIMEOUT_MS) {
+      // Idle past the window: reject AND mark the row revoked (best-effort)
+      // so it cannot be resurrected by a clock change and is GC'd promptly.
+      db.userSession
+        .updateMany({ where: { sid: session.sid, revokedAt: null }, data: { revokedAt: new Date() } })
+        .catch(() => {});
+      return null;
+    }
+    if (now - row.lastSeenAt.getTime() > LAST_ACTIVE_WRITE_INTERVAL_MS) {
+      // Throttled per-session refresh (at most one write per minute).
+      db.userSession
+        .update({ where: { sid: session.sid }, data: { lastSeenAt: new Date() }, select: { id: true } })
+        .catch(() => {});
+      // Keep the user-level marker fresh as well (legacy tokens and any
+      // consumers of lastActiveAt still read it).
+      db.user
+        .update({ where: { id: user.id }, data: { lastActiveAt: new Date() }, select: { id: true } })
+        .catch(() => {});
+    }
+  } else if (
     user.lastActiveAt &&
     now - user.lastActiveAt.getTime() > SESSION_IDLE_TIMEOUT_MS
   ) {
     return null;
-  }
-  if (!user.lastActiveAt || now - user.lastActiveAt.getTime() > LAST_ACTIVE_WRITE_INTERVAL_MS) {
+  } else if (!user.lastActiveAt || now - user.lastActiveAt.getTime() > LAST_ACTIVE_WRITE_INTERVAL_MS) {
     // Throttled best-effort refresh (at most one write per minute per user).
     db.user
       .update({
@@ -180,4 +236,27 @@ export async function getAuthenticatedUser() {
   }
 
   return user;
+}
+
+/**
+ * RE-AUDIT: revoke ONE session by sid (ordinary logout). Returns whether a
+ * live row was revoked. Per-session by design — other devices stay logged
+ * in; generation-wide revocation (logout-all / security bumps) still uses
+ * the User.sessionVersion counter.
+ */
+export async function revokeSessionBySid(userId: number, sid: string): Promise<boolean> {
+  const res = await db.userSession.updateMany({
+    where: { sid, userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+  return res.count > 0;
+}
+
+/** RE-AUDIT: revoke EVERY live session row of a user (logout-all). */
+export async function revokeAllUserSessions(userId: number): Promise<number> {
+  const res = await db.userSession.updateMany({
+    where: { userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+  return res.count;
 }

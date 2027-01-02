@@ -4,6 +4,7 @@ import { withApiKey, okResponse, errorResponse, type ApiContext } from "@/lib/dx
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { getBroadcast, updateBroadcast, deleteBroadcast, listRecipients, BroadcastValidationError } from "@/lib/broadcasts/service";
+import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +18,14 @@ const updateSchema = z.object({
   targetGroupId: z.number().int().positive().nullable().optional(),
 });
 
+/**
+ * RE-AUDIT L3 (404 ownership BEFORE entitlement): every handler in this file
+ * resolves the tenant-scoped broadcast (db.broadcast.findFirst with BOTH
+ * broadcastId and userId) BEFORE the CONTACTS/BROADCAST_EMAILS plan gates —
+ * a foreign/unknown broadcastId must answer the uniform 404
+ * broadcast_not_found before any entitlement signal (403) can leak the gate.
+ * The broadcast service re-verifies the gate + ownership internally.
+ */
 async function checkAccess(ctx: ApiContext, req: NextRequest) {
   if (!ctx.apiKey.userId) return errorResponse(ctx.requestId, 403, "feature_not_available", "User-owned key required.", req, ctx.apiKey.keyId);
   const access = await canAccess(ctx.apiKey.userId, FEATURE_KEYS.CONTACTS);
@@ -36,10 +45,21 @@ function extractBroadcastId(req: NextRequest): string | null {
 }
 
 export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) => {
-  const err = await checkAccess(ctx, req);
-  if (err) return err;
+  if (!ctx.apiKey.userId) return errorResponse(ctx.requestId, 403, "feature_not_available", "User-owned key required.", req, ctx.apiKey.keyId);
   const broadcastId = extractBroadcastId(req);
   if (!broadcastId) return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid broadcast ID.", req, ctx.apiKey.keyId);
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): tenant-scoped ownership
+  // probe (broadcastId + userId) runs BEFORE the CONTACTS/BROADCAST_EMAILS
+  // plan gates — see the checkAccess docblock above.
+  const owned = await db.broadcast.findFirst({
+    where: { broadcastId, userId: ctx.apiKey.userId },
+    select: { id: true },
+  });
+  if (!owned) return errorResponse(ctx.requestId, 404, "broadcast_not_found", "Broadcast not found.", req, ctx.apiKey.keyId);
+
+  const err = await checkAccess(ctx, req);
+  if (err) return err;
 
   // Check if this is a recipients request
   if (req.url.includes("/recipients")) {
@@ -67,8 +87,7 @@ export const GET = withApiKey("read", async (ctx: ApiContext, req: NextRequest) 
 });
 
 export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
-  const err = await checkAccess(ctx, req);
-  if (err) return err;
+  if (!ctx.apiKey.userId) return errorResponse(ctx.requestId, 403, "feature_not_available", "User-owned key required.", req, ctx.apiKey.keyId);
   const broadcastId = extractBroadcastId(req);
   if (!broadcastId) return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid broadcast ID.", req, ctx.apiKey.keyId);
 
@@ -85,6 +104,16 @@ export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest
     return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid JSON body.", req, ctx.apiKey.keyId);
   }
 
+  // RE-AUDIT L3: tenant-scoped ownership probe before the plan gates.
+  const owned = await db.broadcast.findFirst({
+    where: { broadcastId, userId: ctx.apiKey.userId },
+    select: { id: true },
+  });
+  if (!owned) return errorResponse(ctx.requestId, 404, "broadcast_not_found", "Broadcast not found.", req, ctx.apiKey.keyId);
+
+  const err = await checkAccess(ctx, req);
+  if (err) return err;
+
   try {
     const broadcast = await updateBroadcast(ctx.apiKey.userId!, broadcastId, body);
     if (!broadcast) return errorResponse(ctx.requestId, 404, "broadcast_not_found", "Broadcast not found.", req, ctx.apiKey.keyId);
@@ -97,10 +126,19 @@ export const PATCH = withApiKey("full", async (ctx: ApiContext, req: NextRequest
 });
 
 export const DELETE = withApiKey("full", async (ctx: ApiContext, req: NextRequest) => {
-  const err = await checkAccess(ctx, req);
-  if (err) return err;
+  if (!ctx.apiKey.userId) return errorResponse(ctx.requestId, 403, "feature_not_available", "User-owned key required.", req, ctx.apiKey.keyId);
   const broadcastId = extractBroadcastId(req);
   if (!broadcastId) return errorResponse(ctx.requestId, 400, "validation_failed", "Invalid broadcast ID.", req, ctx.apiKey.keyId);
+
+  // RE-AUDIT L3: tenant-scoped ownership probe before the plan gates.
+  const owned = await db.broadcast.findFirst({
+    where: { broadcastId, userId: ctx.apiKey.userId },
+    select: { id: true },
+  });
+  if (!owned) return errorResponse(ctx.requestId, 404, "broadcast_not_found", "Broadcast not found.", req, ctx.apiKey.keyId);
+
+  const err = await checkAccess(ctx, req);
+  if (err) return err;
 
   try {
     const deleted = await deleteBroadcast(ctx.apiKey.userId!, broadcastId);

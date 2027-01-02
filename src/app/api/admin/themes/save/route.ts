@@ -1,7 +1,8 @@
 import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { resolveThemesViewer } from "@/lib/themes-auth";
-import { getTemplate } from "@/lib/email-themes/templates";
+import { getTemplate, type ThemeConfig } from "@/lib/email-themes/templates";
+import { parseThemeConfig, configHasBrandingValues, ThemeConfigInvalidError } from "@/lib/email-themes/schema";
 import { z } from "zod";
 import { parseBody } from "@/lib/http";
 
@@ -27,6 +28,21 @@ export async function POST(req: Request) {
   const [data, err] = await parseBody(req as any, saveSchema);
   if (err) return err;
 
+  // RE-AUDIT (strict schema): `config` was previously accepted as ANY JSON
+  // (z.record(z.string(), z.unknown())) and stored raw. It must now pass the
+  // strict themeConfigSchema BEFORE any gate/persistence work — invalid configs
+  // get 400 validation_failed with a bounded detail message (≤3 issue paths,
+  // never a raw zod dump).
+  let config: ThemeConfig;
+  try {
+    config = parseThemeConfig(data.config);
+  } catch (e) {
+    if (e instanceof ThemeConfigInvalidError) {
+      return apiError(ERROR_CODES.VALIDATION_FAILED, e.message, 400);
+    }
+    throw e;
+  }
+
   const template = getTemplate(data.templateId);
   if (!template) {
     return apiError(ERROR_CODES.VALIDATION_FAILED, "Unknown template.", 400);
@@ -39,97 +55,28 @@ export async function POST(req: Request) {
   const { createResourceWithCapacity, checkResourceCapacity } = await import("@/lib/entitlements/resource-capacity");
   const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
 
-  // ---- Helper: detect what type of fields changed in the config ----
-  function detectChanges(
-    newConfig: Record<string, unknown>,
+  // ---- Helper: detect whether TEXT CONTENT fields changed in the config ----
+  // RE-AUDIT: this function no longer detects BRANDING changes. Branding is
+  // gated on the PRESENCE of branding-affecting values in the submitted
+  // (post-parse) config via configHasBrandingValues() — the old change-based
+  // detection failed OPEN: a FREE user RE-saving an existing theme whose
+  // stored config already contained branding values triggered NO gate (new ==
+  // old for every branding field). Content gating stays change-based by
+  // design (re-saving your own copy must not require an upgrade).
+  function contentChanged(
+    newConfig: ThemeConfig,
     oldConfig: Record<string, unknown> | null,
-  ): { content: boolean; branding: boolean } {
-    const result = { content: false, branding: false };
-
+  ): boolean {
     // Content fields (text copy) — editable by all plans
     const contentFields = ["title", "subtitle", "footerText", "ignoreText"];
-    // Branding fields (visual) — PRO+ only
-    const brandingFields = [
-      "appName",
-      "logoUrl",
-      "primaryColor",
-      "secondaryColor",
-      "accentColor",
-      "website",
-      "supportEmail",
-      "defaultFont",
-    ];
-
-    if (!oldConfig) {
-      // New theme: check the incoming config for content/branding fields.
-      // Content fields live under config.content.*
-      const incomingContent = newConfig.content as
-        Record<string, unknown> | undefined;
-      if (incomingContent) {
-        for (const field of contentFields) {
-          if (
-            incomingContent[field] !== undefined &&
-            incomingContent[field] !== ""
-          ) {
-            result.content = true;
-            break;
-          }
-        }
-      }
-      // Branding fields live under config.branding.* (or at root for legacy compat)
-      const incomingBranding = newConfig.branding as
-        Record<string, unknown> | undefined;
-      if (incomingBranding) {
-        for (const field of brandingFields) {
-          if (
-            incomingBranding[field] !== undefined &&
-            incomingBranding[field] !== ""
-          ) {
-            result.branding = true;
-            break;
-          }
-        }
-      }
-      // Also check root-level legacy branding fields
-      for (const field of brandingFields) {
-        if (
-          (newConfig as any)[field] !== undefined &&
-          (newConfig as any)[field] !== "" &&
-          field !== "appName" // appName at root level is debatable — treat as content if not explicitly branded
-        ) {
-          result.branding = true;
-          break;
-        }
-      }
-      return result;
-    }
-
-    // UPDATE path — compare old vs new for changed fields.
-    const oldContent = (oldConfig.content as Record<string, unknown>) ?? {};
-    const newContent = (newConfig.content as Record<string, unknown>) ?? {};
-    for (const field of contentFields) {
-      if (
-        newContent[field] !== undefined &&
-        newContent[field] !== oldContent[field]
-      ) {
-        result.content = true;
-        break;
-      }
-    }
-
-    const oldBranding = (oldConfig.branding as Record<string, unknown>) ?? {};
-    const newBranding = (newConfig.branding as Record<string, unknown>) ?? {};
-    for (const field of brandingFields) {
-      if (
-        newBranding[field] !== undefined &&
-        newBranding[field] !== oldBranding[field]
-      ) {
-        result.branding = true;
-        break;
-      }
-    }
-
-    return result;
+    const newContent = (newConfig.content ?? {}) as Record<string, unknown>;
+    const oldContent = ((oldConfig?.content ?? {}) as Record<string, unknown>);
+    return contentFields.some((field) => {
+      const v = newContent[field];
+      if (v === undefined || v === "") return false;
+      if (!oldConfig) return true; // create path: any non-empty copy counts
+      return v !== oldContent[field];
+    });
   }
 
   // ---- Fetch existing config (for update path) ----
@@ -148,16 +95,10 @@ export async function POST(req: Request) {
     }
   }
 
-  // ---- Detect what changed ----
-  const changes = detectChanges(
-    data.config as Record<string, unknown>,
-    existingConfig,
-  );
-
   // ---- Check content access (if user changed text content) ----
   // Admin (userId=null) bypasses user-plan gates — admin manages SYSTEM themes
   // and is the platform operator, not a tenant subject to plan limits.
-  if (changes.content && auth.userId !== null) {
+  if (contentChanged(config, existingConfig) && auth.userId !== null) {
     const contentAccess = await canAccess(auth.userId, FK.EMAIL_CONTENT);
     if (!contentAccess.allowed) {
       return apiError(
@@ -168,8 +109,14 @@ export async function POST(req: Request) {
     }
   }
 
-  // ---- Check branding access (if user changed visual branding) ----
-  if (changes.branding && auth.userId !== null) {
+  // ---- Check branding access: PRESENCE-based gate (RE-AUDIT) ----
+  // The gate now fires whenever the submitted (post-schema-parse) config
+  // CONTAINS any branding-affecting value — header/footer/otpCard/background
+  // colors, typography, appName, footer company name / website / support
+  // email, logoUrl — regardless of whether those values differ from the
+  // stored config (which previously failed open on re-saves). Admin
+  // (userId=null) bypasses as today.
+  if (auth.userId !== null && configHasBrandingValues(config)) {
     const brandingAccess = await canAccess(auth.userId, FK.BRANDING_VISUAL);
     if (!brandingAccess.allowed) {
       return apiError(
@@ -196,7 +143,9 @@ export async function POST(req: Request) {
         templateId: data.templateId,
         isPro: template.isPro,
         purpose: data.purpose,
-        config: JSON.stringify(data.config),
+        // Persist the SCHEMA-PARSED config (never the raw body) — stored
+        // configs are guaranteed schema-valid for the render-time parse.
+        config: JSON.stringify(config),
       },
     });
     return apiOk({
@@ -222,7 +171,7 @@ export async function POST(req: Request) {
         templateId: data.templateId,
         isPro: template.isPro,
         purpose: data.purpose,
-        config: JSON.stringify(data.config),
+        config: JSON.stringify(config),
       },
     });
     return apiOk(
@@ -242,7 +191,7 @@ export async function POST(req: Request) {
             templateId: data.templateId,
             isPro: template.isPro,
             purpose: data.purpose,
-            config: JSON.stringify(data.config),
+            config: JSON.stringify(config),
           },
         });
       },

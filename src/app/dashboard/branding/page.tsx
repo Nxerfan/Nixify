@@ -1080,6 +1080,15 @@ export default function EmailThemesPage() {
                 <div className="flex items-center gap-2 font-semibold">
                   <Lock className="h-4 w-4" />{" "}
                   {tr("dashboard.brandingExtras.notices.freePlanOnlyName")}
+                  {/* RE-AUDIT HIGH: the upgrade toasts were dead ends — the
+                      truthful upgrade path (manual activation, disclosed on
+                      /pricing) now has a visible link. */}
+                  <a
+                    href="/pricing"
+                    className="ml-auto underline underline-offset-2 hover:opacity-80"
+                  >
+                    {tr("dashboard.settings.viewPricing")}
+                  </a>
                 </div>
                 <div className="mt-0.5 text-xs text-amber-700/80 dark:text-amber-400/80">
                   {tr("dashboard.brandingExtras.notices.upgradeForEditor")}

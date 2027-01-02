@@ -54,13 +54,13 @@ export async function GET(
   const user = await getAuthenticatedUser();
   if (!user) return requireAuth();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
-
   const idOrErr = await parseId(params);
   if (idOrErr instanceof NextResponse) return idOrErr;
   const id = idOrErr;
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the MESSAGING_EMAILS plan
+  // gate moved below the tenant-scoped lookup — a foreign/unknown id must
+  // answer the uniform 404 template_not_found before any entitlement signal.
   const detail = await getTemplate(user.id, id);
   if (!detail) {
     return NextResponse.json(
@@ -68,6 +68,9 @@ export async function GET(
       { status: 404 },
     );
   }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) return denyTemplateAccess();
 
   return NextResponse.json({
     id: detail.id,
@@ -112,9 +115,6 @@ export async function PATCH(
   const user = await getAuthenticatedUser();
   if (!user) return requireAuth();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
-
   const idOrErr = await parseId(params);
   if (idOrErr instanceof NextResponse) return idOrErr;
   const id = idOrErr;
@@ -137,6 +137,21 @@ export async function PATCH(
       { status: 400 },
     );
   }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the MESSAGING_EMAILS plan gate — a
+  // foreign/unknown id answers the uniform 404; updateTemplate still throws
+  // TemplateNotFoundError (404) on a race.
+  const existing = await getTemplate(user.id, id);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "template_not_found", message: "Template not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) return denyTemplateAccess();
 
   try {
     const result = await updateTemplate(user.id, id, body);
@@ -192,12 +207,23 @@ export async function DELETE(
   const user = await getAuthenticatedUser();
   if (!user) return requireAuth();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) return denyTemplateAccess();
-
   const idOrErr = await parseId(params);
   if (idOrErr instanceof NextResponse) return idOrErr;
   const id = idOrErr;
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only ownership probe
+  // before the MESSAGING_EMAILS plan gate — deleteTemplate still re-checks
+  // ownership.
+  const existing = await getTemplate(user.id, id);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "template_not_found", message: "Template not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) return denyTemplateAccess();
 
   const deleted = await deleteTemplate(user.id, id);
   if (!deleted) {

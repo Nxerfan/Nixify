@@ -64,20 +64,23 @@ else
 fi
 
 # ─── 6. Admin bootstrap placeholder guard ─────────────────────────────────
-# The admin bootstrap code in src/lib/auth/admin.ts must reject the known
-# repository placeholder/example admin credentials. If the rejection list
-# does not contain these values, a copy-pasted .env.example could silently
-# create a production admin with publicly-known credentials.
+# The admin bootstrap code must reject the known repository placeholder/example
+# admin credentials. RE-AUDIT A4: the placeholder EMAIL list's single source of
+# truth is now src/lib/db/seed-guard.ts (PLACEHOLDER_ADMIN_EMAILS — imported by
+# admin.ts for both the bootstrap refusal and the runtime disable sweep), so
+# the guard checks the canonical list there; the placeholder PASSWORD list
+# still lives in admin.ts (KNOWN_PLACEHOLDER_PASSWORDS).
+SEED_GUARD_TS="src/lib/db/seed-guard.ts"
 ADMIN_TS="src/lib/auth/admin.ts"
-if [ -f "$ADMIN_TS" ]; then
-  if grep -q '"admin@nixify.dev"' "$ADMIN_TS" && grep -q '"change-this-strong-password"' "$ADMIN_TS"; then
-    echo "✓ admin.ts rejects known placeholder admin credentials"
+if [ -f "$SEED_GUARD_TS" ] && [ -f "$ADMIN_TS" ]; then
+  if grep -q '"admin@nixify.dev"' "$SEED_GUARD_TS" && grep -q '"admin@mailguard.local"' "$SEED_GUARD_TS" && grep -q '"change-this-strong-password"' "$ADMIN_TS"; then
+    echo "✓ admin bootstrap rejects known placeholder admin credentials (canonical seed-guard list)"
   else
-    echo "❌ FAIL: admin.ts must reject 'admin@nixify.dev' and 'change-this-strong-password' as bootstrap credentials"
+    echo "❌ FAIL: bootstrap must reject 'admin@nixify.dev'/'admin@mailguard.local' (seed-guard.ts) and 'change-this-strong-password' (admin.ts) as admin credentials"
     ERRORS=$((ERRORS + 1))
   fi
 else
-  echo "⚠ WARN: $ADMIN_TS not found — skipping admin placeholder guard"
+  echo "⚠ WARN: seed-guard.ts or admin.ts not found — skipping admin placeholder guard"
 fi
 
 # ─── 7. Build-time production migration wiring ─────────────────────────────

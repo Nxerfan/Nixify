@@ -249,6 +249,14 @@ describe("Dashboard Templates API", () => {
   it("no MESSAGING_EMAILS entitlement → 403 on GET detail", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    // RE-AUDIT L3: the plan gate now fires only AFTER the tenant-scoped
+    // ownership lookup resolves an owned template (foreign/unknown ids answer
+    // 404 template_not_found first), so the owned row must resolve here.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(1, 1),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     const res = await detailGET(mockReq("/api/dashboard/templates/1"), {
       params: mockParams("1"),
     });
@@ -260,6 +268,12 @@ describe("Dashboard Templates API", () => {
   it("no MESSAGING_EMAILS entitlement → 403 on PATCH", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(1, 1),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     const res = await detailPATCH(
       mockReq("/api/dashboard/templates/1", { method: "PATCH", body: { name: "X" } }),
       { params: mockParams("1") },
@@ -272,6 +286,12 @@ describe("Dashboard Templates API", () => {
   it("no MESSAGING_EMAILS entitlement → 403 on DELETE", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(1, 1),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     const res = await detailDELETE(
       mockReq("/api/dashboard/templates/1", { method: "DELETE" }),
       { params: mockParams("1") },
@@ -475,6 +495,12 @@ describe("Dashboard Templates API", () => {
   it("PATCH mass-assignment protection: only name/description/subject/html/text accepted; slug/userId/currentVersion rejected", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(1, 1),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     vi.mocked(updateTemplate).mockResolvedValue({
       template: fakeTemplateRow(1, 1),
       newVersion: null,
@@ -512,6 +538,12 @@ describe("Dashboard Templates API", () => {
   it("PATCH with valid body calls updateTemplate(userId, id, {...})", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(11));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(2, 11),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     vi.mocked(updateTemplate).mockResolvedValue({
       template: fakeTemplateRow(2, 11),
       newVersion: null,
@@ -554,6 +586,12 @@ describe("Dashboard Templates API", () => {
   it("DELETE uses authenticated userId", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(42));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(5, 42),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     vi.mocked(deleteTemplate).mockResolvedValue(true);
 
     await detailDELETE(
@@ -567,6 +605,12 @@ describe("Dashboard Templates API", () => {
   it("DELETE returns {deleted: true} on success", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
     vi.mocked(canAccess).mockResolvedValue({ allowed: true, plan: "PRO" });
+    // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
+    vi.mocked(getTemplate).mockResolvedValue({
+      ...fakeTemplateRow(1, 1),
+      current: fakeVersionRow(1),
+      versions: [],
+    } as any);
     vi.mocked(deleteTemplate).mockResolvedValue(true);
 
     const res = await detailDELETE(

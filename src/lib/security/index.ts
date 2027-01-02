@@ -680,9 +680,16 @@ export async function revokeUserApiKeys(userId: number, reason: string): Promise
  *  invalid (revoked), and REVOKES all API keys (deep-audit H3 — a locked
  *  account must lose programmatic access immediately, not just web sessions).
  *  Unlocking the account later does NOT restore old sessions — the version
- *  already changed. The user must log in again after unlock. */
-export async function adminLockAccount(email: string): Promise<void> {
-  await db.user.updateMany({
+ *  already changed. The user must log in again after unlock.
+ *
+ *  RE-AUDIT (admin lock CAS / false success): returns whether a row was
+ *  actually updated. The pre-fix version ignored the updateMany {count} and
+ *  the route reported "Account <email> locked." (and wrote an
+ *  account_locked_admin audit row) even for a NONEXISTENT email — a false
+ *  success. Callers MUST surface a 404 when `locked` is false.
+ */
+export async function adminLockAccount(email: string): Promise<{ locked: boolean }> {
+  const result = await db.user.updateMany({
     where: { email },
     data: {
       lockedReason: "admin",
@@ -692,6 +699,12 @@ export async function adminLockAccount(email: string): Promise<void> {
       sessionVersion: { increment: 1 },
     },
   });
+  if (result.count === 0) {
+    // Unknown email (or race with deletion): NOTHING was locked — no key
+    // revocation, and NO audit row (the pre-fix code logged a lock event for
+    // accounts that did not exist).
+    return { locked: false };
+  }
   // H3: revoke the account's API keys — a permanently locked account must
   // not keep API access until key expiry.
   const owner = await db.user.findUnique({ where: { email }, select: { id: true } });
@@ -699,20 +712,30 @@ export async function adminLockAccount(email: string): Promise<void> {
     await revokeUserApiKeys(owner.id, "admin_account_lock");
   }
   await logEvent("account_locked_admin", { email });
+  return { locked: true };
 }
 
 /** Admin: manually unlock an account.
  *  Clears the lock state but does NOT reset sessionVersion — old sessions stay
  *  revoked (the version was already bumped when the lock was applied). The user
- *  must log in again after unlock. */
-export async function adminUnlockAccount(email: string): Promise<void> {
-  await db.user.updateMany({
+ *  must log in again after unlock.
+ *
+ *  RE-AUDIT (admin lock CAS / false success): returns whether a row was
+ *  actually updated; the route distinguishes unknown email (404) from a
+ *  known-but-not-locked account.
+ */
+export async function adminUnlockAccount(email: string): Promise<{ unlocked: boolean }> {
+  const result = await db.user.updateMany({
     where: { email },
     // Only clear the lock fields — sessionVersion is monotonically increasing
     // and never reset to 0. Old JWTs remain invalid.
     data: { lockedReason: null, lockedUntil: null, lockedAt: null },
   });
+  if (result.count === 0) {
+    return { unlocked: false };
+  }
   await logEvent("account_unlocked_admin", { email });
+  return { unlocked: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -757,26 +780,56 @@ function rateLimitedDecision(retryAfterSeconds: number): SecurityDecision {
 // ---------------------------------------------------------------------------
 
 /**
- * TRUSTED-PROXY-AWARE client IP (deep-audit M-Auth-4).
+ * TRUSTED-PROXY-AWARE client IP (deep-audit M-Auth-4; RE-AUDIT: explicit
+ * trusted-proxy CONFIG).
  *
  * The OLD implementation took the LEFT-most X-Forwarded-For entry — the
  * value a CLIENT can forge. Behind any appending proxy (Vercel, the Caddy
  * pattern, a self-hosted reverse proxy) a spoofed leftmost entry let a
  * caller mint a fresh rate-limit bucket per request and poison audit logs.
  *
- * The new rule, in order:
- *   1. `x-real-ip` when present and a valid IP — the platform proxy
- *      (Vercel / an overwriting proxy) sets it to the actual connecting
- *      client and OVERWRITES any client-supplied copy;
- *   2. the RIGHT-most entry of `x-forwarded-for` that is not a
- *      private/reserved address — appending proxies add the real connecting
- *      client AFTER the (client-controlled) prefix, so the last public hop
- *      is proxy-observed and unforgeable; internal proxy hops (10/8, 172.16/12,
- *      192.168/16, 127/8, ::1, fc00::/7, fe80::/10, 169.254/16) are skipped;
- *   3. the right-most VALID entry (even private — better than "unknown"
- *      for a shared office egress bucket), else "unknown".
+ * The M-Auth-4 fix took `x-real-ip` unconditionally + the right-most
+ * non-private XFF hop — but had NO configuration for the proxy topology:
+ * `x-real-ip` was trusted even on a direct-exposure deployment where the
+ * CLIENT sets it, and the private-hop skip was a heuristic that mis-ordered
+ * multi-proxy chains (an attacker-spoofed PUBLIC prefix beat the real
+ * proxy-observed PRIVATE client address).
+ *
+ * The re-audit rule — TRUSTED_PROXY_DEPTH (default 1):
+ *   - D = 0: NO forwarding header is trusted (both x-real-ip and XFF are
+ *     client-controlled on a direct-exposure deployment) → "unknown".
+ *     Documented: front the app with a proxy that overwrites the headers,
+ *     or declare its depth.
+ *   - D >= 1: `x-real-ip` (set/overwritten by the ADJACENT trusted proxy)
+ *     wins when present and valid.
+ *   - XFF: appending proxies add entries on the right; with D trusted hops
+ *     the client is the D-th entry from the RIGHT (the one appended by the
+ *     outermost TRUSTED proxy) — everything further LEFT is the
+ *     client-controlled prefix (spoofable, ignored). Invalid literals are
+ *     dropped first; a chain shorter than D falls back to the left-most
+ *     valid entry.
+ *
+ * Garbage TRUSTED_PROXY_DEPTH values (non-integer, <0, >10) fall back to
+ * the documented default 1 instead of throwing — a misconfig must never
+ * turn into an unhandled route error.
  */
+export function getTrustedProxyDepth(): number {
+  const raw = process.env.TRUSTED_PROXY_DEPTH;
+  if (raw === undefined || raw.trim() === "") return 1;
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0 || n > 10) return 1;
+  return n;
+}
+
 export function getClientIp(req: Request): string {
+  const depth = getTrustedProxyDepth();
+  if (depth <= 0) {
+    // Zero trusted proxies: forwarding headers are CLIENT-CONTROLLED — never
+    // trusted. Serverless route handlers expose no socket peer address, so
+    // the honest answer is "unknown" (all such callers share the unknown
+    // bucket — visible, rate-limited, and safe).
+    return "unknown";
+  }
   const xreal = req.headers.get("x-real-ip");
   if (xreal) {
     const v = xreal.trim();
@@ -784,11 +837,15 @@ export function getClientIp(req: Request): string {
   }
   const xff = req.headers.get("x-forwarded-for");
   if (xff) {
-    const entries = xff.split(",").map((e) => e.trim()).filter(Boolean);
-    const valid = entries.filter(isValidIpLiteral);
-    const publicEntry = [...valid].reverse().find((e) => !isPrivateIpLiteral(e));
-    if (publicEntry) return publicEntry;
-    if (valid.length > 0) return valid[valid.length - 1];
+    const entries = xff.split(",").map((e) => e.trim()).filter(isValidIpLiteral);
+    if (entries.length === 0) return "unknown";
+    // The depth-th entry from the RIGHT is the client as observed by the
+    // outermost TRUSTED proxy. (D=1: the adjacent proxy appended the
+    // connecting client — the right-most entry. D=2: client→p1→p2→app gives
+    // [client, p1] and the client is 2nd from the right.) Everything to the
+    // LEFT of it is the client-controlled prefix.
+    const idx = entries.length - depth;
+    return idx >= 0 ? entries[idx] : entries[0];
   }
   return "unknown";
 }
@@ -805,21 +862,10 @@ function isValidIpLiteral(value: string): boolean {
   return /^[0-9A-Fa-f:.]+$/.test(value) && value.split("::").length <= 2;
 }
 
-/** True for private/reserved IPv4/IPv6 literals (internal proxy hops). */
-function isPrivateIpLiteral(value: string): boolean {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])];
-    if (a === 10 || a === 127 || a === 0) return true;            // 10/8, loopback, this-network
-    if (a === 172 && b >= 16 && b <= 31) return true;             // 172.16/12
-    if (a === 192 && b === 168) return true;                       // 192.168/16
-    if (a === 169 && b === 254) return true;                       // link-local
-    if (a === 100 && b >= 64 && b <= 127) return true;            // CGNAT 100.64/10
-    return false;
-  }
-  const v = value.toLowerCase();
-  if (v === "::1" || v === "::") return true;
-  if (v.startsWith("fc") || v.startsWith("fd")) return true;       // ULA fc00::/7
-  if (v.startsWith("fe80")) return true;                          // link-local
-  return false;
-}
+// NOTE (RE-AUDIT): the former `isPrivateIpLiteral` hop-skipping helper was
+// removed together with the right-most-PUBLIC heuristic — under explicit
+// TRUSTED_PROXY_DEPTH semantics the trusted chain decides which entry is the
+// client; "prefer public addresses" mis-ordered chains (a spoofed public
+// prefix outranked the real proxy-observed private client address).
+
+/** True for a valid IPv4 or IPv6 literal (no port, no zone). */

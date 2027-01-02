@@ -46,14 +46,6 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId } = await params;
   if (!groupId) {
     return NextResponse.json(
@@ -82,11 +74,22 @@ export async function GET(
     );
   }
 
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the GROUPS plan gate moved
+  // below the tenant-scoped lookup — a foreign/unknown groupId must answer the
+  // uniform 404 group_not_found before any entitlement signal (403).
   const result = await listMembers(user.id, groupId, { page, pageSize });
   if (!result) {
     return NextResponse.json(
       { error: { code: "group_not_found", message: "Group not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -134,14 +137,6 @@ export async function POST(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { groupId } = await params;
   if (!groupId) {
     return NextResponse.json(
@@ -170,12 +165,23 @@ export async function POST(
   }
 
   // Verify the group exists (so we can return 404 for unknown groups).
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the GROUPS plan gate moved
+  // BELOW this tenant-scoped ownership check — a foreign/unknown groupId must
+  // answer the uniform 404 group_not_found before any entitlement signal.
   const { getGroup } = await import("@/lib/groups");
   const existing = await getGroup(user.id, groupId);
   if (!existing) {
     return NextResponse.json(
       { error: { code: "group_not_found", message: "Group not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Groups is not available on your current account." } },
+      { status: 403 },
     );
   }
 

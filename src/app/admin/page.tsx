@@ -82,6 +82,24 @@ interface DisposableLists {
   allow: Array<{ domain: string; source: string }>;
 }
 
+/// RE-AUDIT HIGH: bounded user summary for the plan-grant surface
+/// (GET /api/admin/users?email= — identity + plan state only).
+interface PlanUser {
+  id: number;
+  email: string;
+  fullName: string | null;
+  emailVerified: boolean;
+  plan: "FREE" | "PRO" | "MAX";
+  planExpiresAt: string | null;
+  planExpired: boolean;
+  effectivePlan: string;
+  planChangedByAdminId: number | null;
+  planChangedAt: string | null;
+  planChangeReason: string | null;
+  locked: boolean;
+  createdAt: string;
+}
+
 export default function AdminDashboard() {
   const router = useRouter();
   const { toast } = useToast();
@@ -103,6 +121,17 @@ export default function AdminDashboard() {
   const [newDomainType, setNewDomainType] = useState<"block" | "allow">(
     "block",
   );
+
+  // RE-AUDIT HIGH: real admin plan-grant surface (manual-activation contract).
+  const [planLookupEmail, setPlanLookupEmail] = useState("");
+  const [planUser, setPlanUser] = useState<PlanUser | null>(null);
+  const [planLookupBusy, setPlanLookupBusy] = useState(false);
+  const [grantPlan, setGrantPlan] = useState<"FREE" | "PRO" | "MAX">("PRO");
+  const [grantInterval, setGrantInterval] = useState<"monthly" | "yearly">(
+    "monthly",
+  );
+  const [grantReason, setGrantReason] = useState("");
+  const [grantBusy, setGrantBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -228,6 +257,70 @@ export default function AdminDashboard() {
       })
     )
       loadAll();
+  }
+  async function lookupPlanUser() {
+    const email = planLookupEmail.trim().toLowerCase();
+    if (!email) return;
+    setPlanLookupBusy(true);
+    try {
+      const r = await fetch(
+        `/api/admin/users?email=${encodeURIComponent(email)}`,
+      );
+      const d = await r.json().catch(() => ({} as any));
+      if (!r.ok) {
+        setPlanUser(null);
+        toast({
+          title: "Lookup failed",
+          description:
+            d.error?.message ?? d.message ?? r.statusText,
+          variant: "destructive",
+        });
+        return;
+      }
+      setPlanUser(d.user);
+      setGrantPlan(d.user?.effectivePlan === "FREE" ? "PRO" : d.user?.plan);
+      setGrantReason("");
+    } finally {
+      setPlanLookupBusy(false);
+    }
+  }
+  async function submitPlanGrant() {
+    if (!planUser) return;
+    setGrantBusy(true);
+    try {
+      const r = await fetch(`/api/admin/users/${planUser.id}/plan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          plan: grantPlan,
+          interval: grantPlan === "FREE" ? undefined : grantInterval,
+          reason: grantReason.trim() || "manual activation (admin dashboard)",
+        }),
+      });
+      const d = await r.json().catch(() => ({} as any));
+      if (!r.ok) {
+        toast({
+          title: "Grant failed",
+          description:
+            d.error?.message ?? d.message ?? r.statusText,
+          variant: "destructive",
+        });
+        return;
+      }
+      toast({
+        title: "Plan updated",
+        description: `${planUser.email} → ${d.user?.plan ?? grantPlan}${
+          d.user?.planExpiresAt
+            ? ` until ${new Date(d.user.planExpiresAt).toLocaleDateString()}`
+            : ""
+        }`,
+      });
+      // Refresh the panel with the post-grant state.
+      setPlanLookupEmail(planUser.email);
+      await lookupPlanUser();
+    } finally {
+      setGrantBusy(false);
+    }
   }
   async function logout() {
     await api("/api/admin/logout", { method: "POST" });
@@ -468,6 +561,99 @@ export default function AdminDashboard() {
               Locked accounts cannot complete OTP verification until unlocked or
               the auto-expiry passes. Brute-force lockouts are applied
               automatically after {10} failed verifies.
+            </p>
+          </CardContent>
+        </Card>
+
+        {/* RE-AUDIT HIGH: real plan-grant surface — the manual-activation
+            contract (disclosed on /pricing) previously had NO operator UI. */}
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Users className="h-5 w-5" /> Plan Management
+            </CardTitle>
+            <CardDescription>
+              Manual plan activation / revocation (the disclosed paid-plan path)
+              — writes a real audit trail
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex flex-wrap gap-2">
+              <Input
+                placeholder="user@example.com"
+                value={planLookupEmail}
+                onChange={(e) => setPlanLookupEmail(e.target.value)}
+                className="flex-1 min-w-[200px]"
+              />
+              <Button size="sm" variant="outline" onClick={lookupPlanUser} disabled={planLookupBusy || !planLookupEmail.trim()}>
+                {planLookupBusy ? "Looking up…" : "Look up"}
+              </Button>
+            </div>
+            {planUser && (
+              <div className="rounded-md border p-3 text-sm space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{planUser.email}</span>
+                  <Badge variant={planUser.effectivePlan === "FREE" ? "secondary" : "default"}>
+                    effective: {planUser.effectivePlan}
+                  </Badge>
+                  {planUser.planExpired && (
+                    <Badge variant="destructive">expired</Badge>
+                  )}
+                  {planUser.locked && <Badge variant="destructive">locked</Badge>}
+                  {!planUser.emailVerified && (
+                    <Badge variant="outline">unverified</Badge>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  stored plan: {planUser.plan}
+                  {planUser.planExpiresAt
+                    ? ` · expires ${new Date(planUser.planExpiresAt).toLocaleString()}`
+                    : " · no expiry"}
+                  {planUser.planChangedAt
+                    ? ` · last change ${new Date(planUser.planChangedAt).toLocaleString()} (admin #${planUser.planChangedByAdminId})`
+                    : " · never changed by an admin"}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <select
+                    aria-label="Plan"
+                    value={grantPlan}
+                    onChange={(e) => setGrantPlan(e.target.value as "FREE" | "PRO" | "MAX")}
+                    className="h-9 rounded-md border bg-background px-2 text-sm"
+                  >
+                    <option value="FREE">FREE (revoke)</option>
+                    <option value="PRO">PRO</option>
+                    <option value="MAX">MAX</option>
+                  </select>
+                  <select
+                    aria-label="Interval"
+                    value={grantInterval}
+                    disabled={grantPlan === "FREE"}
+                    onChange={(e) => setGrantInterval(e.target.value as "monthly" | "yearly")}
+                    className="h-9 rounded-md border bg-background px-2 text-sm disabled:opacity-50"
+                  >
+                    <option value="monthly">monthly (30 days)</option>
+                    <option value="yearly">yearly (365 days)</option>
+                  </select>
+                  <Input
+                    placeholder="Reason (required for the audit trail)"
+                    value={grantReason}
+                    onChange={(e) => setGrantReason(e.target.value)}
+                    className="flex-1 min-w-[200px]"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={submitPlanGrant}
+                    disabled={grantBusy || !grantReason.trim()}
+                  >
+                    {grantBusy ? "Applying…" : "Apply plan"}
+                  </Button>
+                </div>
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Self-service checkout does not exist (Bank Melli payments are
+              flag-OFF by owner decision). Paid plans are granted here — the
+              acting admin, timestamp and reason are persisted on the user row.
             </p>
           </CardContent>
         </Card>

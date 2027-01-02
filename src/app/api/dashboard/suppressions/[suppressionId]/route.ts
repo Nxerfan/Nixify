@@ -35,20 +35,26 @@ export async function GET(
       { status: 401 },
     );
   }
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
-  }
 
   const { suppressionId } = await params;
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the CONTACTS plan gate
+  // moved below the tenant-scoped lookup — a foreign/unknown suppressionId
+  // must answer the uniform 404 suppression_not_found before any entitlement
+  // signal (403).
   const entry = await getSuppressionByPublicId(user.id, suppressionId);
   if (!entry) {
     return NextResponse.json(
       { error: { code: "suppression_not_found", message: "Suppression entry not found." } },
       { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
+      { status: 403 },
     );
   }
 
@@ -88,13 +94,6 @@ export async function POST(
       { status: 401 },
     );
   }
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
-  }
 
   const { suppressionId } = await params;
 
@@ -112,6 +111,26 @@ export async function POST(
     body = result.data;
   } catch {
     body = { also_subscribe: false };
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): read-only tenant-scoped
+  // ownership probe runs BEFORE the CONTACTS plan gate — a foreign/unknown
+  // suppressionId answers the uniform 404 suppression_not_found;
+  // unsuppressByPublicId still returns not_suppressed (404) on a race.
+  const existing = await getSuppressionByPublicId(user.id, suppressionId);
+  if (!existing) {
+    return NextResponse.json(
+      { error: { code: "suppression_not_found", message: "Suppression entry not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
+      { status: 403 },
+    );
   }
 
   try {

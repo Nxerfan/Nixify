@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
-import { getAuthenticatedUser, clearSessionCookie } from "@/lib/auth/session";
+import { getAuthenticatedUser, clearSessionCookie, revokeAllUserSessions } from "@/lib/auth/session";
 import { logger } from "@/lib/logger";
 import { safeErrorRep } from "@/lib/log-sanitizer";
 
@@ -39,11 +39,18 @@ export async function POST() {
     // increment operation (no read-calculate-write) to avoid lost updates
     // under concurrent security actions. The current session becomes invalid
     // immediately; the cookie is also cleared below for clean UX.
-    await db.user.update({
-      where: { id: user.id },
-      data: { sessionVersion: { increment: 1 } },
-      select: { id: true },
-    });
+    //
+    // RE-AUDIT: the UserSession registry rows are revoked alongside the
+    // generational bump — the registry is the per-session authority, so a
+    // generation-wide logout must not leave live rows behind.
+    const [/* version bump result */] = await Promise.all([
+      db.user.update({
+        where: { id: user.id },
+        data: { sessionVersion: { increment: 1 } },
+        select: { id: true },
+      }),
+      revokeAllUserSessions(user.id).catch(() => 0),
+    ]);
 
     // Clear the current browser session cookie.
     await clearSessionCookie();

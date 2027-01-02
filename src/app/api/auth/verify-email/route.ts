@@ -3,6 +3,7 @@ import { apiOk, apiError, ERROR_CODES } from "@/lib/api-response";
 import { parseBody } from "@/lib/http";
 import { verifyEmailSchema } from "@/lib/validation";
 import { consumeOtp } from "@/lib/otp/verifier";
+import { enforceOtpVerifyLimits } from "@/lib/ratelimit";
 import { setSessionCookie } from "@/lib/auth/session";
 import {
   clearSignupFlowCookie,
@@ -54,6 +55,19 @@ export async function POST(req: Request) {
       select: { id: true, email: true },
     });
     if (!user) {
+      // ENUMERATION PARITY (re-audit): consume the SAME per-email verify
+      // limiter bucket as the real path before the byte-identical 400 — the
+      // pre-fix missing path never rate-limited, so hammering a fake address
+      // answered 400 forever while a real account began answering 429 (an
+      // existence oracle through rate-limit behavior).
+      const limit = await enforceOtpVerifyLimits(email);
+      if (!limit.allowed) {
+        return apiError(
+          ERROR_CODES.RATE_LIMITED,
+          "Too many attempts. Please wait a minute and try again.",
+          429,
+        );
+      }
       return apiError(ERROR_CODES.CODE_MISMATCH, "That code didn't match. Please try again.", 400);
     }
 
@@ -136,12 +150,16 @@ export async function POST(req: Request) {
       if (consumedId) await consumeSignupFlow(consumedId);
     }
 
-    await setSessionCookie({
-      sub: updated.id.toString(),
-      email: updated.email,
-      emailVerified: true,
-      sessionVersion: updated.sessionVersion,
-    });
+    // RE-AUDIT: per-session sid + UserSession row (per-session logout/idle).
+    await setSessionCookie(
+      {
+        sub: updated.id.toString(),
+        email: updated.email,
+        emailVerified: true,
+        sessionVersion: updated.sessionVersion,
+      },
+      { ip, userAgent: (req as any).headers?.get?.("user-agent") ?? null },
+    );
 
     verifyRes = apiOk({ message: "Email verified. Welcome!" });
     if (flow) clearSignupFlowCookie(verifyRes as unknown as import("next/server").NextResponse);

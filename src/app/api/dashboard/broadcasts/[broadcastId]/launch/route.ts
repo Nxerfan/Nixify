@@ -5,6 +5,7 @@ import { getAuthenticatedUser } from "@/lib/auth/session";
 import { canAccess } from "@/lib/entitlements/engine";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { launchBroadcast, BroadcastValidationError, IdempotencyConflictError } from "@/lib/broadcasts/service";
+import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,10 +17,6 @@ const launchSchema = z.object({
 export async function POST(req: NextRequest, { params }: { params: Promise<{ broadcastId: string }> }) {
   const user = await getAuthenticatedUser();
   if (!user) return NextResponse.json({ error: { code: "unauthorized", message: "Login required." } }, { status: 401 });
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
 
   const { broadcastId } = await params;
   let body: z.infer<typeof launchSchema> = {};
@@ -30,6 +27,28 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ bro
   } catch {
     /* empty body is fine */
   }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): the tenant-scoped
+  // broadcast lookup (broadcastId + userId) runs BEFORE the CONTACTS /
+  // BROADCAST_EMAILS plan gates — a foreign/unknown broadcastId must answer
+  // the uniform 404 broadcast_not_found (the shape used by every other
+  // broadcast route) instead of the entitlement 403 the gate-first order
+  // produced. launchBroadcast still re-verifies the gate + ownership.
+  const owned = await db.broadcast.findFirst({
+    where: { broadcastId, userId: user.id },
+    select: { id: true },
+  });
+  if (!owned) {
+    return NextResponse.json(
+      { error: { code: "broadcast_not_found", message: "Broadcast not found." } },
+      { status: 404 },
+    );
+  }
+
+  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
+  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
 
   // Dashboard auto-generates the idempotency key for each launch click so the
   // same browser click is durable across retries.

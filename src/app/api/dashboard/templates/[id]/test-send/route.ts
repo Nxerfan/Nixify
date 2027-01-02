@@ -38,16 +38,6 @@ export async function POST(
     );
   }
 
-  // MESSAGING_EMAILS access gate (non-consuming — the actual consumption happens
-  // inside the service when a delivery is attempted).
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Transactional messaging is not available on your current account." } },
-      { status: 403 },
-    );
-  }
-
   const { id: idStr } = await params;
   const templateId = Number(idStr);
   if (!Number.isInteger(templateId) || templateId <= 0) {
@@ -88,6 +78,19 @@ export async function POST(
     return NextResponse.json(
       { error: { code: "template_not_found", message: "Template not found." } },
       { status: 404 },
+    );
+  }
+
+  // RE-AUDIT L3 (404 ownership BEFORE entitlement): MESSAGING_EMAILS access
+  // gate (non-consuming — the actual consumption happens inside the service
+  // when a delivery is attempted) moved BELOW the tenant-scoped template
+  // lookup — a foreign/unknown id must answer the uniform 404
+  // template_not_found before any entitlement signal (403).
+  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  if (!access.allowed) {
+    return NextResponse.json(
+      { error: { code: "feature_not_available", message: "Transactional messaging is not available on your current account." } },
+      { status: 403 },
     );
   }
 
