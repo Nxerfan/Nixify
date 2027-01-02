@@ -125,14 +125,13 @@ describe("CSRF same-origin enforcement (M-Auth-6)", () => {
     expect(res.status).not.toBe(403);
   });
 
-  it("non-app API surfaces are NOT in CSRF scope (v1, public auth, machine routes)", async () => {
+  it("machine/token surfaces remain NOT in CSRF scope (v1, admin login, unsubscribe one-click)", async () => {
     for (const p of [
       "/api/v1/otp/send",
-      "/api/auth/login",
-      "/api/auth/signup",
-      "/api/auth/forgot-password",
       "/api/admin/login",
       "/api/unsubscribe/one-click",
+      "/api/internal/jobs/process",
+      "/api/webhooks/provider",
     ]) {
       const res = await middleware(makeReq(p, {
         method: "POST",
@@ -140,6 +139,60 @@ describe("CSRF same-origin enforcement (M-Auth-6)", () => {
         origin: "https://evil.example",
       }));
       expect(res.status, `${p} must not be CSRF-blocked`).not.toBe(403);
+    }
+  });
+
+  // RE-AUDIT CORRECTION (the old assertion cemented the CSRF gaps as intended
+  // behavior): /api/auth/* session-minting POSTs ARE cookie mutations — with
+  // any cookie present they are now origin-checked (login CSRF / session
+  // fixation). A fresh browser with NO cookie is unaffected.
+  it("RE-AUDIT: session-minting /api/auth/* POSTs are CSRF-checked when a cookie is present", async () => {
+    for (const p of [
+      "/api/auth/login",
+      "/api/auth/signup",
+      "/api/auth/forgot-password",
+      "/api/auth/login-otp",
+      "/api/auth/verify-email",
+      "/api/auth/reset-password",
+    ]) {
+      const res = await middleware(makeReq(p, {
+        method: "POST",
+        cookies: { mg_session: "stale-or-not" },
+        origin: "https://evil.example",
+      }));
+      expect(res.status, `${p} must be CSRF-blocked`).toBe(403);
+      // Same-origin passes (the app's own auth pages always match).
+      const ok = await middleware(makeReq(p, {
+        method: "POST",
+        cookies: { mg_session: "stale-or-not" },
+        origin: "https://app.nixify.test",
+      }));
+      expect(ok.status, `${p} same-origin must pass`).not.toBe(403);
+    }
+  });
+
+  it("RE-AUDIT: the previously-missed cookie mutation surfaces are CSRF-checked", async () => {
+    for (const p of [
+      "/api/account/deletion/confirm",
+      "/api/account/deletion/verify",
+      "/api/onboarding/create-key",
+      "/api/payments/bank-melli/request",
+      "/api/blog/comments",
+      "/api/blog/comments/12",
+      "/api/locale",
+    ]) {
+      const res = await middleware(makeReq(p, {
+        method: "POST",
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://evil.example",
+      }));
+      expect(res.status, `${p} must be CSRF-blocked`).toBe(403);
+      const ok = await middleware(makeReq(p, {
+        method: "POST",
+        cookies: { mg_session: "session-jwt" },
+        origin: "https://app.nixify.test",
+      }));
+      expect(ok.status, `${p} same-origin must pass`).not.toBe(403);
     }
   });
 

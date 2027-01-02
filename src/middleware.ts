@@ -328,19 +328,33 @@ function isProtectedUserPath(pathname: string): boolean {
   );
 }
 
-// ─── CSRF helpers (deep-audit M-Auth-6) ─────────────────────────────────────
+// ─── CSRF helpers (deep-audit M-Auth-6; RE-AUDIT: all cookie mutations) ────
 
 /** Cookie-authenticated app API surfaces whose state-changing calls are
- *  CSRF-checked (same-origin Origin/Referer + cookie presence). */
+ *  CSRF-checked (same-origin Origin/Referer + cookie presence).
+ *
+ *  RE-AUDIT: the pre-fix scope missed cookie-authenticated mutation surfaces
+ *  outside the dashboard — account deletion (verify/confirm), onboarding key
+ *  creation, payment intents, blog comment mutations, /api/locale, and the
+ *  session-minting /api/auth/* POSTs (login CSRF / session fixation).
+ *  The check only fires when a Cookie header is present, so plain REST
+ *  clients and fresh unauthenticated browsers are unaffected; same-origin
+ *  app pages always send a matching Origin. The dead /api/settings/ entry
+ *  (no such route — the real one is /api/profile/settings) was removed. */
 const CSRF_PROTECTED_EXACT = new Set([
   "/api/auth/logout",
   "/api/auth/logout-all",
+  "/api/locale",
 ]);
 const CSRF_PROTECTED_PREFIXES = [
   "/api/dashboard/",
   "/api/profile/",
-  "/api/settings/",
   "/api/admin/",
+  "/api/account/",
+  "/api/onboarding/",
+  "/api/payments/",
+  "/api/blog/",
+  "/api/auth/",
 ];
 /** Admin login is an UNAUTHENTICATED credential endpoint — excluded. */
 const CSRF_EXCLUDED_PREFIXES = ["/api/admin/login"];
