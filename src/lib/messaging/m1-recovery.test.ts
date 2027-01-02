@@ -242,7 +242,10 @@ describe.skipIf(!RUN)("Messaging M1 — claimed-send recovery (DB)", () => {
     // The retry (same key, same body) must re-claim the finalized row and
     // genuinely re-send it — one logical message, one row identity.
     const retry = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), provider);
-    expect(retry.status).toBe("sent");
+    // Diagnostics on mismatch: surfacing the persisted errorCode/errorMessage
+    // makes a CI-only failure immediately attributable (rate limit, outage
+    // finalize, re-claim CAS loser, ...).
+    expect(retry.status, `retry errorCode=${retry.errorCode} msg=${retry.errorMessage}`).toBe("sent");
     expect(retry.messageId).toBe(firstRow.messageId);
     expect(provider.calls.length).toBe(1); // the provider REALLY ran again
     const after = await db.emailMessage.findFirstOrThrow({ where: { id: firstRow.id } });
