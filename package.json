@@ -143,7 +143,8 @@
     "tailwindcss": "^4",
     "tw-animate-css": "^1.3.5",
     "typescript": "^5",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.9",
+    "tsx": "^4.20.3"
   },
   "overrides": {
     "deepmerge-ts": "^8.0.0",

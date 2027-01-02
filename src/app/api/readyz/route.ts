@@ -14,7 +14,15 @@ export const dynamic = "force-dynamic";
 // table absent) is tolerated as "unknown".
 export async function GET() {
   try {
-    await db.$queryRaw`SELECT 1`;
+    // Re-audit B1 — bounded probe (see /api/health): a hung connection
+    // must yield a fast 503, not a hanging health check.
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      db.$queryRaw`SELECT 1`,
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("db_probe_timeout")), 3_000);
+      }),
+    ]).finally(() => clearTimeout(timeoutId));
     const schema = await checkSchemaCompatibility();
     if (schema.status === "incompatible") {
       logger.error("readyz schema incompatible", {
@@ -22,7 +30,9 @@ export async function GET() {
         route: "/api/readyz",
         diagnostic: schema.detail ?? "schema_incompatible",
       });
-      return apiError(ERROR_CODES.INTERNAL, "Schema incompatible (unfinished migrations)", 503);
+      const res = apiError(ERROR_CODES.INTERNAL, "Schema incompatible (unfinished migrations)", 503);
+      res.headers.set("Cache-Control", "no-store");
+      return res;
     }
     // H19 fail-closed: an unproven schema state (probe error) is NOT ready.
     if (schema.status === "unknown" && schema.probeFailed) {
@@ -31,9 +41,15 @@ export async function GET() {
         route: "/api/readyz",
         diagnostic: schema.detail ?? "schema_probe_failed",
       });
-      return apiError(ERROR_CODES.INTERNAL, "Schema status unavailable", 503);
+      const res = apiError(ERROR_CODES.INTERNAL, "Schema status unavailable", 503);
+      res.headers.set("Cache-Control", "no-store");
+      return res;
     }
-    return apiOk({ status: "ready", database: "ok", schema: schema.status });
+    // Re-audit B2 — no-store: a shared reverse proxy caching a ready/503
+    // verdict would serve stale health state to other visitors.
+    const res = apiOk({ status: "ready", database: "ok", schema: schema.status });
+    res.headers.set("Cache-Control", "no-store");
+    return res;
   } catch (err) {
     // SECURITY: do NOT log the raw err.message — it can contain hostnames,
     // connection-string fragments, or credential-adjacent text. Log only a
@@ -48,6 +64,8 @@ export async function GET() {
       diagnostic: detail,
       ...(prismaCode ? { prismaCode } : {}),
     });
-    return apiError(ERROR_CODES.INTERNAL, "Database not reachable", 503);
+    const res = apiError(ERROR_CODES.INTERNAL, "Database not reachable", 503);
+    res.headers.set("Cache-Control", "no-store");
+    return res;
   }
 }

@@ -52,9 +52,21 @@ export async function GET() {
   const services: Record<string, ServiceStatus> = {};
 
   // ---- Database (CRITICAL) ----
+  // Re-audit B1 — the probe is raced against a hard 3s deadline: a
+  // black-holed TCP connection or a locked Postgres used to hang the health
+  // endpoint until the serverless function was killed (monitors saw a HANG
+  // instead of a fast degraded response). The Redis probe was already
+  // bounded (AbortSignal.timeout(2000)); the DB probe now is too.
   try {
     const dbStart = Date.now();
-    await db.$queryRaw`SELECT 1`;
+    const DB_PROBE_TIMEOUT_MS = 3_000;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      db.$queryRaw`SELECT 1`,
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("db_probe_timeout")), DB_PROBE_TIMEOUT_MS);
+      }),
+    ]).finally(() => clearTimeout(timeoutId));
     services.database = { status: "operational", latencyMs: Date.now() - dbStart };
   } catch (err) {
     const detail = safeDbDiagnostic(err) ?? "database_error";
