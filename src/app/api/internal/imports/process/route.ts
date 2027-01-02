@@ -55,3 +55,10 @@ export async function POST(req: Request) {
     );
   }
 }
+
+// Audit item 4d — Vercel Cron issues GET requests (it injects
+// `Authorization: Bearer CRON_SECRET` automatically when CRON_SECRET is
+// configured). Same authenticated handler — no auth bypass.
+export async function GET(req: Request) {
+  return POST(req);
+}

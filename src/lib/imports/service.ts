@@ -4,6 +4,20 @@ import { type ParseResult } from "./parsers";
 import { PROCESSOR_BATCH_SIZE, IMPORT_STALE_LOCK_TIMEOUT_MS, PREVIEW_SAMPLE_SIZE } from "./limits";
 import { randomUUID } from "crypto";
 
+/**
+ * Preview classification for staged rows whose email matches an EXISTING
+ * contact AND whose import was confirmed with `updateExisting: true`.
+ *
+ * Schema-free mode transport (audit item 4b): ContactImport has no
+ * `updateExisting` column (NO schema changes allowed), so the confirm-time
+ * choice is marked ON THE ROWS — confirmImport rewrites the matching staged
+ * rows' previewStatus from "existing" to "existing_update" (one bounded
+ * updateMany), and the processor's processRow branches on that value to
+ * UPDATE name/attributes instead of skipping. Rows not yet claimed keep a
+ * stable, truthful preview ("this row will update the existing contact").
+ */
+export const PREVIEW_STATUS_EXISTING_UPDATE = "existing_update";
+
 export interface CreateImportInput { userId: number; format: string; originalFilename: string | null; parseResult: ParseResult; targetGroupId?: number | null; }
 export interface ImportSummary { importId: string; status: string; format: string; totalRows: number; validRows: number; invalidRows: number; duplicateRows: number; existingRows: number; importedRows: number; failedRows: number; newContacts: number; existingContacts: number; targetGroupId: number | null; createdAt: Date; confirmedAt: Date | null; completedAt: Date | null; }
 export interface ImportPreviewRow { rowNumber: number; email: string; name: string | null; status: string; previewStatus: string | null; errorCode: string | null; }
@@ -84,7 +98,12 @@ export async function getImportRows(userId: number, importId: string, opts: { pa
   return { rows: rows.map((r) => ({ rowNumber: r.rowNumber, email: r.email, name: r.name, status: r.status, previewStatus: r.previewStatus, errorCode: r.errorCode })), total };
 }
 
-export async function confirmImport(userId: number, importId: string, targetGroupId?: number | null): Promise<{ confirmed: boolean; importId: string }> {
+export async function confirmImport(
+  userId: number,
+  importId: string,
+  targetGroupId?: number | null,
+  updateExisting?: boolean,
+): Promise<{ confirmed: boolean; importId: string }> {
   const claimed = await db.contactImport.updateMany({
     where: { importId, userId, status: "preview_ready" },
     data: { status: "queued", confirmedAt: new Date(), targetGroupId: targetGroupId ?? undefined },
@@ -92,6 +111,20 @@ export async function confirmImport(userId: number, importId: string, targetGrou
   if (claimed.count === 0) return { confirmed: false, importId };
   const imp = await db.contactImport.findFirst({ where: { importId, userId }, select: { id: true } });
   if (!imp) return { confirmed: true, importId };
+
+  // Audit item 4b — update-existing-contacts mode. The user opted in at
+  // confirm time; mark every staged row that matches an EXISTING contact so
+  // the processor UPDATES it (name/attributes) instead of skipping it. One
+  // bounded updateMany — the choice travels on the rows (see
+  // PREVIEW_STATUS_EXISTING_UPDATE), because ContactImport has no column for
+  // a per-import processing option (schema is frozen).
+  if (updateExisting) {
+    await db.contactImportRow.updateMany({
+      where: { importId: imp.id, status: "staged", previewStatus: "existing" },
+      data: { previewStatus: PREVIEW_STATUS_EXISTING_UPDATE },
+    });
+  }
+
   const stagedCount = await db.contactImportRow.count({ where: { importId: imp.id, status: "staged" } });
   if (stagedCount === 0) {
     await db.contactImport.updateMany({ where: { id: imp.id, status: "queued" }, data: { status: "completed", completedAt: new Date() } });
@@ -149,7 +182,15 @@ async function claimStagedRows(importId: number, workerId: string, batchSize: nu
 }
 
 // Per-row transactional processing — createMany(skipDuplicates) avoids P2002 in interactive tx.
-async function processRow(imp: { id: number; importId: string; userId: number; targetGroupId: number | null }, row: { id: number; email: string; name: string | null; attributes: unknown }, workerId: string): Promise<"imported" | "existing" | "failed" | "lost_ownership"> {
+async function processRow(
+  imp: { id: number; importId: string; userId: number; targetGroupId: number | null },
+  row: { id: number; email: string; name: string | null; attributes: unknown; previewStatus?: string | null },
+  workerId: string,
+): Promise<"imported" | "existing" | "failed" | "lost_ownership"> {
+  // Audit item 4b — rows marked "existing_update" at confirm time (the
+  // update-existing-contacts mode) UPDATE the existing contact's name and
+  // attributes instead of being skipped as duplicates.
+  const shouldUpdateExisting = row.previewStatus === PREVIEW_STATUS_EXISTING_UPDATE;
   try {
     let outcome: "imported" | "existing" | "failed" | "lost_ownership" = "failed";
     // Single transaction: verify ownership + create Contact + membership + event + terminal row state.
@@ -176,9 +217,28 @@ async function processRow(imp: { id: number; importId: string; userId: number; t
         if (!created) { await tx.contactImportRow.updateMany({ where: { id: row.id, status: "processing", lockedBy: workerId }, data: { status: "failed", errorCode: "contact_not_found", lockedAt: null, lockedBy: null } }); return; }
         contactId = created.id; isNew = true;
       } else {
-        const existing = await tx.contact.findUnique({ where: { userId_email: { userId: imp.userId, email: normalizedEmail } }, select: { id: true } });
+        const existing = await tx.contact.findUnique({ where: { userId_email: { userId: imp.userId, email: normalizedEmail } }, select: { id: true, name: true, attributes: true } });
         if (!existing) { await tx.contactImportRow.updateMany({ where: { id: row.id, status: "processing", lockedBy: workerId }, data: { status: "failed", errorCode: "contact_not_found", lockedAt: null, lockedBy: null } }); return; }
         contactId = existing.id;
+
+        // Audit item 4b — update-existing mode: apply the imported name and
+        // attributes onto the retained contact. Least-destructive merge:
+        // a value the file does NOT provide (null) leaves the existing field
+        // untouched; a provided value overwrites. The row is still terminal
+        // "existing" (the contact was not created), but an idempotent
+        // contact.import_updated event records the mutation.
+        if (shouldUpdateExisting) {
+          const nextName = row.name !== null ? row.name : existing.name;
+          const nextAttributes = row.attributes !== null && row.attributes !== undefined ? (row.attributes as any) : existing.attributes;
+          await tx.contact.update({
+            where: { id: contactId },
+            data: { name: nextName, attributes: nextAttributes },
+          });
+          await tx.contactEvent.createMany({
+            data: [{ contactId, type: "contact.import_updated", detail: { importId: imp.importId } as any, dedupeKey: `import:${imp.importId}:update:${contactId}` }],
+            skipDuplicates: true,
+          });
+        }
       }
 
       // Optional group membership (idempotent via createMany skipDuplicates).
@@ -239,7 +299,9 @@ async function tryFinalizeImport(importId: number, workerId: string): Promise<bo
 async function derivePreviewCounts(importId: number): Promise<{ newContacts: number; existingContacts: number }> {
   const [newCount, existingCount] = await Promise.all([
     db.contactImportRow.count({ where: { importId, previewStatus: "new" } }),
-    db.contactImportRow.count({ where: { importId, previewStatus: "existing" } }),
+    // "existing_update" rows (update-existing mode, marked at confirm) are
+    // still contacts that already exist — counted in the same bucket.
+    db.contactImportRow.count({ where: { importId, previewStatus: { in: ["existing", PREVIEW_STATUS_EXISTING_UPDATE] } } }),
   ]);
   return { newContacts: newCount, existingContacts: existingCount };
 }

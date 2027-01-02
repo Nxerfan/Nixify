@@ -267,9 +267,19 @@ export async function POST(req: Request) {
     }
   }
 
+  // Re-audit WH-B — TRUTHFUL TOP-LEVEL SUCCESS. The old response hardcoded
+  // success:true regardless of per-event outcomes, so a relay that trusted
+  // the top-level flag never re-sent the events that errored (they were
+  // reported only in the per-event results array). success is now DERIVED:
+  // any event-level error → success:false with a truthful succeeded/failed
+  // summary. Still HTTP 200 (per-event reporting is the contract; the relay
+  // inspects the body), with the results array unchanged.
+  const errorCount = results.filter((r) => r.status === "error").length;
   return NextResponse.json({
-    success: true,
+    success: errorCount === 0,
     processed: results.length,
+    succeeded: results.length - errorCount,
+    failed: errorCount,
     results,
   });
 }

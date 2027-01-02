@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { getImport, getImportRows, PREVIEW_SAMPLE_SIZE } from "@/lib/imports";
 
@@ -73,12 +73,9 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contact imports", "Contact Import is not available on your current account.");
   }
 
   return NextResponse.json({

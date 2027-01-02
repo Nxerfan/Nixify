@@ -225,4 +225,93 @@ describe("M-SMTP-2: resolved-with-per-recipient-rejection is a real bounce", () 
     expect((err as ProviderError).smtpBounceType).toBeUndefined();
     expect((err as ProviderError).retryable).toBe(true);
   });
+
+  // ---- Re-audit M4 — ACCEPTED-LIST VERIFY -----------------------------------
+
+  it("M4: a BARE resolve (recipient in NEITHER accepted[] nor rejected[]) is NOT accepted/sent", async () => {
+    // OLD behavior (the defect): success was decided from the rejected[] array
+    // ONLY, so a resolve where the recipient appears in NEITHER array was
+    // returned accepted:true — persisted sent with zero evidence the relay
+    // ever queued the message. FAIL-OLD: on the pre-fix provider this send
+    // RESOLVED with accepted:true instead of throwing.
+    const transport: MailTransport = {
+      send: vi.fn().mockResolvedValue({
+        messageId: "<resolved-bare@localhost>",
+        accepted: [],
+        rejected: [],
+      }),
+    };
+    const provider = new SmtpEmailProvider(transport);
+    const err = await provider.send(INPUT).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    // Truthful non-success classification: unknown outcome → provider_error
+    // with the EXISTING ambiguous semantics — no bounce type (an unknown
+    // outcome must never suppress the address) and NOT retryable (the first
+    // attempt may have been queued upstream; re-sending risks a duplicate).
+    expect((err as ProviderError).classification).toBe("provider_error");
+    expect((err as ProviderError).smtpBounceType).toBeUndefined();
+    expect((err as ProviderError).retryable).toBe(false);
+  });
+
+  it("M4: a resolve missing the outcome arrays entirely (older shapes) is NOT accepted/sent either", async () => {
+    const transport: MailTransport = {
+      send: vi.fn().mockResolvedValue({ messageId: "<resolved-legacy@localhost>" }),
+    };
+    const provider = new SmtpEmailProvider(transport);
+    const err = await provider.send(INPUT).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect((err as ProviderError).classification).toBe("provider_error");
+    expect((err as ProviderError).retryable).toBe(false);
+  });
+});
+
+// ---- Re-audit M5a — PERMANENT CONFIG/AUTH ERRORS ARE NON-RETRYABLE --------
+
+describe("M5a: configuration/auth errors are terminal (never auto re-attempted)", () => {
+  const CONFIG_ERRORS: Array<[string, string]> = [
+    ["EAUTH", "535 5.7.8 Authentication credentials invalid"],
+    ["ECONNREFUSED", "connect ECONNREFUSED 1.2.3.4:587"],
+    ["ENOTFOUND", "getaddrinfo ENOTFOUND smtp.invalid.example"],
+    ["ECONNTIMEOUT", "Connection timeout"],
+  ];
+
+  for (const [code, message] of CONFIG_ERRORS) {
+    it(`${code} → configuration_error, NO bounce type, retryable=false (old code: retryable=true → 5 wasted auto re-attempts)`, async () => {
+      // FAIL-OLD: on the pre-fix provider, every one of these errors mapped to
+      // retryable=true, so the messaging pipeline persisted
+      // provider_retryable and auto re-attempted the send up to 5× against a
+      // permanently misconfigured relay.
+      const provider = new SmtpEmailProvider(
+        failingTransport(Object.assign(new Error(message), { code })),
+      );
+      const err = await provider.send(INPUT).catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).classification).toBe("configuration_error");
+      expect((err as ProviderError).smtpBounceType).toBeUndefined();
+      expect((err as ProviderError).retryable).toBe(false);
+    });
+  }
+
+  it("EGREETING (greeting never received) is also terminal configuration error — same no-heal rationale", async () => {
+    const provider = new SmtpEmailProvider(
+      failingTransport(Object.assign(new Error("Bad greeting"), { code: "EGREETING" })),
+    );
+    const err = await provider.send(INPUT).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderError);
+    expect((err as ProviderError).classification).toBe("configuration_error");
+    expect((err as ProviderError).retryable).toBe(false);
+  });
+
+  it("the pinned ambiguous contract is intact: mid-session ECONNECTION/ETIMEDOUT stay provider_error + NOT retryable", async () => {
+    for (const code of ["ECONNECTION", "ETIMEDOUT"]) {
+      const provider = new SmtpEmailProvider(
+        failingTransport(Object.assign(new Error("socket died mid-session"), { code })),
+      );
+      const err = await provider.send(INPUT).catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).classification).toBe("provider_error");
+      expect((err as ProviderError).smtpBounceType).toBeUndefined();
+      expect((err as ProviderError).retryable).toBe(false);
+    }
+  });
 });

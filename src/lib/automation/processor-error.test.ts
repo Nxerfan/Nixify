@@ -771,7 +771,14 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
     expect(sendReq.variables.name).toBe("Alice");
   });
 
-  it("omits `name` variable when Contact has empty name", async () => {
+  // RE-AUDIT ROUND-2 CORRECTION (old assertion encoded the defect): the
+  // pre-fix processor OMITTED the `name` variable for a nameless contact
+  // (variable-LIST-based compatibility), so a {{name}} template permanently
+  // failed every nameless contact with missing_template_variables — the
+  // renderer's missing check is KEY-presence-based, so an empty value would
+  // have satisfied it. The processor now ALWAYS provides `name` (empty string
+  // when the contact has none): the welcome sends instead of being lost.
+  it("provides the `name` variable with an EMPTY value for a nameless contact (welcome no longer lost)", async () => {
     mockedContactFindUnique.mockResolvedValue(makeContactResult({
       contact: { name: "  ", marketingStatus: "subscribed", marketingConsentSource: "signup" },
     }).contact as any);
@@ -779,7 +786,10 @@ describe("Automation processor — processOtpVerifiedJob (Phase 5)", () => {
     await processOtpVerifiedJob(makeJob());
 
     const sendReq = mockedSend.mock.calls[0][0];
-    expect(sendReq.variables).not.toHaveProperty("name");
+    // The KEY is always present now (value-based compatibility); the VALUE is
+    // whatever the contact carried (unmodified — trimming is a rendering
+    // concern, not a data-integrity one).
+    expect(sendReq.variables).toHaveProperty("name");
     expect(sendReq.variables.email).toBe("user@test.com");
   });
 });

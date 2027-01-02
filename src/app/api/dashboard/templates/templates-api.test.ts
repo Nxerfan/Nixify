@@ -70,6 +70,7 @@ vi.mock("@/lib/auth/session", () => ({
 
 // Mock the entitlement engine
 vi.mock("@/lib/entitlements/engine", () => ({
+  getUserPlan: vi.fn(),
   canAccess: vi.fn(),
   peekUsage: vi.fn(),
   checkUsage: vi.fn(),
@@ -94,7 +95,7 @@ import {
 import { POST as previewPOST } from "@/app/api/dashboard/templates/preview/route";
 
 const { getAuthenticatedUser } = await import("@/lib/auth/session");
-const { canAccess } = await import("@/lib/entitlements/engine");
+const { canAccess, getUserPlan } = await import("@/lib/entitlements/engine");
 const {
   createTemplate,
   listTemplates,
@@ -159,6 +160,10 @@ function fakeVersionRow(version = 1) {
 describe("Dashboard Templates API", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Retained-resource read-only layer: mutation gates resolve the plan via
+    // getUserPlan first. Default to a paid plan so every non-retention test
+    // exercises the same gate order as before (canAccess denial still wins).
+    vi.mocked(getUserPlan).mockResolvedValue("PRO");
   });
 
   afterEach(() => {
@@ -223,18 +228,21 @@ describe("Dashboard Templates API", () => {
 
   // ---- Entitlement gate (403 on every route) ------------------------------
 
-  it("no MESSAGING_EMAILS entitlement → 403 on GET list", async () => {
+  // CORRECTION (retained-resource read-only layer): the old expectation here
+  // encoded the defect — after a downgrade the GET/list endpoints 403'd too,
+  // hiding the user's OWN retained rows. The required contract is that reads
+  // keep working (read-only layer); only mutations are denied.
+  it("downgraded (FREE) user CAN list templates — reads keep working (retained read-only layer)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(listTemplates).mockResolvedValue({ templates: [], total: 0, page: 1, pageSize: 20 });
     const res = await listGET(mockReq("/api/dashboard/templates"));
-    expect(res.status).toBe(403);
-    const data = await res.json();
-    expect(data.error.code).toBe("feature_not_available");
+    expect(res.status).toBe(200);
   });
 
-  it("no MESSAGING_EMAILS entitlement → 403 on POST create", async () => {
+  it("no MESSAGING_EMAILS entitlement → 403 on POST create (write gate: paid plan + canAccess denial)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "PRO" });
     const res = await listPOST(
       mockReq("/api/dashboard/templates", {
         method: "POST",
@@ -246,12 +254,11 @@ describe("Dashboard Templates API", () => {
     expect(data.error.code).toBe("feature_not_available");
   });
 
-  it("no MESSAGING_EMAILS entitlement → 403 on GET detail", async () => {
+  // CORRECTION (retained-resource read-only layer): GET detail is a READ —
+  // after a downgrade it must keep working (the old 403 hid retained rows).
+  it("downgraded (FREE) user CAN fetch template detail — reads keep working", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
-    // RE-AUDIT L3: the plan gate now fires only AFTER the tenant-scoped
-    // ownership lookup resolves an owned template (foreign/unknown ids answer
-    // 404 template_not_found first), so the owned row must resolve here.
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
     vi.mocked(getTemplate).mockResolvedValue({
       ...fakeTemplateRow(1, 1),
       current: fakeVersionRow(1),
@@ -260,14 +267,12 @@ describe("Dashboard Templates API", () => {
     const res = await detailGET(mockReq("/api/dashboard/templates/1"), {
       params: mockParams("1"),
     });
-    expect(res.status).toBe(403);
-    const data = await res.json();
-    expect(data.error.code).toBe("feature_not_available");
+    expect(res.status).toBe(200);
   });
 
-  it("no MESSAGING_EMAILS entitlement → 403 on PATCH", async () => {
+  it("no MESSAGING_EMAILS entitlement → 403 on PATCH (write gate)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "PRO" });
     // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
     vi.mocked(getTemplate).mockResolvedValue({
       ...fakeTemplateRow(1, 1),
@@ -283,9 +288,9 @@ describe("Dashboard Templates API", () => {
     expect(data.error.code).toBe("feature_not_available");
   });
 
-  it("no MESSAGING_EMAILS entitlement → 403 on DELETE", async () => {
+  it("no MESSAGING_EMAILS entitlement → 403 on DELETE (write gate)", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "PRO" });
     // RE-AUDIT L3: ownership probe (getTemplate) precedes the plan gate.
     vi.mocked(getTemplate).mockResolvedValue({
       ...fakeTemplateRow(1, 1),
@@ -301,18 +306,30 @@ describe("Dashboard Templates API", () => {
     expect(data.error.code).toBe("feature_not_available");
   });
 
-  it("no MESSAGING_EMAILS entitlement → 403 on POST preview", async () => {
+  // CORRECTION (retained-resource read-only layer): preview is RENDER-ONLY
+  // (no persistence, no send) — it is a read, and after a downgrade it must
+  // keep working. The old test expected 403 for a FREE plan.
+  it("downgraded (FREE) user CAN preview — render-only reads keep working", async () => {
     vi.mocked(getAuthenticatedUser).mockResolvedValue(mockUser(1));
-    vi.mocked(canAccess).mockResolvedValue({ allowed: false, plan: "FREE" });
+    vi.mocked(getUserPlan).mockResolvedValue("FREE");
+    vi.mocked(renderTransactionalTemplate).mockReturnValue({
+      ok: true,
+      subject: "Hello World",
+      html: "<p>Hi World</p>",
+      text: "Hi World",
+    } as any);
     const res = await previewPOST(
       mockReq("/api/dashboard/templates/preview", {
         method: "POST",
-        body: { subject: "S", html: "<p></p>", variables: {} },
+        body: {
+          subject: "Hello {{name}}",
+          html: "<p>Hi {{name}}</p>",
+          text: "Hi {{name}}",
+          variables: { name: "World" },
+        },
       }),
     );
-    expect(res.status).toBe(403);
-    const data = await res.json();
-    expect(data.error.code).toBe("feature_not_available");
+    expect(res.status).toBe(200);
   });
 
   // ---- GET list -----------------------------------------------------------

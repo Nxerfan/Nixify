@@ -97,6 +97,19 @@ export class SmtpEmailProvider implements EmailProvider {
       // bounce machinery as a thrown reject so the delivery state machine
       // and suppression apply. The raw response text is NEVER leaked
       // verbatim into API responses.
+      //
+      // Re-audit M4 — ACCEPTED-LIST VERIFY: acceptance requires the
+      // recipient to appear in the provider's ACCEPTED list. The old check
+      // decided success from the `rejected[]` array ONLY, so a bare resolve
+      // (the recipient in NEITHER array — older nodemailer shapes, or a
+      // relay that answers 250-only on the envelope and stays silent about
+      // per-recipient outcomes) was persisted accepted/sent with ZERO
+      // evidence the relay ever queued the message. A recipient in neither
+      // list has an UNKNOWN outcome — classified as a truthful non-success
+      // (provider_error, ambiguous semantics: no bounce type — the address
+      // must NOT be suppressed on an unknowable signal — and never
+      // retryable: re-sending when the first attempt may have been queued
+      // risks a duplicate).
       const normalizedTo = input.to.trim().toLowerCase();
       const rejectedForRecipient = (result.rejected ?? []).find(
         (r) => r.recipient === normalizedTo,
@@ -113,6 +126,20 @@ export class SmtpEmailProvider implements EmailProvider {
         err.code = "EENVELOPE";
         if (responseCode !== undefined) err.responseCode = responseCode;
         throw err;
+      }
+      const acceptedForRecipient = (result.accepted ?? []).some(
+        (r) => r === normalizedTo,
+      );
+      if (!acceptedForRecipient) {
+        // Re-audit M4 — neither-list resolve: the provider gave NO verdict
+        // for this recipient. NOT counted as accepted/sent.
+        throw new ProviderError(
+          "provider_error",
+          "Provider did not confirm acceptance for the recipient.",
+          // no smtpBounceType — an unknown outcome is never a bounce
+          undefined,
+          false, // NOT retryable — the attempt may have been queued upstream
+        );
       }
       return {
         provider: "smtp",
@@ -133,20 +160,27 @@ export class SmtpEmailProvider implements EmailProvider {
       // bounce webhook would. Config errors (auth/connection) get no bounce
       // classification (the message never reached the rejection stage).
       //
-      // STRICT-RECHECK ITEMS 20 + 22 — RETRYABLE = provably not sent. The
-      // pipeline uses `retryable` to decide (a) bounded re-attempt eligibility
-      // and (b) whether the consumed quota unit is refunded. The safe set is
-      // errors where the message provably never reached the recipient's
-      // server:
-      //   - connection never established (ECONNREFUSED / ENOTFOUND /
-      //     ECONNTIMEOUT / EGREETING / auth failures) — nothing was sent;
+      // STRICT-RECHECK ITEMS 20 + 22 (amended by Re-audit M5a) — RETRYABLE =
+      // provably not sent AND worth re-attempting. The pipeline uses
+      // `retryable` to decide (a) bounded re-attempt eligibility and (b)
+      // whether the consumed quota unit is refunded. The safe set is errors
+      // where the message provably never reached the recipient's server AND
+      // a retry can genuinely succeed:
       //   - envelope rejected (EENVELOPE: MAIL FROM / RCPT TO refused) — the
       //     server accepted nothing;
       //   - message rejected (EMESSAGE: DATA rejected by the server);
       //   - 4xx soft reject (smtpBounceType "soft") — explicit refusal.
-      // Ambiguous mid-session deaths (ECONNECTION, ETIMEDOUT after DATA may
-      // have been transmitted) are NEVER retryable — re-sending could
-      // duplicate the message.
+      // Re-audit M5a — PERMANENT CONFIG/AUTH ERRORS ARE NON-RETRYABLE.
+      // EAUTH*/ECONNREFUSED/ENOTFOUND/ECONNTIMEOUT/EGREETING* (the whole
+      // configuration_error bucket) used to map to retryable=true, so every
+      // send against a misconfigured relay was auto re-attempted up to 5×
+      // and persisted as provider_retryable — burning quota and attempts on
+      // an error no retry can fix (bad credentials/DNS/host do not heal
+      // between attempts). They are terminal now: classification stays
+      // configuration_error and retryable=false. Genuinely transient socket
+      // timeouts (ECONNECTION / ETIMEDOUT mid-session) keep their pinned
+      // ambiguous contract: NOT retryable (re-sending could duplicate the
+      // message), never a bounce, never refunded.
       const code = (err as { code?: string } | null)?.code ?? "";
       const responseCode = (err as { responseCode?: number } | null)?.responseCode;
       const connectionNeverEstablished =
@@ -178,20 +212,17 @@ export class SmtpEmailProvider implements EmailProvider {
           : !isConfig && typeof responseCode === "number" && responseCode >= 400
             ? "soft"
             : undefined;
-      // PROVABLY NOT SENT — retryable is true only when the error guarantees
-      // the message never reached the recipient's server: the connection was
-      // never established (incl. auth rejected pre-session), the ENVELOPE or
-      // MESSAGE was explicitly rejected, or the server gave a 4xx soft
-      // refusal. A 5xx hard reject is a real delivery attempt against a bad
-      // address — provably refused, but NOT retryable (retrying can never
-      // succeed) and NOT refundable (real send work was performed).
+      // Re-audit M5a — provably-not-sent AND re-attempt-worthy: envelope/
+      // message rejections and soft 4xx refusals. Config/auth/connection
+      // errors (isConfig) are EXCLUDED — terminal (M5a). A 5xx hard reject
+      // is a real delivery attempt against a bad address — provably refused,
+      // but NOT retryable (retrying can never succeed) and NOT refundable
+      // (real send work was performed).
       const provablyNotSent =
         !ambiguousMidSession &&
+        !isConfig &&
         smtpBounceType !== "hard" &&
-        (connectionNeverEstablished ||
-          authRejected ||
-          envelopeOrMessageRejected ||
-          smtpBounceType === "soft");
+        (envelopeOrMessageRejected || smtpBounceType === "soft");
       const retryable = provablyNotSent;
       const classification: "provider_error" | "configuration_error" =
         isConfig ? "configuration_error" : "provider_error";

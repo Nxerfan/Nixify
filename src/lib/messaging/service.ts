@@ -155,339 +155,27 @@ export class MessagingQuotaError extends Error {
   }
 }
 
-// ---- The main send function -----------------------------------------------
+// ---- Pre-send resolution pipeline (steps 2–7) -----------------------------
 
-/**
- * Pending-takeover window for idempotent sends (audited fix).
- *
- * A request that crashed after creating the EmailMessage(pending) claim row
- * used to return HTTP 202 {status:"pending"} to every replay FOREVER — no
- * reconciliation ever resumed it. Now: a replay arriving while the pending
- * row is older than this window ADOPTS the row (atomic CAS on
- * status=pending) and performs the send itself. The window far exceeds any
- * real SMTP timeout (bounded socket timeouts in the transport), so a double
- * send requires the original worker to survive silently past it.
- */
-export const PENDING_TAKEOVER_MS = 10 * 60 * 1000; // 10 minutes
-
-/**
- * STRICT-RECHECK ITEM 22 — the absolute cap on provider send attempts for a
- * single idempotent message row (first attempt + bounded re-attempts). The
- * automation welcome job's job-level retries drive retries into this cap;
- * once the cap is reached the row replays its terminal failure forever and
- * the JOB-side retry stops re-sending (bounded, no infinite loop).
- */
-export const MAX_SEND_ATTEMPTS = 5;
-
-/**
- * STRICT-RECHECK ITEM 22 — error codes persisted on a FAILED EmailMessage row
- * that are eligible for a bounded re-attempt. These are exactly the
- * "provably not sent" failures (see ProviderError.retryable): the SMTP
- * provider maps them to the dedicated persisted code "provider_retryable"
- * (connection never established / envelope or message explicitly refused) or
- * a 4xx soft bounce (bounce_soft). Re-audit M1 adds "pipeline_retryable": the
- * claimed-send recovery net finalizes a row that was abandoned by an
- * unexpected exception STRICTLY BEFORE the provider call (quota check,
- * delivery-row acquire, suppression recheck) — the send provably never
- * started, so the existing single-flight re-claim machinery recovers it
- * (bounded by MAX_SEND_ATTEMPTS, quota refunded on finalize, re-consumed on
- * the genuine re-attempt). Ambiguous failures (provider_error: mid-session
- * socket death), hard bounces, provider rejections, configuration_error
- * terminal outcomes and persistence_error (mail may have been delivered) are
- * NEVER re-attempted.
- */
-export const REATTEMPTABLE_ERROR_CODES = new Set([
-  "provider_retryable",
-  "bounce_soft",
-  "pipeline_retryable",
-]);
-
-/** Row-level predicate for the re-attempt eligibility above. */
-function isReattemptableFailure(row: { status: string; errorCode: string | null; attempts: number }): boolean {
-  return (
-    row.status === "failed" &&
-    row.errorCode !== null &&
-    REATTEMPTABLE_ERROR_CODES.has(row.errorCode) &&
-    row.attempts < MAX_SEND_ATTEMPTS
-  );
+interface ResolvedPreSend {
+  detail: TemplateDetail;
+  versionRow: TemplateVersionRow;
+  toEmail: string;
+  mailClass: "service" | "marketing";
+  rendered: { ok: true; subject: string; html: string; text: string | null };
+  finalHtml: string;
+  finalText: string;
 }
 
 /**
- * STRICT-RECHECK ITEM 22 — atomically re-claim a provably-not-sent FAILED row
- * for a new attempt (single-flight). The CAS (failed -> pending, attempts+1)
- * means exactly ONE concurrent retryer proceeds to a real re-send; every
- * loser falls back to replaying the canonical row state. The re-attempt runs
- * on the SAME row identity — same message_id, same idempotency key — so the
- * client still gets exactly one logical message.
+ * Steps 2–7 of the send lifecycle: tenant template resolution, recipient
+ * normalization, pre-claim suppression enforcement, variable validation,
+ * rendering, post-substitution sanitization + marketing footer, subject
+ * CRLF rejection. Extracted verbatim so the ADOPTED-row path (Re-audit M2)
+ * can run the identical pipeline inside the recovery net — see the call site
+ * in sendTransactionalEmail.
  */
-async function tryReclaimFailedRow(
-  rowId: number,
-): Promise<boolean> {
-  // NOTE: the literal codes below MUST stay in sync with
-  // REATTEMPTABLE_ERROR_CODES — guarded by the unit test
-  // "REATTEMPTABLE_ERROR_CODES matches the re-claim SQL contract".
-  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft', 'pipeline_retryable') AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
-  return updated === 1;
-}
-
-/** Is a pending EmailMessage row older than the takeover window? */
-function isStalePending(row: { status: string; updatedAt: Date }): boolean {
-  return (
-    row.status === "pending" &&
-    Date.now() - row.updatedAt.getTime() > PENDING_TAKEOVER_MS
-  );
-}
-
-/**
- * Atomically adopt a stale pending claim row (single-flight).
- *
- * The UPDATE is guarded by status=pending AND updatedAt < takeover cutoff —
- * the first adopter refreshes `updatedAt`, so a concurrent replay's guard
- * fails and it falls back to the 202-pending replay path instead of
- * double-adopting. Raw SQL because `updatedAt` is Prisma-managed (@updatedAt)
- * and cannot be written through the typed client.
- *
- * Returns false when another replay adopted it first (or it already left
- * pending / is fresh again).
- */
-async function tryAdoptPendingRow(rowId: number): Promise<boolean> {
-  // STRICT-RECHECK ITEM 22 — adoption is a re-attempt: it consumes one of the
-  // MAX_SEND_ATTEMPTS slots and is refused once the cap is exhausted (the row
-  // then replays its pending state — operator intervention, never an
-  // unbounded auto-retry loop).
-  const cutoff = new Date(Date.now() - PENDING_TAKEOVER_MS);
-  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW(), "attempts" = "attempts" + 1 WHERE "id" = ${rowId} AND "status" = 'pending' AND "updatedAt" < ${cutoff} AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
-  return updated === 1;
-}
-
-/**
- * Re-audit M1 — TELEMETRY-TRACKED CLAIMED-SEND RECOVERY.
- *
- * The post-claim pipeline's last-resort net. Historically, an unexpected
- * exception between the idempotency claim (EmailMessage created pending,
- * quota unit consumed) and the provider call escaped `sendTransactionalEmail`
- * and left the claimed row stuck in `pending` forever: replays returned
- * 202-pending until the 10-minute stale takeover, the consumed
- * MESSAGING_EMAILS unit was leaked, and nothing recorded WHY the send was
- * abandoned. This recovery:
- *
- *   1. CAS-finalizes the claimed row pending→failed. The CAS means a zombie
- *      worker or webhook that already finalized the row wins and our write
- *      matches zero rows (no duplicate finalize, no terminal-state
- *      corruption). The persisted code is stage-derived truth:
- *        - pre-send exception  → "pipeline_retryable" (provably not sent;
- *          the ITEM 21/22 single-flight re-claim machinery genuinely re-sends
- *          on a bounded retry, quota refunded here, re-consumed there);
- *        - provider rejected   → the provider's responseClassification
- *          (nothing was sent; refunded; never re-attempted);
- *        - provider accepted   → "persistence_error" (mail MAY have been
- *          delivered; NOT refunded; NEVER re-attempted — same terminal
- *          contract as Phase B's own persistence-failure handling).
- *   2. Refunds the consumed unit when nothing was sent (best-effort;
- *      refundUsage's guarded decrement makes a refund safe even when the
- *      consumption state is unknowable — it can only return a unit that was
- *      actually consumed this period, never fabricate quota).
- *   3. Contains the acquired delivery row for pre-send failures (the queued
- *      delivery would otherwise dangle; best-effort — the delivery CAS
- *      consumes the evidence itself).
- *   4. Emits ONE structured telemetry line per recovery —
- *      "[messaging] safe_error_code: claimed_send_recovered" with the message
- *      id, stage and finalize code (no raw error text) — so operators can
- *      alert on claimed-send abandonments and measure the recovery path.
- */
-async function recoverClaimedSend(args: {
-  userId: number;
-  row: EmailMessageRow;
-  stage: "pre_send" | "post_send";
-  providerAccepted: boolean | null;
-  providerErrorCode: string | null;
-  quotaConsumed: boolean;
-  deliveryId: number | null;
-}): Promise<void> {
-  const { userId, row, stage, providerAccepted, providerErrorCode, quotaConsumed, deliveryId } = args;
-  const finalizeCode =
-    stage === "pre_send"
-      ? "pipeline_retryable"
-      : providerAccepted === false
-        ? (providerErrorCode ?? "provider_rejected")
-        : "persistence_error";
-  const refundUnit = stage === "pre_send" || providerAccepted === false;
-  try {
-    const finalized = await db.emailMessage.updateMany({
-      where: { id: row.id, status: "pending" },
-      data: {
-        status: "failed",
-        failedAt: new Date(),
-        errorCode: finalizeCode,
-        errorMessage:
-          stage === "pre_send"
-            ? "Claimed send abandoned by an unexpected pre-provider pipeline exception; finalized by recovery."
-            : providerAccepted === false
-              ? "Provider rejected the message; finalized by recovery after a persistence exception."
-              : "Delivery outcome unknown — provider returned but persistence failed; finalized by recovery.",
-      },
-    });
-    if (finalized.count === 0) {
-      // CAS lost — the row already left pending (a concurrent worker or the
-      // webhook state machine finalized it first). Nothing to correct.
-      console.error("[messaging] safe_error_code: claimed_send_recovery_cas_lost", {
-        messageId: row.messageId,
-        stage,
-      });
-    }
-  } catch {
-    // Finalize itself failed (e.g. DB outage — the likely cause of the
-    // pipeline exception). The row stays pending; the 10-minute stale-takeover
-    // machinery is the second recovery layer. Log, never mask the original error.
-    console.error("[messaging] safe_error_code: claimed_send_finalize_failed", {
-      messageId: row.messageId,
-      stage,
-    });
-  }
-  if (refundUnit && quotaConsumed) {
-    try {
-      const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
-      if (!refunded) {
-        console.error("[messaging] safe_error_code: quota_refund_failed", {
-          messageId: row.messageId,
-          errorCode: finalizeCode,
-        });
-      }
-    } catch {
-      console.error("[messaging] safe_error_code: quota_refund_error", {
-        messageId: row.messageId,
-        errorCode: finalizeCode,
-      });
-    }
-  }
-  if (deliveryId !== null && stage === "pre_send") {
-    try {
-      const evidence = await markDeliveryFailed(userId, deliveryId, finalizeCode);
-      if (evidence && !evidence.changed) {
-        console.error("[messaging] safe_error_code: delivery_cas_lost", {
-          deliveryId,
-          canonicalStatus: evidence.currentStatus,
-        });
-      }
-    } catch {
-      console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
-        deliveryId,
-        errorCode: finalizeCode,
-      });
-    }
-  }
-  console.error("[messaging] safe_error_code: claimed_send_recovered", {
-    messageId: row.messageId,
-    stage,
-    finalizeCode,
-  });
-}
-
-type EmailMessageRow = {
-  id: number;
-  messageId: string;
-  status: string;
-  errorCode: string | null;
-  attempts: number;
-  updatedAt: Date;
-};
-
-// ---- The main send function -----------------------------------------------
-
-export async function sendTransactionalEmail(
-  req: SendRequest,
-  provider: EmailProvider,
-): Promise<SendResult> {
-  // ---- 1. Idempotency claim check (BEFORE any work) -----------------------
-  // If an idempotency key is supplied, hash it and try to find an existing
-  // claim. We compute the request fingerprint to detect same-key-different-body.
-  let idempotencyKeyHash: string | null = null;
-  let requestFingerprint: string | null = null;
-  // Bounded takeover (see PENDING_TAKEOVER_MS): set when this request adopts
-  // a stale pending claim row — the send continues on THAT row (same message
-  // identity) instead of returning 202-pending forever.
-  let adoptedRow: EmailMessageRow | null = null;
-  if (req.idempotencyKey) {
-    idempotencyKeyHash = hashIdempotencyKey(req.idempotencyKey);
-    requestFingerprint = computeRequestFingerprint({
-      to: req.to,
-      templateSlug: req.templateSlug,
-      templateVersion: req.templateVersion,
-      variables: req.variables,
-      // Environment scoping: same key across dev/live keys is a CONFLICT,
-      // never a silent cross-environment replay.
-      environment: req.environment ?? null,
-      // deep-audit M-Messaging-5 — mailClass + source scoping: the same key
-      // used for a service-class and a marketing-class send (or an api_v1
-      // vs dashboard_test send) is a CONFLICT (409), never a silent replay
-      // of the first send for the materially different second request.
-      mailClass: req.mailClass ?? null,
-      source: req.source ?? null,
-    });
-
-    const existing = await db.emailMessage.findUnique({
-      where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
-    });
-    if (existing) {
-      // Same key + different fingerprint → 409 conflict (no send, no quota).
-      if (existing.requestFingerprint !== requestFingerprint) {
-        throw new IdempotencyConflictError();
-      }
-      // STRICT-RECHECK ITEM 21 — provably-not-sent FAILED rows are
-      // re-attemptable (bounded, single-flight). A retry after a transient
-      // failure — e.g. the automation welcome job's job-level retry — used
-      // to land in the replay branch below and silently return the FAILED
-      // outcome, so the welcome email was NEVER genuinely re-sent. Now the
-      // row is re-claimed (failed → pending, attempts+1, CAS) and the send
-      // really runs again on the same message identity. Environment stays in
-      // scope: the fingerprint (checked above) includes the environment, so
-      // a re-attempt can never cross the dev/live boundary.
-      if (isReattemptableFailure(existing)) {
-        if (await tryReclaimFailedRow(existing.id)) {
-          adoptedRow = existing;
-        } else {
-          // Another retryer won the re-claim CAS — replay the canonical state.
-          const fresh = await db.emailMessage.findUnique({
-            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
-          });
-          return {
-            messageId: (fresh ?? existing).messageId,
-            status: ((fresh ?? existing).status) as SendResult["status"],
-            replay: true,
-            created: false,
-          };
-        }
-      } else if (existing.status === "pending" && isStalePending(existing)) {
-      // Stale pending claim → bounded takeover: ADOPT the row and fall
-      // through to the normal send pipeline (template resolution, validation,
-      // suppression, provider call) on the SAME message identity.
-        if (await tryAdoptPendingRow(existing.id)) {
-          adoptedRow = existing;
-        } else {
-          // Another replay adopted it first / it left pending — replay the
-          // canonical state instead of double-sending.
-          const fresh = await db.emailMessage.findUnique({
-            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
-          });
-          return {
-            messageId: (fresh ?? existing).messageId,
-            status: ((fresh ?? existing).status) as SendResult["status"],
-            replay: true,
-            created: false,
-          };
-        }
-      } else {
-        // Same key + same fingerprint → replay. Return existing status, no new send.
-        return {
-          messageId: existing.messageId,
-          status: existing.status as SendResult["status"],
-          replay: true,
-          created: false,
-        };
-      }
-    }
-  }
-
+async function resolveAndRenderPreSend(req: SendRequest): Promise<ResolvedPreSend> {
   // ---- 2. Tenant template resolution --------------------------------------
   // Cross-tenant lookup behaves as "not found" — no existence leakage.
   const detail = await getTemplateBySlug(req.userId, req.templateSlug);
@@ -639,6 +327,554 @@ export async function sendTransactionalEmail(
     );
   }
 
+  return { detail, versionRow, toEmail, mailClass, rendered, finalHtml, finalText };
+}
+
+// ---- The main send function -----------------------------------------------
+
+/**
+ * Pending-takeover window for idempotent sends (audited fix).
+ *
+ * A request that crashed after creating the EmailMessage(pending) claim row
+ * used to return HTTP 202 {status:"pending"} to every replay FOREVER — no
+ * reconciliation ever resumed it. Now: a replay arriving while the pending
+ * row is older than this window ADOPTS the row (atomic CAS on
+ * status=pending) and performs the send itself. The window far exceeds any
+ * real SMTP timeout (bounded socket timeouts in the transport), so a double
+ * send requires the original worker to survive silently past it.
+ */
+export const PENDING_TAKEOVER_MS = 10 * 60 * 1000; // 10 minutes
+
+/**
+ * STRICT-RECHECK ITEM 22 — the absolute cap on provider send attempts for a
+ * single idempotent message row (first attempt + bounded re-attempts). The
+ * automation welcome job's job-level retries drive retries into this cap;
+ * once the cap is reached the row replays its terminal failure forever and
+ * the JOB-side retry stops re-sending (bounded, no infinite loop).
+ */
+export const MAX_SEND_ATTEMPTS = 5;
+
+/**
+ * STRICT-RECHECK ITEM 22 — error codes persisted on a FAILED EmailMessage row
+ * that are eligible for a bounded re-attempt. These are exactly the
+ * "provably not sent" failures (see ProviderError.retryable): the SMTP
+ * provider maps them to the dedicated persisted code "provider_retryable"
+ * (connection never established / envelope or message explicitly refused) or
+ * a 4xx soft bounce (bounce_soft). Re-audit M1 adds "pipeline_retryable": the
+ * claimed-send recovery net finalizes a row that was abandoned by an
+ * unexpected exception STRICTLY BEFORE the provider call (quota check,
+ * delivery-row acquire, suppression recheck) — the send provably never
+ * started, so the existing single-flight re-claim machinery recovers it
+ * (bounded by MAX_SEND_ATTEMPTS, quota refunded on finalize, re-consumed on
+ * the genuine re-attempt). Ambiguous failures (provider_error: mid-session
+ * socket death), hard bounces, provider rejections, configuration_error
+ * terminal outcomes and persistence_error (mail may have been delivered) are
+ * NEVER re-attempted.
+ */
+export const REATTEMPTABLE_ERROR_CODES = new Set([
+  "provider_retryable",
+  "bounce_soft",
+  "pipeline_retryable",
+]);
+
+/**
+ * Row-level predicate for the re-attempt eligibility above.
+ *
+ * Re-audit A8a — a quota/rate-REJECTED row is also re-attemptable: the
+ * rejection was a commercial gate (nothing was sent, nothing was lost), so a
+ * later retry after the quota window resets must genuinely re-send. The old
+ * predicate required status="failed", so a rejected row replayed its
+ * rejection forever and the automation welcome was permanently lost even
+ * after quota recovered. Provider-refused rows (status="rejected" with a
+ * provider classification code) stay terminal — only the two commercial
+ * gate codes are eligible.
+ */
+function isReattemptableFailure(row: { status: string; errorCode: string | null; attempts: number }): boolean {
+  if (row.attempts >= MAX_SEND_ATTEMPTS) return false;
+  if (row.status === "failed") {
+    return row.errorCode !== null && REATTEMPTABLE_ERROR_CODES.has(row.errorCode);
+  }
+  if (row.status === "rejected") {
+    return row.errorCode === "quota_exhausted" || row.errorCode === "rate_limited";
+  }
+  return false;
+}
+
+/**
+ * STRICT-RECHECK ITEM 22 — atomically re-claim a provably-not-sent FAILED row
+ * for a new attempt (single-flight). The CAS (failed -> pending, attempts+1)
+ * means exactly ONE concurrent retryer proceeds to a real re-send; every
+ * loser falls back to replaying the canonical row state. The re-attempt runs
+ * on the SAME row identity — same message_id, same idempotency key — so the
+ * client still gets exactly one logical message.
+ */
+async function tryReclaimFailedRow(
+  rowId: number,
+): Promise<boolean> {
+  // NOTE: the literal codes below MUST stay in sync with
+  // REATTEMPTABLE_ERROR_CODES + isReattemptableFailure — guarded by the unit
+  // test "REATTEMPTABLE_ERROR_CODES matches the re-claim SQL contract" and
+  // the A8a sync test (rejected quota/rate arm).
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "attempts" < ${MAX_SEND_ATTEMPTS} AND (
+    ("status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft', 'pipeline_retryable'))
+    OR
+    ("status" = 'rejected' AND "errorCode" IN ('quota_exhausted', 'rate_limited'))
+  )`;
+  return updated === 1;
+}
+
+/** Is a pending EmailMessage row older than the takeover window? */
+function isStalePending(row: { status: string; updatedAt: Date }): boolean {
+  return (
+    row.status === "pending" &&
+    Date.now() - row.updatedAt.getTime() > PENDING_TAKEOVER_MS
+  );
+}
+
+/**
+ * Atomically adopt a stale pending claim row (single-flight).
+ *
+ * The UPDATE is guarded by status=pending AND updatedAt < takeover cutoff —
+ * the first adopter refreshes `updatedAt`, so a concurrent replay's guard
+ * fails and it falls back to the 202-pending replay path instead of
+ * double-adopting. Raw SQL because `updatedAt` is Prisma-managed (@updatedAt)
+ * and cannot be written through the typed client.
+ *
+ * Returns false when another replay adopted it first (or it already left
+ * pending / is fresh again).
+ */
+async function tryAdoptPendingRow(rowId: number): Promise<boolean> {
+  // STRICT-RECHECK ITEM 22 — adoption is a re-attempt: it consumes one of the
+  // MAX_SEND_ATTEMPTS slots and is refused once the cap is exhausted (the row
+  // then replays its pending state — operator intervention, never an
+  // unbounded auto-retry loop).
+  const cutoff = new Date(Date.now() - PENDING_TAKEOVER_MS);
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW(), "attempts" = "attempts" + 1 WHERE "id" = ${rowId} AND "status" = 'pending' AND "updatedAt" < ${cutoff} AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
+  return updated === 1;
+}
+
+// ---- Re-audit M3 — SEND HEARTBEAT (lease renewal without schema changes) ----
+
+/**
+ * The adopt cutoff is `now - PENDING_TAKEOVER_MS` (10 min), and the provider
+ * call is bounded by socket timeouts up to 10 minutes — a slow-but-alive
+ * sender could previously outlive the window and have its in-flight pending
+ * row ADOPTED by a concurrent replay (a real double provider send). The
+ * heartbeat renews the lease using the SAME column the adopter already
+ * guards on (`updatedAt`, touched via raw SQL exactly like the adoption
+ * CAS): while a send is in flight, `updatedAt` is refreshed every
+ * MESSAGE_HEARTBEAT_INTERVAL_MS, so the row is adoptable only when the
+ * sender is genuinely dead (no heartbeat for the full takeover window).
+ * The interval (60s) is far smaller than PENDING_TAKEOVER_MS (10 min), so
+ * the adopt-cutoff computation and the heartbeat cadence are consistent by
+ * construction: a live sender can never look stale.
+ */
+export const MESSAGE_HEARTBEAT_INTERVAL_MS = 60_000;
+
+/** TEST-ONLY hook: shrink the heartbeat cadence so integration tests can
+ *  observe lease renewal without waiting 60s. Never called in production. */
+let heartbeatIntervalOverrideMs: number | null = null;
+export function __setMessagingHeartbeatIntervalForTests(ms: number): void {
+  heartbeatIntervalOverrideMs = ms;
+}
+export function __clearMessagingHeartbeatIntervalForTests(): void {
+  heartbeatIntervalOverrideMs = null;
+}
+
+/**
+ * Best-effort lease renewal: touch `updatedAt` ONLY while the row is still
+ * `pending` (CAS — a heartbeat can never resurrect or alter a terminal row).
+ * Raw SQL because `updatedAt` is Prisma-managed (@updatedAt) and cannot be
+ * written through the typed client (same constraint as the adoption CAS).
+ */
+async function touchPendingRowHeartbeat(rowId: number): Promise<void> {
+  await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'pending'`;
+}
+
+/** Start the in-send heartbeat; the caller MUST call stop() when the provider
+ *  call settles (startSendHeartbeat is scoped to the provider call only). */
+function startSendHeartbeat(rowId: number): { stop: () => void } {
+  const intervalMs = heartbeatIntervalOverrideMs ?? MESSAGE_HEARTBEAT_INTERVAL_MS;
+  const timer = setInterval(() => {
+    // The heartbeat is best-effort — a failed touch leaves the lease to age
+    // out (the pre-existing stale-takeover machinery remains the backstop).
+    touchPendingRowHeartbeat(rowId).catch(() => {});
+  }, intervalMs);
+  // Never keep the process alive just for the heartbeat.
+  (timer as unknown as { unref?: () => void }).unref?.();
+  let stopped = false;
+  return {
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
+/**
+ * Re-audit M1 — TELEMETRY-TRACKED CLAIMED-SEND RECOVERY.
+ *
+ * The post-claim pipeline's last-resort net. Historically, an unexpected
+ * exception between the idempotency claim (EmailMessage created pending,
+ * quota unit consumed) and the provider call escaped `sendTransactionalEmail`
+ * and left the claimed row stuck in `pending` forever: replays returned
+ * 202-pending until the 10-minute stale takeover, the consumed
+ * MESSAGING_EMAILS unit was leaked, and nothing recorded WHY the send was
+ * abandoned. This recovery:
+ *
+ *   1. CAS-finalizes the claimed row pending→failed. The CAS means a zombie
+ *      worker or webhook that already finalized the row wins and our write
+ *      matches zero rows (no duplicate finalize, no terminal-state
+ *      corruption). The persisted code is stage-derived truth:
+ *        - pre-send exception  → "pipeline_retryable" (provably not sent;
+ *          the ITEM 21/22 single-flight re-claim machinery genuinely re-sends
+ *          on a bounded retry, quota refunded here, re-consumed there);
+ *        - provider rejected   → the provider's responseClassification
+ *          (nothing was sent; refunded; never re-attempted);
+ *        - provider accepted   → "persistence_error" (mail MAY have been
+ *          delivered; NOT refunded; NEVER re-attempted — same terminal
+ *          contract as Phase B's own persistence-failure handling).
+ *   2. Refunds the consumed unit when nothing was sent (best-effort;
+ *      refundUsage's guarded decrement makes a refund safe even when the
+ *      consumption state is unknowable — it can only return a unit that was
+ *      actually consumed this period, never fabricate quota).
+ *   3. Contains the acquired delivery row for pre-send failures (the queued
+ *      delivery would otherwise dangle; best-effort — the delivery CAS
+ *      consumes the evidence itself).
+ *   4. Emits ONE structured telemetry line per recovery —
+ *      "[messaging] safe_error_code: claimed_send_recovered" with the message
+ *      id, stage and finalize code (no raw error text) — so operators can
+ *      alert on claimed-send abandonments and measure the recovery path.
+ */
+async function recoverClaimedSend(args: {
+  userId: number;
+  row: EmailMessageRow;
+  stage: "pre_send" | "post_send";
+  providerAccepted: boolean | null;
+  providerErrorCode: string | null;
+  quotaConsumed: boolean;
+  deliveryId: number | null;
+}): Promise<void> {
+  const { userId, row, stage, providerAccepted, providerErrorCode, quotaConsumed, deliveryId } = args;
+  const finalizeCode =
+    stage === "pre_send"
+      ? "pipeline_retryable"
+      : providerAccepted === false
+        ? (providerErrorCode ?? "provider_rejected")
+        : "persistence_error";
+  const refundUnit = stage === "pre_send" || providerAccepted === false;
+  // Re-audit M1-2 — the refund decision needs the FINALIZE CAS outcome: the
+  // refund must only run when THIS call won the pending→failed CAS. The old
+  // code refunded unconditionally, so a CAS LOSER (the row already finalized
+  // by the concurrent winner, who did its own accounting) refunded a SECOND
+  // unit — a double refund on every recovery race.
+  let finalizeWon = false;
+  try {
+    const finalized = await db.emailMessage.updateMany({
+      where: { id: row.id, status: "pending" },
+      data: {
+        status: "failed",
+        failedAt: new Date(),
+        errorCode: finalizeCode,
+        errorMessage:
+          stage === "pre_send"
+            ? "Claimed send abandoned by an unexpected pre-provider pipeline exception; finalized by recovery."
+            : providerAccepted === false
+              ? "Provider rejected the message; finalized by recovery after a persistence exception."
+              : "Delivery outcome unknown — provider returned but persistence failed; finalized by recovery.",
+      },
+    });
+    finalizeWon = finalized.count === 1;
+    if (!finalizeWon) {
+      // CAS lost — the row already left pending (a concurrent worker or the
+      // webhook state machine finalized it first). The winner owns the row's
+      // accounting from here; this loser must NOT refund.
+      console.error("[messaging] safe_error_code: claimed_send_recovery_cas_lost", {
+        messageId: row.messageId,
+        stage,
+      });
+    }
+  } catch {
+    // Finalize itself failed (e.g. DB outage — the likely cause of the
+    // pipeline exception). The row stays pending; the 10-minute stale-takeover
+    // machinery is the second recovery layer. Log, never mask the original error.
+    console.error("[messaging] safe_error_code: claimed_send_finalize_failed", {
+      messageId: row.messageId,
+      stage,
+    });
+  }
+  if (refundUnit && quotaConsumed && finalizeWon) {
+    try {
+      const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      if (!refunded) {
+        console.error("[messaging] safe_error_code: quota_refund_failed", {
+          messageId: row.messageId,
+          errorCode: finalizeCode,
+        });
+      }
+    } catch {
+      console.error("[messaging] safe_error_code: quota_refund_error", {
+        messageId: row.messageId,
+        errorCode: finalizeCode,
+      });
+    }
+  }
+  if (deliveryId !== null && stage === "pre_send") {
+    try {
+      const evidence = await markDeliveryFailed(userId, deliveryId, finalizeCode);
+      if (evidence && !evidence.changed) {
+        console.error("[messaging] safe_error_code: delivery_cas_lost", {
+          deliveryId,
+          canonicalStatus: evidence.currentStatus,
+        });
+      }
+    } catch {
+      console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
+        deliveryId,
+        errorCode: finalizeCode,
+      });
+    }
+  }
+  console.error("[messaging] safe_error_code: claimed_send_recovered", {
+    messageId: row.messageId,
+    stage,
+    finalizeCode,
+  });
+}
+
+/**
+ * Re-audit M2 — ADOPTED-ROW PRE-SEND RECOVERY.
+ *
+ * On the bounded-takeover path the pre-send steps (template resolution,
+ * recipient normalization, suppression, render, subject safety) run AFTER the
+ * row was already claimed by a previous process. An exception there used to
+ * escape with the adopted row still `pending` (stuck until the next 10-minute
+ * takeover window) and the unit consumed by the ORIGINAL attempt leaked —
+ * exactly the claimed-send defect the M1 net fixes for the post-claim steps,
+ * but one scope earlier. This containment finalizes the adopted row (CAS
+ * pending→failed, no duplicate finalize) and refunds the possibly-consumed
+ * unit.
+ *
+ * Finalize code selection:
+ *   - deliberate MessagingValidationError (template deleted, recipient
+ *     suppressed, …) → the error's own safe code. These are permanent
+ *     validation outcomes — the send can never proceed on this identity, so
+ *     the row must NOT be re-claimable (the code is outside
+ *     REATTEMPTABLE_ERROR_CODES).
+ *   - any other exception → the M1 recovery net (pipeline_retryable, the
+ *     existing bounded re-claim machinery genuinely retries).
+ *
+ * The refund uses the guarded decrement (refundUsage can only return a unit
+ * actually consumed this period) because the ORIGINAL attempt's consumption
+ * state is unknowable from a new process — either it consumed and crashed
+ * (refund is owed) or it never consumed (refund no-ops). The refund runs
+ * only when this call won the finalize CAS (same M1-2 rule — the winner owns
+ * the accounting).
+ */
+async function recoverAdoptedSend(userId: number, row: EmailMessageRow, err: unknown): Promise<void> {
+  if (err instanceof MessagingValidationError) {
+    let finalizeWon = false;
+    try {
+      const finalized = await db.emailMessage.updateMany({
+        where: { id: row.id, status: "pending" },
+        data: {
+          status: "failed",
+          failedAt: new Date(),
+          errorCode: err.code,
+          errorMessage: "Adopted send failed a permanent pre-send validation; finalized by recovery.",
+        },
+      });
+      finalizeWon = finalized.count === 1;
+      if (!finalizeWon) {
+        console.error("[messaging] safe_error_code: claimed_send_recovery_cas_lost", {
+          messageId: row.messageId,
+          stage: "pre_send",
+        });
+      }
+    } catch {
+      console.error("[messaging] safe_error_code: claimed_send_finalize_failed", {
+        messageId: row.messageId,
+        stage: "pre_send",
+      });
+    }
+    if (finalizeWon) {
+      try {
+        const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        if (!refunded) {
+          console.error("[messaging] safe_error_code: quota_refund_failed", {
+            messageId: row.messageId,
+            errorCode: err.code,
+          });
+        }
+      } catch {
+        console.error("[messaging] safe_error_code: quota_refund_error", {
+          messageId: row.messageId,
+          errorCode: err.code,
+        });
+      }
+      console.error("[messaging] safe_error_code: claimed_send_recovered", {
+        messageId: row.messageId,
+        stage: "pre_send",
+        finalizeCode: err.code,
+      });
+    }
+    return;
+  }
+  // Unexpected exception — the M1 net's pre_send contract applies verbatim
+  // (pipeline_retryable finalize + guarded refund, both CAS-gated). The
+  // delivery row from the ORIGINAL attempt cannot be looked up from here (a
+  // new process); acquireDelivery re-arms it on the genuine retry, so no
+  // delivery containment is needed.
+  await recoverClaimedSend({
+    userId,
+    row,
+    stage: "pre_send",
+    providerAccepted: null,
+    providerErrorCode: null,
+    // Conservative: the original attempt probably consumed the unit before
+    // crashing pending. The guarded decrement makes an unnecessary attempt
+    // safe (it can never fabricate quota).
+    quotaConsumed: true,
+    deliveryId: null,
+  });
+}
+
+type EmailMessageRow = {
+  id: number;
+  messageId: string;
+  status: string;
+  errorCode: string | null;
+  attempts: number;
+  updatedAt: Date;
+};
+
+// ---- The main send function -----------------------------------------------
+
+export async function sendTransactionalEmail(
+  req: SendRequest,
+  provider: EmailProvider,
+): Promise<SendResult> {
+  // ---- 1. Idempotency claim check (BEFORE any work) -----------------------
+  // If an idempotency key is supplied, hash it and try to find an existing
+  // claim. We compute the request fingerprint to detect same-key-different-body.
+  let idempotencyKeyHash: string | null = null;
+  let requestFingerprint: string | null = null;
+  // Bounded takeover (see PENDING_TAKEOVER_MS): set when this request adopts
+  // a stale pending claim row — the send continues on THAT row (same message
+  // identity) instead of returning 202-pending forever.
+  let adoptedRow: EmailMessageRow | null = null;
+  if (req.idempotencyKey) {
+    idempotencyKeyHash = hashIdempotencyKey(req.idempotencyKey);
+    requestFingerprint = computeRequestFingerprint({
+      to: req.to,
+      templateSlug: req.templateSlug,
+      templateVersion: req.templateVersion,
+      variables: req.variables,
+      // Environment scoping: same key across dev/live keys is a CONFLICT,
+      // never a silent cross-environment replay.
+      environment: req.environment ?? null,
+      // deep-audit M-Messaging-5 — mailClass + source scoping: the same key
+      // used for a service-class and a marketing-class send (or an api_v1
+      // vs dashboard_test send) is a CONFLICT (409), never a silent replay
+      // of the first send for the materially different second request.
+      mailClass: req.mailClass ?? null,
+      source: req.source ?? null,
+    });
+
+    const existing = await db.emailMessage.findUnique({
+      where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+    });
+    if (existing) {
+      // Same key + different fingerprint → 409 conflict (no send, no quota).
+      if (existing.requestFingerprint !== requestFingerprint) {
+        throw new IdempotencyConflictError();
+      }
+      // STRICT-RECHECK ITEM 21 — provably-not-sent FAILED rows are
+      // re-attemptable (bounded, single-flight). A retry after a transient
+      // failure — e.g. the automation welcome job's job-level retry — used
+      // to land in the replay branch below and silently return the FAILED
+      // outcome, so the welcome email was NEVER genuinely re-sent. Now the
+      // row is re-claimed (failed → pending, attempts+1, CAS) and the send
+      // really runs again on the same message identity. Environment stays in
+      // scope: the fingerprint (checked above) includes the environment, so
+      // a re-attempt can never cross the dev/live boundary.
+      if (isReattemptableFailure(existing)) {
+        if (await tryReclaimFailedRow(existing.id)) {
+          adoptedRow = existing;
+        } else {
+          // Another retryer won the re-claim CAS — replay the canonical state.
+          const fresh = await db.emailMessage.findUnique({
+            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+          });
+          return {
+            messageId: (fresh ?? existing).messageId,
+            status: ((fresh ?? existing).status) as SendResult["status"],
+            replay: true,
+            created: false,
+            // A8a — surface the persisted safe errorCode on replays: callers
+            // (the automation processor) classify the transient-reattemptable
+            // codes instead of defaulting an error-less replay to
+            // "provider_error" (which misfiles a quota rejection as permanent).
+            errorCode: (fresh ?? existing).errorCode ?? undefined,
+          };
+        }
+      } else if (existing.status === "pending" && isStalePending(existing)) {
+      // Stale pending claim → bounded takeover: ADOPT the row and fall
+      // through to the normal send pipeline (template resolution, validation,
+      // suppression, provider call) on the SAME message identity.
+        if (await tryAdoptPendingRow(existing.id)) {
+          adoptedRow = existing;
+        } else {
+          // Another replay adopted it first / it left pending — replay the
+          // canonical state instead of double-sending.
+          const fresh = await db.emailMessage.findUnique({
+            where: { userId_idempotencyKeyHash: { userId: req.userId, idempotencyKeyHash } },
+          });
+          return {
+            messageId: (fresh ?? existing).messageId,
+            status: ((fresh ?? existing).status) as SendResult["status"],
+            replay: true,
+            created: false,
+            errorCode: (fresh ?? existing).errorCode ?? undefined,
+          };
+        }
+      } else {
+        // Same key + same fingerprint → replay. Return existing status, no new send.
+        return {
+          messageId: existing.messageId,
+          status: existing.status as SendResult["status"],
+          replay: true,
+          created: false,
+          errorCode: existing.errorCode ?? undefined,
+        };
+      }
+    }
+  }
+
+  // ---- 2-7: PRE-SEND RESOLUTION PIPELINE ------------------------------------
+  // Re-audit M2 — on the ADOPTED-row path (bounded takeover of a stale
+  // pending claim), these steps run AFTER the claim: the row is already
+  // pending and the ORIGINAL attempt's quota unit may already be consumed.
+  // An exception here used to escape and leave the adopted row `pending`
+  // forever with the unit leaked (the M1 recovery net only covered the
+  // POST-claim steps below). When a row was adopted, the whole pre-send
+  // pipeline runs inside the same recovery net; on the FRESH path nothing is
+  // claimed yet, so deliberate validation errors surface untouched (the
+  // unchanged 400 contract — no row exists to finalize).
+  let pre: ResolvedPreSend;
+  if (adoptedRow) {
+    try {
+      pre = await resolveAndRenderPreSend(req);
+    } catch (err) {
+      await recoverAdoptedSend(req.userId, adoptedRow, err);
+      throw err;
+    }
+  } else {
+    pre = await resolveAndRenderPreSend(req);
+  }
+  const { detail, versionRow, toEmail, mailClass, rendered, finalHtml, finalText } = pre;
+
   // ---- 8. Create-or-adopt EmailMessage(pending) — atomic idempotency claim --
   // Insert with the unique (userId, idempotencyKeyHash) constraint. A concurrent
   // duplicate will hit the unique violation here — we treat that as a replay,
@@ -696,6 +932,8 @@ export async function sendTransactionalEmail(
               status: existing.status as SendResult["status"],
               replay: true,
               created: false,
+              // A8a — surface the persisted safe errorCode on replays.
+              errorCode: existing.errorCode ?? undefined,
             };
           }
         } else {
@@ -741,8 +979,10 @@ export async function sendTransactionalEmail(
       // outage finalizes the row truthfully as failed/db_error and surfaces
       // as a service-unavailable error.
       if (usage.reason === "db_error") {
-        await db.emailMessage.update({
-          where: { id: messageRow.id },
+        // Re-audit M3b — CAS-guarded terminal transition (a zombie loser can
+        // never overwrite the winner's terminal state).
+        await db.emailMessage.updateMany({
+          where: { id: messageRow.id, status: "pending" },
           data: {
             status: "failed",
             failedAt: new Date(),
@@ -755,8 +995,11 @@ export async function sendTransactionalEmail(
           "Entitlement service unavailable. Please retry shortly.",
         );
       }
-      await db.emailMessage.update({
-        where: { id: messageRow.id },
+      // Re-audit M3b — CAS-guarded terminal transition. Note this rejection is
+      // RE-ATTEMPTABLE (A8a): the tryReclaimFailedRow SQL re-claims a
+      // rejected row whose errorCode is quota_exhausted/rate_limited.
+      await db.emailMessage.updateMany({
+        where: { id: messageRow.id, status: "pending" },
         data: {
           status: "rejected",
           failedAt: new Date(),
@@ -837,8 +1080,9 @@ export async function sendTransactionalEmail(
         // quota accounting stays precise. Best-effort bookkeeping — the
         // MessagingValidationError below is the outcome callers rely on.
         try {
-          await db.emailMessage.update({
-            where: { id: messageRow.id },
+          // Re-audit M3b — CAS-guarded terminal transition.
+          const suppressedFinalized = await db.emailMessage.updateMany({
+            where: { id: messageRow.id, status: "pending" },
             data: {
               status: "failed",
               failedAt: new Date(),
@@ -846,6 +1090,11 @@ export async function sendTransactionalEmail(
               errorMessage: "Recipient is suppressed (post-claim recheck).",
             },
           });
+          if (suppressedFinalized.count === 0) {
+            console.error("[messaging] safe_error_code: suppressed_finalize_cas_lost", {
+              messageId: messageRow.messageId,
+            });
+          }
         } catch (e) {
           console.error("[messaging] safe_error_code: suppressed_finalize_failed", {
             messageId: messageRow.messageId,
@@ -875,6 +1124,18 @@ export async function sendTransactionalEmail(
     // Phase A: Provider call (separate catch scope — BLOCKER #2).
     // Only actual provider/network errors reach this catch. Post-provider
     // DB persistence failures are handled separately below.
+    //
+    // Re-audit M3 — the SEND HEARTBEAT is scoped exactly to the provider
+    // call: while the (possibly slow) provider call is in flight, the
+    // claimed row's `updatedAt` is refreshed every
+    // MESSAGE_HEARTBEAT_INTERVAL_MS so the adopt cutoff (now −
+    // PENDING_TAKEOVER_MS) never overtakes a LIVE sender. Without this, a
+    // provider call outliving the takeover window could have its pending
+    // row stolen mid-send by another replay (a genuine double provider
+    // send). The heartbeat is released no matter how the call settles —
+    // success path (right after the await), provider throw (top of the
+    // catch), or the catch's finalize below.
+    const sendHeartbeat = startSendHeartbeat(messageRow.id);
     try {
       // STRICT-RECHECK ITEM 19 — marketing-class sends carry RFC 8058 one-click
       // List-Unsubscribe headers (exactly like broadcast dispatch).
@@ -892,7 +1153,12 @@ export async function sendTransactionalEmail(
         text: finalText,
         ...(marketingHeaders ? { headers: marketingHeaders } : {}),
       });
+      // The provider call settled successfully — release the lease heartbeat
+      // immediately (the post-send persistence below is fast DB work, not a
+      // slow provider call; stop() is idempotent and also runs in the catch).
+      sendHeartbeat.stop();
     } catch (err) {
+      sendHeartbeat.stop();
       // The provider threw BEFORE any acceptance. The email was not sent.
       let errorCode = "provider_error";
       let errorMessage = "Provider delivery failed.";
@@ -961,14 +1227,40 @@ export async function sendTransactionalEmail(
         // consumed quota unit is NOT refunded.
         refundQuotaUnit = false;
       }
-      await db.emailMessage.update({
-        where: { id: messageRow.id },
+      // Re-audit M3b — the failure-path finalize is CAS-GUARDED on status
+      // =pending. The old write was UNGUARDED: a zombie worker whose provider
+      // call was stolen mid-send (then heartbeats made adoption impossible,
+      // but the zombie may predate the heartbeat and/or the winner may have
+      // raced ahead) could flip the WINNER's terminal `sent` row to `failed`
+      // — corrupting truthful state. Now a finalize that loses the CAS (the
+      // row already left pending — e.g. the winner marked it `sent`) is a
+      // NO-OP, and the caller gets the canonical row state instead of a
+      // fabricated failure.
+      const finalizeFailed = await db.emailMessage.updateMany({
+        where: { id: messageRow.id, status: "pending" },
         data: { status: "failed", failedAt: new Date(), errorCode, errorMessage },
       });
+      if (finalizeFailed.count === 0) {
+        // CAS lost — the row was finalized by someone else (typically the
+        // winner that legitimately completed the send). Return the canonical
+        // state; never fabricate a failure and never refund (the winner owns
+        // the accounting — same rule as recoverClaimedSend's M1-2 gate).
+        const fresh = await db.emailMessage.findUnique({
+          where: { id: messageRow.id },
+          select: { status: true },
+        });
+        return {
+          messageId: messageRow.messageId,
+          status: (fresh?.status ?? "failed") as SendResult["status"],
+          replay: true,
+          created: false,
+        };
+      }
       // STRICT-RECHECK ITEM 22 — precise quota accounting: the attempt consumed
       // one MESSAGING_EMAILS unit at step 9; a provably-not-sent failure gives
       // it back. Best-effort: a refund failure is logged but never masks the
-      // send outcome (the unit stays consumed — the safe direction).
+      // send outcome (the unit stays consumed — the safe direction). Gated on
+      // winning the finalize CAS (M1-2 rule — a CAS loser never refunds).
       if (refundQuotaUnit) {
         const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
         if (!refunded) {
@@ -1027,8 +1319,10 @@ export async function sendTransactionalEmail(
       }
       // EmailMessage stays non-sent. Record it as failed with a safe error code
       // so the caller sees the ambiguous outcome. Do NOT mark `sent`.
-      await db.emailMessage.update({
-        where: { id: messageRow.id },
+      // Re-audit M3b — CAS-guarded like every other terminal transition: a
+      // zombie worker must never overwrite the winner's terminal state.
+      const persistenceFinalized = await db.emailMessage.updateMany({
+        where: { id: messageRow.id, status: "pending" },
         data: {
           status: "failed",
           failedAt: new Date(),
@@ -1036,6 +1330,18 @@ export async function sendTransactionalEmail(
           errorMessage: "Delivery outcome unknown — provider returned but persistence failed.",
         },
       });
+      if (persistenceFinalized.count === 0) {
+        const fresh = await db.emailMessage.findUnique({
+          where: { id: messageRow.id },
+          select: { status: true },
+        });
+        return {
+          messageId: messageRow.messageId,
+          status: (fresh?.status ?? "failed") as SendResult["status"],
+          replay: true,
+          created: false,
+        };
+      }
       return {
         messageId: messageRow.messageId,
         status: "failed",
@@ -1053,8 +1359,11 @@ export async function sendTransactionalEmail(
     // Record EmailMessage as `rejected` to match. Do NOT enter the exception
     // path (this is a normalized rejection, not an error). No duplicate call.
     if (providerResult.accepted === false) {
-      await db.emailMessage.update({
-        where: { id: messageRow.id },
+      // Re-audit M3b — CAS-guarded terminal transition (never overwrite the
+      // winner's terminal state), with the refund gated on winning the CAS
+      // (M1-2 rule).
+      const rejectedFinalized = await db.emailMessage.updateMany({
+        where: { id: messageRow.id, status: "pending" },
         data: {
           status: "rejected",
           failedAt: new Date(),
@@ -1064,6 +1373,18 @@ export async function sendTransactionalEmail(
           errorMessage: "Provider rejected the message.",
         },
       });
+      if (rejectedFinalized.count === 0) {
+        const fresh = await db.emailMessage.findUnique({
+          where: { id: messageRow.id },
+          select: { status: true },
+        });
+        return {
+          messageId: messageRow.messageId,
+          status: (fresh?.status ?? "rejected") as SendResult["status"],
+          replay: true,
+          created: false,
+        };
+      }
       // STRICT-RECHECK ITEM 22 — the provider explicitly refused the message:
       // nothing was sent, so the consumed MESSAGING_EMAILS unit is refunded
       // (best-effort; a failed refund is logged, never masks the outcome).

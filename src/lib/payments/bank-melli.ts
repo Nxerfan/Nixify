@@ -267,12 +267,20 @@ export async function createCardPaymentRequest(
     return { ok: false, error: "cooldown_active" };
   }
 
-  // Unique total: base rounded down to hundreds + a random 3-digit suffix.
-  // The partial unique index (uq_card_payment_pending_total) is the true
-  // guarantee; collisions are retried with a fresh suffix.
+  // Unique total: base rounded UP to a whole 1000s multiple + a random 3-digit
+  // suffix. The partial unique index (uq_card_payment_pending_total) is the
+  // true guarantee; collisions are retried with a fresh suffix.
   // STRICT-RECHECK ITEM 9: the suffix comes from the CSPRNG (crypto.randomInt)
   // — Math.random() is not a security-relevant RNG.
-  const baseRounded = Math.floor(base / 1000) * 1000;
+  //
+  // CORRECTION (audit — rounding never below price): the old FLOOR let the
+  // quoted total come out BELOW the operator's price. validatePrices permits
+  // any integer ≥ 1000, so for a non-round base (e.g. 1500) floor returned
+  // 1000 + suffix 100–999 = 1100–1999, and every suffix below 500 charged
+  // LESS than the configured price for the paid term. CEIL keeps round bases
+  // bit-identical (ceil of a whole multiple is itself) and guarantees
+  // total ≥ base + 100 > base for every other base.
+  const baseRounded = Math.ceil(base / 1000) * 1000;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < SUFFIX_RETRIES; attempt++) {
     const suffix = randomInt(SUFFIX_MIN, SUFFIX_MAX + 1);
@@ -519,6 +527,15 @@ export async function confirmCardPayment(
     }
     const interval: CardPaymentInterval =
       payment.interval === "yearly" ? "yearly" : "monthly";
+
+    // CORRECTION (audit — user-row lock on confirm): two matched payments for
+    // the SAME user confirmed concurrently each read the same planExpiresAt
+    // and computed appliedExpiry = max(now, sameExpiry) + term — the second
+    // write overwrote the first and ONE PAID TERM WAS LOST. Lock the user row
+    // (the same SELECT ... FOR UPDATE serialization the admin plan-grant path
+    // uses) so confirms of one user's payments run serially: the loser reads
+    // the winner's committed expiry and extends FROM it — total term = sum.
+    await tx.$executeRaw`SELECT * FROM "User" WHERE "id" = ${payment.userId} FOR UPDATE`;
 
     const user = await tx.user.findUnique({
       where: { id: payment.userId },

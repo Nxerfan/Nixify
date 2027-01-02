@@ -19,10 +19,23 @@ import {
  *     For volume-gated features: checks monthly quota + per-minute rate.
  *     Atomically increments the usage counter (race-condition safe).
  *
- * Fail-closed: if the DB query fails, checkUsage returns { allowed: false }.
- * canAccess returns false on DB error for non-core features (fail-closed),
- * but true for NEVER_GATED features (fail-open for security — you can always
- * reset your password even if the DB is down).
+ * Fail-closed: if the DB query fails, checkUsage returns { allowed: false,
+ * reason: "db_error" } and canAccess returns false with reason "db_error"
+ * for non-core features — CONSUMERS MUST SURFACE THE OUTAGE (503
+ * service_unavailable), not present it as a commercial denial.
+ * canAccess is still true for NEVER_GATED features (fail-open for security —
+ * you can always reset your password even if the DB is down).
+ *
+ * Re-audit (plan read fail-closed): getUserPlan itself no longer swallows DB
+ * failures into a silent "FREE" — a failed plan READ is an outage, not a
+ * plan, and reporting FREE both (a) denied paid users their own features and
+ * (b) hid the outage behind a plausible answer. getUserPlan now rethrows; the
+ * internal consumers translate the throw into the truthful db_error shape.
+ *
+ * Re-audit (unlimited usage counted): a MAX plan's quota === Infinity no
+ * longer skips the usage write. consumeQuota still increments the usage row
+ * on unlimited plans — "unlimited" means never DENIED, never unmeasured;
+ * dashboards and peekUsage report the real consumed count.
  */
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -57,27 +70,34 @@ export interface UsageResult {
  * admin grant) is NEVER clobbered by a stale expiry sweep.
  */
 export async function getUserPlan(userId: number): Promise<Plan> {
-  try {
-    const user = await db.user.findUnique({
-      where: { id: userId },
-      select: { plan: true, planExpiresAt: true },
+  // NO catch here (re-audit — plan read fail-closed). The old catch collapsed
+  // a DB outage into "FREE": paid users lost their features while the outage
+  // looked like a legitimate downgrade. A DB failure is not a plan value —
+  // it PROPAGATES. Consumers with a truthful outage path:
+  //   - canAccess / checkUsage (below) → { allowed: false, reason: "db_error" }
+  //     which routes map to 503 service_unavailable (F-B2 contract),
+  //   - dx/webhooks.getMaxRetriesForEndpoint → fail-closed 0 retries + log,
+  //   - peekUsage callers → a genuine 5xx (an outage must not masquerade as
+  //     an empty usage dashboard).
+  // A user row that does not EXIST (deleted account) is a legitimate read
+  // result and still resolves to FREE.
+  const user = await db.user.findUnique({
+    where: { id: userId },
+    select: { plan: true, planExpiresAt: true },
+  });
+  if (!user) return "FREE";
+  const plan = user.plan as Plan;
+  if (plan !== "FREE" && plan !== "PRO" && plan !== "MAX") return "FREE";
+  // Lazy expiry: a paid plan past its term is effectively FREE.
+  if (plan !== "FREE" && user.planExpiresAt && user.planExpiresAt.getTime() <= Date.now()) {
+    const expiredState = { plan: user.plan, planExpiresAt: user.planExpiresAt };
+    await db.user.updateMany({
+      where: { id: userId, ...expiredState },
+      data: { plan: "FREE", planExpiresAt: null },
     });
-    if (!user) return "FREE";
-    const plan = user.plan as Plan;
-    if (plan !== "FREE" && plan !== "PRO" && plan !== "MAX") return "FREE";
-    // Lazy expiry: a paid plan past its term is effectively FREE.
-    if (plan !== "FREE" && user.planExpiresAt && user.planExpiresAt.getTime() <= Date.now()) {
-      const expiredState = { plan: user.plan, planExpiresAt: user.planExpiresAt };
-      await db.user.updateMany({
-        where: { id: userId, ...expiredState },
-        data: { plan: "FREE", planExpiresAt: null },
-      });
-      return "FREE";
-    }
-    return plan;
-  } catch {
-    return "FREE"; // Fail-open for plan resolution (treat as FREE = most restrictive paid feature access, but core features still work)
+    return "FREE";
   }
+  return plan;
 }
 
 // ─── Access-gated check (binary) ──────────────────────────────────────────
@@ -152,8 +172,12 @@ export async function checkUsage(
       }
     }
 
-    // Unlimited quota — allow immediately (no DB write needed).
+    // Re-audit (unlimited usage counted): quota === Infinity no longer
+    // returns before any write. The usage row is still incremented —
+    // "unlimited" must never mean "unmeasured" (dashboards and peekUsage
+    // report real usage), it only means the check can never DENY.
     if (limits.quota === Infinity) {
+      await countUnlimitedUsage(userId, featureKey);
       return { allowed: true, remaining: "unlimited", resetAt: null, plan };
     }
 
@@ -195,55 +219,7 @@ async function consumeQuota(
   const { periodStart, periodEnd } = getBillingPeriod();
 
   return db.$transaction(async (tx) => {
-    // Find or create the usage row.
-    //
-    // Re-audit F-B1 — the find-or-create had NO P2002 handling: two
-    // concurrent FIRST consumptions of the same (user, feature, period) both
-    // saw no row, both created, the loser hit the unique constraint, the
-    // interactive transaction aborted, and checkUsage reported a SPURIOUS
-    // "db_error" denial for a legitimate first use. The loser now catches
-    // P2002, re-reads the winner's row, and falls through to the guarded
-    // increment below (which admits it if quota remains).
-    let usage = await tx.usageTracking.findUnique({
-      where: {
-        userId_featureKey_periodStart: {
-          userId,
-          featureKey,
-          periodStart,
-        },
-      },
-    });
-
-    if (!usage) {
-      try {
-        // Create the row for this billing period.
-        usage = await tx.usageTracking.create({
-          data: {
-            userId,
-            featureKey,
-            count: 0,
-            periodStart,
-            periodEnd,
-          },
-        });
-      } catch (err) {
-        if ((err as { code?: string }).code === "P2002") {
-          // A concurrent creator won — re-read and continue with the guarded
-          // increment (which re-checks the cap atomically).
-          usage = await tx.usageTracking.findUniqueOrThrow({
-            where: {
-              userId_featureKey_periodStart: {
-                userId,
-                featureKey,
-                periodStart,
-              },
-            },
-          });
-        } else {
-          throw err;
-        }
-      }
-    }
+    const usage = await findOrCreateUsageRow(tx, userId, featureKey, periodStart, periodEnd);
 
     // Check if quota already exhausted.
     if (usage.count >= quota) {
@@ -272,6 +248,91 @@ async function consumeQuota(
     const remaining = quota - (usage.count + 1);
     return { allowed: true, remaining: Math.max(0, remaining), resetAt: periodEnd };
   });
+}
+
+/**
+ * Re-audit (unlimited usage counted) — record ONE consumed unit for a
+ * feature whose quota is Infinity. The counter exists for TRUTH (dashboards,
+ * peekUsage, billing exports), not for denial: there is no cap check here,
+ * and the call can never return a denial.
+ *
+ * Uses the same find-or-create + P2002 re-read path as consumeQuota so two
+ * concurrent first uses on an unlimited plan cannot abort (the interactive
+ * transaction's create race is resolved by the unique constraint, not by
+ * application luck).
+ */
+async function countUnlimitedUsage(
+  userId: number,
+  featureKey: string,
+): Promise<void> {
+  const { periodStart, periodEnd } = getBillingPeriod();
+  await db.$transaction(async (tx) => {
+    await findOrCreateUsageRow(tx, userId, featureKey, periodStart, periodEnd);
+    await tx.usageTracking.updateMany({
+      where: { userId, featureKey, periodStart },
+      data: { count: { increment: 1 } },
+    });
+  });
+}
+
+/**
+ * Find the (user, feature, period) usage row or create it at count=0.
+ *
+ * Re-audit F-B1 — the P2002 race handling: two concurrent FIRST consumptions
+ * of the same (user, feature, period) both saw no row, both created, the
+ * loser hit the unique constraint and the interactive transaction aborted
+ * (a SPURIOUS "db_error" denial for a legitimate first use). The loser now
+ * catches P2002, re-reads the winner's row, and falls through to the guarded
+ * increment (which admits it if quota remains).
+ */
+async function findOrCreateUsageRow(
+  tx: Parameters<Parameters<typeof db.$transaction>[0]>[0],
+  userId: number,
+  featureKey: string,
+  periodStart: Date,
+  periodEnd: Date,
+) {
+  let usage = await tx.usageTracking.findUnique({
+    where: {
+      userId_featureKey_periodStart: {
+        userId,
+        featureKey,
+        periodStart,
+      },
+    },
+  });
+
+  if (!usage) {
+    try {
+      // Create the row for this billing period.
+      usage = await tx.usageTracking.create({
+        data: {
+          userId,
+          featureKey,
+          count: 0,
+          periodStart,
+          periodEnd,
+        },
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === "P2002") {
+        // A concurrent creator won — re-read and continue with the guarded
+        // increment (which re-checks the cap atomically).
+        usage = await tx.usageTracking.findUniqueOrThrow({
+          where: {
+            userId_featureKey_periodStart: {
+              userId,
+              featureKey,
+              periodStart,
+            },
+          },
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+  return usage;
 }
 
 // ─── Refund (give back a consumed unit) ────────────────────────────────────
@@ -343,8 +404,26 @@ export async function peekUsage(
     return { remaining: 0, quota: 0, used: 0, resetAt: null };
   }
 
+  // Re-audit (unlimited usage counted): unlimited plans report their REAL
+  // consumed count (the old code hard-coded used: 0, so a MAX account's
+  // dashboard always showed an empty usage graph — a lie in both directions).
   if (limits.quota === Infinity) {
-    return { remaining: "unlimited", quota: "unlimited", used: 0, resetAt: null };
+    const { periodStart, periodEnd } = getBillingPeriod();
+    const usage = await db.usageTracking.findUnique({
+      where: {
+        userId_featureKey_periodStart: {
+          userId,
+          featureKey,
+          periodStart,
+        },
+      },
+    });
+    return {
+      remaining: "unlimited",
+      quota: "unlimited",
+      used: usage?.count ?? 0,
+      resetAt: periodEnd,
+    };
   }
 
   const { periodStart, periodEnd } = getBillingPeriod();

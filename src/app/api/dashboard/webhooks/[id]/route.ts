@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { validateWebhookDestination } from "@/lib/dx/ssrf";
+import { FEATURE_KEYS } from "@/lib/entitlements/config";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { db } from "@/lib/db";
 
 export const runtime = "nodejs";
@@ -138,6 +140,14 @@ export async function PATCH(
     );
   }
 
+  // Retained-resource read-only layer (audit item 3): PATCH mutates a
+  // retained webhook endpoint — denied for FREE with the truthful
+  // retained-read-only signal (ownership was already resolved above).
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "write");
+  if (!access.allowed) {
+    return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhook endpoints are not available on your current account.");
+  }
+
   // SSRF validation — only when URL is being changed to a new value.
   // Same-URL updates (e.g. only changing events) skip the check.
   if (body.url && body.url !== existing.url) {
@@ -221,6 +231,14 @@ export async function DELETE(
       { error: { code: "webhook_not_found", message: "Webhook endpoint not found." } },
       { status: 404 },
     );
+  }
+
+  // Retained-resource read-only layer (audit item 3): DELETE mutates a
+  // retained webhook endpoint — denied for FREE with the truthful
+  // retained-read-only signal (ownership was already resolved above).
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.WEBHOOK_ENDPOINTS, "write");
+  if (!access.allowed) {
+    return retainedAccessDeniedResponse(access, "Webhook endpoints", "Webhook endpoints are not available on your current account.");
   }
 
   // Soft-delete — preserve row + delivery history. Idempotent if already inactive.

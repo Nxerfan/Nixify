@@ -126,7 +126,11 @@ describe("injected transport bypasses SMTP configuration (behavioral)", () => {
     const fakeTransport = {
       async send(msg: { to: string; subject: string; text: string; html: string }) {
         sends.push(msg);
-        return { messageId: "injected-transport-message-id" };
+        // CORRECTION (Re-audit OTP-A3b/M4): the fixture used to resolve bare
+        // { messageId } — a neither-list resolve the verifier now (correctly)
+        // treats as an UNKNOWN outcome, not a success. The recipient must be
+        // reported in the ACCEPTED list per the MailTransportResult contract.
+        return { messageId: "injected-transport-message-id", accepted: [String(msg.to).toLowerCase()], rejected: [] };
       },
     };
 
@@ -198,7 +202,9 @@ describe("injected transport bypasses SMTP configuration (behavioral)", () => {
 
     const okTransport = {
       async send() {
-        return { messageId: "ok-1" };
+        // CORRECTION (Re-audit OTP-A3b/M4): report the recipient as accepted —
+        // a bare resolve is (correctly) an UNKNOWN outcome, not a success.
+        return { messageId: "ok-1", accepted: ["refund-ok@example.com"], rejected: [] };
       },
     };
 

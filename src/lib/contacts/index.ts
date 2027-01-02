@@ -119,18 +119,32 @@ export async function upsertContact(
   }
 
   // Create new contact.
+  // CORRECTION (audit item 5 — mutation+event atomicity): the create and the
+  // "contact.created" timeline event previously ran as TWO separate
+  // round-trips — a crash/rollback between them left a contact with NO
+  // created-event (a broken audit trail). One transaction: create + event
+  // commit or roll back TOGETHER. The P2002 unique-violation race below is
+  // unchanged — the losing transaction rolls back cleanly (no half-created
+  // contact/event) and completes as an update of the winner's row.
   try {
-    const contact = await db.contact.create({
-      data: {
-        userId,
-        email,
-        name,
-        attributes: attributes as any,
-        source,
-      },
+    const contact = await db.$transaction(async (tx) => {
+      const created = await tx.contact.create({
+        data: {
+          userId,
+          email,
+          name,
+          attributes: attributes as any,
+          source,
+        },
+      });
+      await tx.contactEvent.create({
+        data: {
+          contactId: created.id,
+          type: "contact.created",
+        },
+      });
+      return created;
     });
-
-    await addContactEvent(userId, contact.id, "contact.created");
 
     return {
       contact: toContactWithEvents(contact),
@@ -191,13 +205,23 @@ async function updateExistingContact(
   if (nameChanged) updates.name = input.name;
   if (attrsChanged) updates.attributes = input.attributes as any;
 
-  const updated = await db.contact.update({
-    where: { id: existing.id },
-    data: updates,
-  });
-
-  await addContactEvent(userId, updated.id, "contact.updated", {
-    fields: Object.keys(updates),
+  // CORRECTION (audit item 5 — mutation+event atomicity): the update and its
+  // "contact.updated" timeline event previously ran as TWO separate
+  // round-trips — a crash between them left the contact updated with NO
+  // event. One transaction now.
+  const updated = await db.$transaction(async (tx) => {
+    const updated = await tx.contact.update({
+      where: { id: existing.id },
+      data: updates,
+    });
+    await tx.contactEvent.create({
+      data: {
+        contactId: updated.id,
+        type: "contact.updated",
+        detail: { fields: Object.keys(updates) } as any,
+      },
+    });
+    return updated;
   });
 
   return {
@@ -297,6 +321,19 @@ export async function listContacts(
  * Update a Contact. Tenant-scoped — returns null if the contact doesn't belong
  * to `userId`. Only updates `name` and `attributes` (mass-assignment safe).
  * Creates a "contact.updated" event only if meaningful data changed.
+ *
+ * CORRECTION (audit item 5 — lost-update guard): the previous
+ * read-then-write had NO concurrency control — two concurrent PATCHes both
+ * read the same row, both computed their updates from the SAME base, and the
+ * second write silently overwrote the first (a classic lost update; the
+ * "contact.updated" events even claimed fields that were then clobbered).
+ *
+ * The Contact model has no version column (schema is frozen), so the guard
+ * is a CAS on the read's `updatedAt` (Prisma @updatedAt bumps it on every
+ * write): the UPDATE only lands when the row is UNCHANGED since the read.
+ * A concurrent writer between read and CAS makes the CAS match 0 rows and
+ * the caller gets a truthful ContactConflictError (409) instead of a silent
+ * lost update. Mutation + event commit atomically in one transaction.
  */
 export async function updateContact(
   userId: number,
@@ -334,16 +371,34 @@ export async function updateContact(
     return toContactWithEvents(contact);
   }
 
-  const updated = await db.contact.update({
-    where: { id: contactId },
-    data: updates,
+  await db.$transaction(async (tx) => {
+    // CAS: only land the write if the row is unchanged since the read.
+    const cas = await tx.contact.updateMany({
+      where: {
+        id: contactId,
+        userId,
+        // Schema has no version column — `updatedAt` (Prisma @updatedAt) is
+        // the monotonic write marker and serves as the optimistic version.
+        updatedAt: contact.updatedAt,
+      },
+      data: updates,
+    });
+    if (cas.count === 0) {
+      // A concurrent writer won between our read and write — surface the
+      // conflict truthfully instead of silently clobbering their write.
+      throw new ContactConflictError();
+    }
+    await tx.contactEvent.create({
+      data: {
+        contactId,
+        type: "contact.updated",
+        detail: { fields: Object.keys(updates) } as any,
+      },
+    });
   });
 
-  await addContactEvent(userId, contactId, "contact.updated", {
-    fields: Object.keys(updates),
-  });
-
-  return toContactWithEvents(updated);
+  const updated = await db.contact.findUnique({ where: { id: contactId } });
+  return updated ? toContactWithEvents(updated) : null;
 }
 
 /**
@@ -470,6 +525,20 @@ export class ContactValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ContactValidationError";
+  }
+}
+
+/**
+ * Truthful lost-update signal (audit item 5): thrown by updateContact when
+ * the optimistic updatedAt CAS detects a concurrent writer between the read
+ * and the write. Callers map it to 409 conflict (the client re-reads and
+ * retries); the alternative — silently overwriting the concurrent write — is
+ * exactly the lost update this guard exists to prevent.
+ */
+export class ContactConflictError extends Error {
+  constructor() {
+    super("Contact was modified concurrently. Re-read the contact and retry.");
+    this.name = "ContactConflictError";
   }
 }
 

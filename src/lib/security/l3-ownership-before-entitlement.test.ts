@@ -277,9 +277,16 @@ describe("RE-AUDIT L3: 404 ownership resolves BEFORE the entitlement gate", () =
         }
       }
       // gate override: routes whose plan check is integrated (see FIXED_ROUTES
-      // docs) — defaults to the literal canAccess( call.
-      if (!src.includes(gate ?? "canAccess(")) {
-        problems.push(`${file} — the entitlement gate (${gate ?? "canAccess("}) is no longer present (${note})`);
+      // docs) — defaults to either entitlement-gate form.
+      // RE-AUDIT ROUND-2 CORRECTION: the gate may be canAccess (engine) or
+      // checkRetainedAccess (the retained read-only layer, which delegates to
+      // canAccess internally and adds the downgrade write gate) — both ARE
+      // the L3 "entitlement after ownership" gate.
+      const gateMarker = gate ?? "canAccess(";
+      const gatePresent =
+        src.includes(gateMarker) || (!gate && src.includes("checkRetainedAccess("));
+      if (!gatePresent) {
+        problems.push(`${file} — the entitlement gate (${gateMarker}) is no longer present (${note})`);
       }
     }
     expect(problems, `L3 contract list out of sync:\n  ${problems.join("\n  ")}`).toEqual([]);

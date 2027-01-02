@@ -6,6 +6,8 @@ import {
   sendTransactionalEmail,
   IdempotencyConflictError,
   PENDING_TAKEOVER_MS,
+  __setMessagingHeartbeatIntervalForTests,
+  __clearMessagingHeartbeatIntervalForTests,
   type SendRequest,
 } from "@/lib/messaging/service";
 import type { EmailProvider, ProviderSendInput, ProviderSendResult } from "@/lib/messaging/providers/provider";
@@ -555,7 +557,208 @@ describe.skipIf(!RUN)("Messaging idempotency — env scoping + pending takeover 
     });
     expect(usageAfter?.count ?? 0).toBe(baseline + 1); // NOT refunded
   });
+
+  // ─── Re-audit M3 — HEARTBEAT + CAS-GUARDED FAILURE PATH ──────────────────
+
+  it("M3a: the mid-send heartbeat keeps an in-flight row UNADOPTABLE even past the takeover window (no mid-send steal)", async () => {
+    // FAIL-OLD: with no heartbeat, once the row's updatedAt is back-dated
+    // past the takeover cutoff (simulating a provider call outliving
+    // PENDING_TAKEOVER_MS) a concurrent replay ADOPTED the in-flight row and
+    // called the provider a SECOND time — a real double send.
+    __setMessagingHeartbeatIntervalForTests(20); // 20ms cadence — observable without waiting 60s
+    try {
+      const key = `heartbeat-key-${Date.now()}`;
+      // Craft a stale pending claim (the crash-before-provider scenario).
+      const template = await db.transactionalTemplate.findFirstOrThrow({
+        where: { userId, slug: "takeover-welcome" },
+        select: { id: true },
+      });
+      await db.emailMessage.create({
+        data: {
+          userId,
+          templateId: template.id,
+          toEmail: RECIPIENT,
+          subject: "s",
+          status: "pending",
+          source: "api_v1",
+          environment: "production",
+          idempotencyKeyHash: (
+            await import("@/lib/messaging/idempotency")
+          ).hashIdempotencyKey(key),
+          requestFingerprint: (
+            await import("@/lib/messaging/idempotency")
+          ).computeRequestFingerprint({
+            to: RECIPIENT,
+            templateSlug: "takeover-welcome",
+            variables: { name: "Alice" },
+            environment: "production",
+            mailClass: null,
+            source: "api_v1",
+          }),
+          updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60 * 1000),
+        },
+      });
+
+      // The (slow, alive) original sender: blocks inside provider.send until
+      // the test releases the gate — exactly the "provider call outlives the
+      // window" scenario.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const slowProvider = new GateProvider(gate);
+      const slowCalls = slowProvider.calls;
+      const sendPromise = sendTransactionalEmail(buildSend({ idempotencyKey: key }), slowProvider);
+
+      // Wait until the send is parked inside the provider call (adopted +
+      // past quota + heartbeat running).
+      await waitFor(() => slowCalls.length === 1);
+
+      // Simulate the takeover window ELAPSING: back-date updatedAt past the
+      // adopt cutoff. WITHOUT the heartbeat the row stays adoptable forever.
+      const row = await db.emailMessage.findFirstOrThrow({
+        where: { userId, idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key) },
+      });
+      expect(row.status).toBe("pending");
+      await db.$executeRaw`UPDATE "EmailMessage" SET "updatedAt" = ${new Date(Date.now() - 2 * PENDING_TAKEOVER_MS)} WHERE "id" = ${row.id}`;
+
+      // The heartbeat must renew the lease: poll until the row is fresh again.
+      // FAIL-OLD (probe 1): on pre-fix code updatedAt NEVER refreshes during
+      // the send — this poll times out.
+      await waitFor(async () => {
+        const fresh = await db.emailMessage.findUniqueOrThrow({ where: { id: row.id } });
+        return Date.now() - fresh.updatedAt.getTime() < PENDING_TAKEOVER_MS / 2;
+      });
+
+      // The concurrent replay must NOT adopt (probe 2): a live sender is
+      // never adoptable — the replay gets the 202-pending canonical replay.
+      const probeProvider = new FakeProvider();
+      const probe = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), probeProvider);
+      expect(probe.replay).toBe(true);
+      expect(probe.created).toBe(false);
+      expect(probe.status).toBe("pending");
+      expect(probeProvider.calls.length).toBe(0); // NO second provider call
+
+      // Release the gate: the original send completes normally.
+      release();
+      const done = await sendPromise;
+      expect(done.status).toBe("sent");
+      expect(slowCalls.length).toBe(1); // exactly ONE provider call total
+      const final = await db.emailMessage.findUniqueOrThrow({ where: { id: row.id } });
+      expect(final.status).toBe("sent");
+    } finally {
+      __clearMessagingHeartbeatIntervalForTests();
+    }
+  });
+
+  it("M3b: a zombie failure-path finalize after the winner marked sent is a NO-OP (status stays sent)", async () => {
+    // FAIL-OLD: the failure path's EmailMessage update was UNGUARDED — a
+    // zombie worker whose provider call threw AFTER the winner completed the
+    // row flipped the winner's terminal `sent` to `failed`.
+    const key = `zombie-key-${Date.now()}`;
+    const template = await db.transactionalTemplate.findFirstOrThrow({
+      where: { userId, slug: "takeover-welcome" },
+      select: { id: true },
+    });
+    await db.emailMessage.create({
+      data: {
+        userId,
+        templateId: template.id,
+        toEmail: RECIPIENT,
+        subject: "s",
+        status: "pending",
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: (
+          await import("@/lib/messaging/idempotency")
+        ).hashIdempotencyKey(key),
+        requestFingerprint: (
+          await import("@/lib/messaging/idempotency")
+        ).computeRequestFingerprint({
+          to: RECIPIENT,
+          templateSlug: "takeover-welcome",
+          variables: { name: "Alice" },
+          environment: "production",
+          mailClass: null,
+          source: "api_v1",
+        }),
+        updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60 * 1000), // stale — adoptable
+      },
+    });
+
+    // The zombie: its provider call first simulates the WINNER completing the
+    // row (status → sent), THEN throws a retryable provider error — the
+    // failure path runs against a row that is no longer pending.
+    class ZombieProvider implements EmailProvider {
+      readonly calls: ProviderSendInput[] = [];
+      readonly name = "smtp";
+      readonly capabilities = {
+        providerMessageId: true,
+        customHeaders: true,
+        deliveryWebhooks: false,
+        bounceEvents: false,
+        complaintEvents: false,
+      } as const;
+      async send(input: ProviderSendInput): Promise<ProviderSendResult> {
+        this.calls.push(input);
+        const row = await db.emailMessage.findFirstOrThrow({
+          where: { userId, idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key) },
+        });
+        // The winner legitimately completed the send first.
+        await db.emailMessage.update({
+          where: { id: row.id },
+          data: { status: "sent", sentAt: new Date() },
+        });
+        // The zombie's own provider call then fails.
+        throw new ProviderError("provider_error", "SMTP delivery failed", undefined, true);
+      }
+    }
+    const zombie = new ZombieProvider();
+    const result = await sendTransactionalEmail(buildSend({ idempotencyKey: key }), zombie);
+
+    // The truthful outcome: the CAS-guarded failure finalize matched ZERO rows
+    // (the row is `sent`) — no flip. The caller gets the canonical state.
+    const after = await db.emailMessage.findFirstOrThrow({
+      where: { userId, idempotencyKeyHash: (await import("@/lib/messaging/idempotency")).hashIdempotencyKey(key) },
+    });
+    expect(after.status).toBe("sent"); // NEVER flipped to failed by the zombie
+    expect(after.errorCode).toBeNull();
+    expect(result.status).toBe("sent"); // canonical, not the zombie's fabricated failure
+    expect(result.replay).toBe(true);
+  });
 });
+
+/** Provider whose send() parks on a gate promise until released. */
+class GateProvider implements EmailProvider {
+  readonly calls: ProviderSendInput[] = [];
+  readonly name = "smtp";
+  readonly capabilities = {
+    providerMessageId: true,
+    customHeaders: true,
+    deliveryWebhooks: false,
+    bounceEvents: false,
+    complaintEvents: false,
+  } as const;
+  constructor(private gate: Promise<void>) {}
+  async send(input: ProviderSendInput): Promise<ProviderSendResult> {
+    this.calls.push(input);
+    await this.gate;
+    return {
+      provider: "smtp",
+      messageId: `gate-msg-${this.calls.length}`,
+      accepted: true,
+      responseClassification: "accepted",
+    };
+  }
+}
+
+/** Poll an async condition until it holds (bounded — fails the test otherwise). */
+async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await condition()) return;
+    if (Date.now() > deadline) throw new Error("waitFor: condition not met within timeout");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
 
 /** Test provider whose first N calls throw the supplied factories' errors, then succeeds. */
 class FlakyProvider implements EmailProvider {

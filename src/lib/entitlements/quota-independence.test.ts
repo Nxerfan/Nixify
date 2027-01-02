@@ -208,3 +208,127 @@ describe.skipIf(SKIP)("Quota Independence Tests", () => {
     expect(refunded).toBe(false);
   });
 });
+
+describe.skipIf(SKIP)("Unlimited-plan usage IS counted (re-audit — quota truth on MAX)", () => {
+  let maxUserId: number;
+
+  beforeAll(async () => {
+    // MAX plan: OTP_EMAILS quota === Infinity — the old engine returned
+    // before ANY write, so a MAX account's usage was never measured and
+    // peekUsage always reported used: 0.
+    const user = await db.user.create({
+      data: {
+        email: "quota-max-usage-test@nixify-test.com",
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "MAX",
+      },
+    });
+    maxUserId = user.id;
+    await db.usageTracking.deleteMany({
+      where: { userId: maxUserId, featureKey: "otp_emails" },
+    });
+  });
+
+  afterAll(async () => {
+    if (maxUserId) {
+      await db.usageTracking.deleteMany({
+        where: { userId: maxUserId, featureKey: "otp_emails" },
+      });
+      await db.user.delete({ where: { id: maxUserId } }).catch(() => {});
+    }
+    await db.$disconnect();
+  });
+
+  it("checkUsage on an unlimited plan still increments the usage row (never DENIED, never UNMEASURED)", async () => {
+    const first = await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    expect(first.allowed).toBe(true); // unlimited = never denied
+    expect(first.remaining).toBe("unlimited");
+
+    await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    await checkUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+
+    // DB truth: three real consumptions recorded for the billing period.
+    const now = new Date();
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const row = await db.usageTracking.findUnique({
+      where: {
+        userId_featureKey_periodStart: {
+          userId: maxUserId,
+          featureKey: "otp_emails",
+          periodStart,
+        },
+      },
+    });
+    expect(row).not.toBeNull();
+    expect(row!.count).toBe(3);
+  });
+
+  it("peekUsage reports the REAL used count on an unlimited plan (the old code hard-coded used: 0)", async () => {
+    const peek = await peekUsage(maxUserId, FEATURE_KEYS.OTP_EMAILS);
+    expect(peek.quota).toBe("unlimited");
+    expect(peek.remaining).toBe("unlimited");
+    expect(peek.used).toBeGreaterThanOrEqual(3); // the consumptions above
+  });
+});
+
+describe.skipIf(SKIP)("Concurrent first use — P2002 savepoint race (DB proof)", () => {
+  // Re-audit F-B1 follow-up: the find-or-create P2002 handling inside the
+  // interactive transaction had NO database-level proof. This test fires
+  // TRULY concurrent first consumptions against a real Postgres so the
+  // unique-constraint race (both transactions see no row → both create →
+  // the loser must catch P2002, re-read, and fall through to the guarded
+  // increment) is exercised against the real constraint, not a mock.
+  let freshUserId: number;
+
+  beforeAll(async () => {
+    const user = await db.user.create({
+      data: {
+        email: "quota-p2002-race-test@nixify-test.com",
+        passwordHash: await hashPassword("testpass123"),
+        emailVerified: true,
+        plan: "PRO",
+      },
+    });
+    freshUserId = user.id;
+    await db.usageTracking.deleteMany({
+      where: { userId: freshUserId, featureKey: "messaging_emails" },
+    });
+  });
+
+  afterAll(async () => {
+    if (freshUserId) {
+      await db.usageTracking.deleteMany({
+        where: { userId: freshUserId, featureKey: "messaging_emails" },
+      });
+      await db.user.delete({ where: { id: freshUserId } }).catch(() => {});
+    }
+    await db.$disconnect();
+  });
+
+  it("N concurrent first consumeQuota calls on a fresh (user, feature): ALL succeed, exactly one row, no spurious db_error", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        checkUsage(freshUserId, FEATURE_KEYS.MESSAGING_EMAILS),
+      ),
+    );
+
+    // No spurious "db_error" denial for a legitimate first use.
+    const dbErrors = results.filter((r) => r.reason === "db_error");
+    expect(dbErrors).toHaveLength(0);
+
+    // Every concurrent caller was admitted (quota 10_000 ≫ 6) and consumed.
+    const allowed = results.filter((r) => r.allowed);
+    expect(allowed).toHaveLength(6);
+
+    // DB truth: EXACTLY ONE usage row for the period, count === 6.
+    const now = new Date();
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const rows = await db.usageTracking.findMany({
+      where: { userId: freshUserId, featureKey: "messaging_emails" },
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].count).toBe(6);
+    expect(rows[0].periodStart.getTime()).toBe(periodStart.getTime());
+  });
+});

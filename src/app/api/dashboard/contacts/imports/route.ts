@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   createImport,
@@ -14,8 +14,15 @@ import {
   type ParseResult,
 } from "@/lib/imports";
 import { getGroup } from "@/lib/groups";
+import { rateLimit } from "@/lib/ratelimit";
 import * as XLSX from "xlsx";
-import { MAX_ROWS, MAX_COLUMNS } from "@/lib/imports/limits";
+import {
+  MAX_ROWS,
+  MAX_COLUMNS,
+  IMPORTS_UPLOAD_RATE_LIMIT,
+  IMPORTS_UPLOAD_RATE_WINDOW_MS,
+  IMPORT_BODY_OVERHEAD_BYTES,
+} from "@/lib/imports/limits";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,12 +42,9 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contact imports", "Contact Import is not available on your current account.");
   }
 
   const url = new URL(req.url);
@@ -108,21 +112,44 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT, "write");
   if (!access.allowed) {
+    return retainedAccessDeniedResponse(access, "Contact imports", "Contact Import is not available on your current account.");
+  }
+
+  // CORRECTION (audit item 4a — upload rate limit): the upload path parsed
+  // arbitrary files, staged PII rows and wrote DB rows with NO rate limit —
+  // a compromised session could hammer the endpoint (CPU parse + storage
+  // growth) unbounded. Per-user DB-backed rate limit (the same primitive the
+  // API-key wrapper and cron-auth use). Over-limit → truthful 429 with
+  // Retry-After; the quota refreshes with the window.
+  const uploadRl = await rateLimit(
+    `imports_upload:${user.id}`,
+    IMPORTS_UPLOAD_RATE_LIMIT,
+    IMPORTS_UPLOAD_RATE_WINDOW_MS,
+  );
+  if (!uploadRl.allowed) {
     return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
+      {
+        error: {
+          code: "rate_limited",
+          message: `Too many uploads. Limit is ${IMPORTS_UPLOAD_RATE_LIMIT} per hour — try again later.`,
+        },
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(Math.max(1, uploadRl.retryAfterSeconds)) },
+      },
     );
   }
 
   // Re-audit F-C5 — reject oversized BODIES before formData() buffers them.
   // The file.size cap ran after the whole multipart body had already been
   // materialized in memory (self-hosted has no platform 4.5MiB cap). The
-  // declared Content-Length is checked first (multipart overhead allowance);
-  // chunked/absent lengths still hit the per-file cap after parsing.
-  const contentLength = Number(req.headers.get("content-length") ?? "0");
-  if (contentLength > MAX_UPLOAD_SIZE + 64 * 1024) {
+  // declared Content-Length is checked first (multipart overhead allowance).
+  const contentLengthRaw = req.headers.get("content-length");
+  const contentLength = contentLengthRaw === null ? 0 : Number(contentLengthRaw);
+  if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_SIZE + IMPORT_BODY_OVERHEAD_BYTES) {
     return NextResponse.json(
       {
         error: {
@@ -134,10 +161,41 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // CORRECTION (audit item 4c — chunked/absent-length bodies): the declared
+  // Content-Length pre-check above is INVISIBLE to chunked uploads (no
+  // Content-Length header): the old path buffered the ENTIRE body via
+  // formData() before the per-file cap could fire, so a chunked body of
+  // arbitrary size was fully materialized in memory first. Stream-scan the
+  // raw body chunk-by-chunk and ABORT at the cap — an oversized chunked
+  // upload is refused mid-stream with a truthful 413 instead of being
+  // buffered to completion.
+  let requestBody = req;
+  if (contentLengthRaw === null || !Number.isFinite(contentLength) || contentLength === 0) {
+    const scan = await readBodyWithCap(req, MAX_UPLOAD_SIZE + IMPORT_BODY_OVERHEAD_BYTES);
+    if (!scan.ok) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "file_too_large",
+            message: `Chunked upload exceeded ${(scan.readBytes / 1024 / 1024).toFixed(2)} MiB — max body is ${(MAX_UPLOAD_SIZE / 1024 / 1024).toFixed(0)} MiB.`,
+          },
+        },
+        { status: 413 },
+      );
+    }
+    // Body is within the cap — re-bind it so formData() parses the buffered
+    // (already-capped) bytes without a second streaming read.
+    requestBody = new NextRequest(req.url, {
+      method: "POST",
+      headers: req.headers,
+      body: Buffer.from(scan.body),
+    });
+  }
+
   // ---- Parse multipart form ----
   let form: FormData;
   try {
-    form = await req.formData();
+    form = await requestBody.formData();
   } catch {
     return NextResponse.json(
       { error: { code: "validation_failed", message: "Expected multipart/form-data with a file field." } },
@@ -171,12 +229,9 @@ export async function POST(req: NextRequest) {
   const targetGroupIdRaw = form.get("targetGroupId");
   if (targetGroupIdRaw !== null && typeof targetGroupIdRaw === "string" && targetGroupIdRaw.trim().length > 0) {
     // Group targeting also requires GROUPS access (binary gate).
-    const groupsAccess = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+    const groupsAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.GROUPS, "read");
     if (!groupsAccess.allowed) {
-      return NextResponse.json(
-        { error: { code: "feature_not_available", message: "Groups is not available on your current account — cannot target a group." } },
-        { status: 403 },
-      );
+      return retainedAccessDeniedResponse(groupsAccess, "Groups", "Groups is not available on your current account — cannot target a group.");
     }
 
     const targetGroup = await getGroup(user.id, targetGroupIdRaw.trim());
@@ -260,6 +315,40 @@ export async function POST(req: NextRequest) {
 }
 
 // ---- Helpers ----------------------------------------------------------------
+
+/**
+ * Stream-scan a request body with a hard byte cap (audit item 4c).
+ * Reads the body chunk-by-chunk; the moment the cumulative size exceeds
+ * `cap`, the stream is CANCELLED (no further bytes are read or buffered)
+ * and the caller gets a truthful refusal. Returns the full body only when it
+ * fits — bounded memory for the buffered path.
+ */
+async function readBodyWithCap(
+  req: NextRequest,
+  cap: number,
+): Promise<{ ok: true; body: Uint8Array } | { ok: false; readBytes: number }> {
+  const reader = req.body?.getReader();
+  if (!reader) return { ok: true, body: new Uint8Array(0) };
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => {});
+      return { ok: false, readBytes: total };
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return { ok: true, body: out };
+}
 
 function serializeSummary(s: ImportSummary) {
   return {

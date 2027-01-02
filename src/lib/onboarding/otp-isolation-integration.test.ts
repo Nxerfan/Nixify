@@ -864,7 +864,10 @@ describe.skipIf(!RUN_TESTS)("Cross-tenant OTP isolation + real route handlers", 
 
     // Issue a web-auth reset OTP with a mock transport (no real SMTP).
     const { issueOtp } = await import("@/lib/otp/verifier");
-    const mockTransport = { send: async () => {} };
+    // CORRECTION (Re-audit OTP-A3b/M4): the fixture used to resolve with
+    // nothing (a neither-list outcome the verifier now — correctly — treats
+    // as UNKNOWN, not success). The recipient must be reported as accepted.
+    const mockTransport = { send: async (msg: { to: string }) => ({ messageId: "mock-1", accepted: [String(msg.to).toLowerCase()], rejected: [] }) };
     const issued = await issueOtp({
       email: sharedEmail,
       purpose: "reset",
@@ -902,7 +905,9 @@ describe.skipIf(!RUN_TESTS)("Cross-tenant OTP isolation + real route handlers", 
     });
 
     const { issueOtp, consumeOtp } = await import("@/lib/otp/verifier");
-    const mockTransport = { send: async () => {} };
+    // CORRECTION (Re-audit OTP-A3b/M4): see the sibling fixture above — report
+    // the recipient as accepted instead of a bare resolve.
+    const mockTransport = { send: async (msg: { to: string }) => ({ messageId: "mock-1", accepted: [String(msg.to).toLowerCase()], rejected: [] }) };
     const issued = await issueOtp({
       email: victim.email,
       purpose: "signup",

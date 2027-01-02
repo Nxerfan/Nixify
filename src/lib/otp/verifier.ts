@@ -161,8 +161,9 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
 
 
   // Rate limit before doing any work (skip if the caller already checked).
+  // Re-audit OTP-L2 — purpose-qualified buckets (purpose fairness).
   if (!opts.skipEmailRateLimit) {
-    const limit = await enforceOtpSendLimits(email);
+    const limit = await enforceOtpSendLimits(email, purpose);
     if (!limit.allowed) {
       const err = new Error("rate_limited");
       (err as any).retryAfter = limit.retryAfterSeconds;
@@ -312,6 +313,20 @@ async function issueOtpAfterQuota(opts: IssueOtpOptions): Promise<IssueOtpResult
     if (rejectedEntry) {
       throw buildOtpRejectionError(rejectedEntry.response);
     }
+    // Re-audit OTP-A3b — ACCEPTED-LIST VERIFY (M4 on the OTP path): success
+    // requires the recipient to appear in the transport's ACCEPTED list. A
+    // bare resolve (recipient in NEITHER accepted[] nor rejected[]) has an
+    // UNKNOWN outcome — the old code persisted it as sent. It is now a
+    // truthful failure: no bounce semantics (an unknown outcome must never
+    // suppress an address), the OTP row is killed, the OtpEvent records the
+    // safe classification, and the consumed quota unit is refunded by
+    // issueOtp's single refund point.
+    const acceptedForRecipient = (sent?.accepted ?? []).some(
+      (r) => String(r ?? "").trim().toLowerCase() === email,
+    );
+    if (!acceptedForRecipient) {
+      throw buildOtpUnverifiedSendError();
+    }
     if (otpDelivery) {
       try {
         const { updateDeliveryAfterProviderSend } = await import(
@@ -450,6 +465,18 @@ function buildOtpRejectionError(response: string | undefined): Error {
   if (Number.isFinite(responseCode)) {
     (err as { responseCode?: number }).responseCode = responseCode;
   }
+  return err;
+}
+
+/**
+ * Re-audit OTP-A3b — a neither-list transport resolve (recipient in NEITHER
+ * accepted[] nor rejected[]): the delivery outcome is UNKNOWN. No error code,
+ * no responseCode — deliberately NOT a bounce (extractOtpBounceType returns
+ * null so the address is never suppressed on an unknowable signal), and
+ * classifyOtpSendError files it in the safe smtp_error bucket.
+ */
+function buildOtpUnverifiedSendError(): Error {
+  const err = new Error("otp_send_unverified");
   return err;
 }
 

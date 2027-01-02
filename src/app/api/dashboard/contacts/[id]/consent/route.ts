@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { db } from "@/lib/db";
 import { getConsentSummary, getConsentHistory } from "@/lib/consent/service";
@@ -50,12 +50,9 @@ export async function GET(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contacts is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contacts", "Contacts is not available on your current account.");
   }
 
   // Look up the suppression entry's public ID (so the dashboard UI can call

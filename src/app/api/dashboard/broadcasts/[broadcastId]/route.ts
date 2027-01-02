@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   getBroadcast,
@@ -54,10 +54,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ broa
   const owned = await resolveOwnedBroadcast(user.id, broadcastId);
   if (!owned) return broadcastNotFound();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "read");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   const broadcast = await getBroadcast(user.id, broadcastId);
   if (!broadcast) return broadcastNotFound();
@@ -85,10 +85,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ br
   const owned = await resolveOwnedBroadcast(user.id, broadcastId);
   if (!owned) return broadcastNotFound();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "write");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   try {
     const broadcast = await updateBroadcast(user.id, broadcastId, body);
@@ -111,10 +111,10 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ b
   const owned = await resolveOwnedBroadcast(user.id, broadcastId);
   if (!owned) return broadcastNotFound();
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "write");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   try {
     const deleted = await deleteBroadcast(user.id, broadcastId);

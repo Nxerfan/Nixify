@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { confirmImport, getImport } from "@/lib/imports";
 import { getGroup } from "@/lib/groups";
@@ -11,6 +11,10 @@ export const dynamic = "force-dynamic";
 
 const confirmSchema = z.object({
   targetGroupId: z.string().trim().min(1, "targetGroupId must be non-empty").optional(),
+  // Audit item 4b — update-existing-contacts mode: when true, staged rows
+  // whose email matches an EXISTING contact UPDATE that contact's name and
+  // attributes during processing (instead of being skipped as duplicates).
+  updateExisting: z.boolean().optional(),
 });
 
 /**
@@ -90,12 +94,9 @@ export async function POST(
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACT_IMPORT, "write");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Contact imports", "Contact Import is not available on your current account.");
   }
 
   // ---- Target group resolution ----
@@ -115,17 +116,14 @@ export async function POST(
       );
     }
 
-    const groupsAccess = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+    const groupsAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.GROUPS, "read");
     if (!groupsAccess.allowed) {
-      return NextResponse.json(
-        { error: { code: "feature_not_available", message: "Groups is not available on your current account — cannot target a group." } },
-        { status: 403 },
-      );
+      return retainedAccessDeniedResponse(groupsAccess, "Groups", "Groups is not available on your current account — cannot target a group.");
     }
     targetGroupIdInt = targetGroup.id;
   } else if (existing.targetGroupId) {
     // Inheriting the upload-time group — also requires GROUPS access.
-    const groupsAccess = await canAccess(user.id, FEATURE_KEYS.GROUPS);
+    const groupsAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.GROUPS, "read");
     if (!groupsAccess.allowed) {
       // User lost GROUPS access between upload and confirm — clear the target.
       targetGroupIdInt = null;
@@ -136,7 +134,7 @@ export async function POST(
   }
 
   // ---- Atomic conditional state transition (preview_ready → queued) ----
-  const result = await confirmImport(user.id, importId, targetGroupIdInt);
+  const result = await confirmImport(user.id, importId, targetGroupIdInt, body.updateExisting === true);
 
   if (!result.confirmed) {
     return NextResponse.json(

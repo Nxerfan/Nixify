@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import {
   previewSchema,
@@ -107,12 +107,9 @@ export async function POST(req: NextRequest) {
   // templateId/version answers the uniform 404 before any entitlement signal.
   // For inline (ad-hoc) content there is no resource to resolve, so the gate
   // still fires before any rendering work.
-  const access = await canAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS);
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.MESSAGING_EMAILS, "read");
   if (!access.allowed) {
-    return NextResponse.json(
-      { error: { code: "feature_not_available", message: "Transactional templates are not available on your current account." } },
-      { status: 403 },
-    );
+    return retainedAccessDeniedResponse(access, "Transactional templates", "Transactional templates are not available on your current account.");
   }
 
   // Validate that all variable values are safe scalars (section 13).

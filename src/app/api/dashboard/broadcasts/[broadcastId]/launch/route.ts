@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { canAccess } from "@/lib/entitlements/engine";
+import { checkRetainedAccess, retainedAccessDeniedResponse } from "@/lib/entitlements/retained";
 import { FEATURE_KEYS } from "@/lib/entitlements/config";
 import { launchBroadcast, BroadcastValidationError, IdempotencyConflictError } from "@/lib/broadcasts/service";
 import { db } from "@/lib/db";
@@ -45,10 +45,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ bro
     );
   }
 
-  const access = await canAccess(user.id, FEATURE_KEYS.CONTACTS);
-  if (!access.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
-  const bcastAccess = await canAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS);
-  if (!bcastAccess.allowed) return NextResponse.json({ error: { code: "feature_not_available" } }, { status: 403 });
+  const access = await checkRetainedAccess(user.id, FEATURE_KEYS.CONTACTS, "read");
+  if (!access.allowed) return retainedAccessDeniedResponse(access, "Contacts", "Broadcasts not available.");
+  const bcastAccess = await checkRetainedAccess(user.id, FEATURE_KEYS.BROADCAST_EMAILS, "write");
+  if (!bcastAccess.allowed) return retainedAccessDeniedResponse(bcastAccess, "Broadcasts", "Broadcasts not available.");
 
   // Dashboard auto-generates the idempotency key for each launch click so the
   // same browser click is durable across retries.

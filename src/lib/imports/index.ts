@@ -9,9 +9,12 @@ export {
   confirmImport,
   cancelImport,
   processImports,
+  purgeStaleImportRows,
+  PREVIEW_STATUS_EXISTING_UPDATE,
   type CreateImportInput,
   type ImportSummary,
   type ImportPreviewRow,
+  type PurgeStaleImportRowsResult,
 } from "./service";
 
 export {
@@ -32,4 +35,7 @@ export {
   MAX_ATTRIBUTE_DEPTH,
   PREVIEW_SAMPLE_SIZE,
   PROCESSOR_BATCH_SIZE,
+  IMPORTS_UPLOAD_RATE_LIMIT,
+  IMPORTS_UPLOAD_RATE_WINDOW_MS,
+  IMPORT_BODY_OVERHEAD_BYTES,
 } from "./limits";

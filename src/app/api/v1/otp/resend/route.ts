@@ -10,7 +10,7 @@ import {
 import { getSandboxSimulation, type SandboxSimulation } from "@/lib/dx/sandbox";
 import { deliverWebhook, type WebhookEvent } from "@/lib/dx/webhooks";
 import { issueOtp } from "@/lib/otp/verifier";
-import { enforceOtpSendLimits, enforceOtpSandboxLimits, OtpSandboxRateLimitError } from "@/lib/ratelimit";
+import { enforceOtpSendLimits, releaseOtpSendLimits, enforceOtpSandboxLimits, OtpSandboxRateLimitError } from "@/lib/ratelimit";
 import { generateOtpCode, hashOtpCode } from "@/lib/otp/generator";
 import { db } from "@/lib/db";
 
@@ -147,8 +147,9 @@ export const POST = withApiKey(
       expiresAt = issued.expiresAt;
       sandboxCode = issued.code;
     } else {
-      // Per-email rate limit (3/min, 10/hour) — checked before any work.
-      const emailLimit = await enforceOtpSendLimits(email);
+      // Per-email rate limit (3/min, 10/hour per email+purpose — Re-audit
+      // OTP-L2 purpose-fair buckets) — checked before any work.
+      const emailLimit = await enforceOtpSendLimits(email, purpose);
       if (!emailLimit.allowed) {
         const res = errorResponse(
           ctx.requestId,
@@ -184,6 +185,11 @@ export const POST = withApiKey(
       } catch (err) {
         const msg = err instanceof Error ? err.message : "unknown";
         const retryAfter = (err as { retryAfter?: number })?.retryAfter;
+        if (msg === "rate_limited" || msg === "quota_exceeded" || msg === "service_unavailable") {
+          // Re-audit OTP-L2 — later-stage (entitlements gate) denial refunds
+          // this request's OTP-send limiter slots (same contract as /otp/send).
+          await releaseOtpSendLimits(email, purpose).catch(() => {});
+        }
         if (msg === "rate_limited") {
           const res = errorResponse(
             ctx.requestId,
