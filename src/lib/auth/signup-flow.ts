@@ -39,6 +39,7 @@ import { createHmac, timingSafeEqual, randomBytes } from "crypto";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/password";
 import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
+import { assertUsableSecret } from "@/lib/security/secret-strength";
 
 /** httpOnly, SameSite=Lax cookie binding the verify request to the browser
  *  that submitted the signup credentials. Short-lived (matches the OTP TTL). */
@@ -48,9 +49,23 @@ export const SIGNUP_FLOW_TTL_MS = 20 * 60 * 1000;
 /** Flow records older than this are lazily purged (never applied). */
 export const SIGNUP_FLOW_GC_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * The HMAC key for flow cookies. RE-AUDIT (signup-flow secret fail-closed):
+ * the pre-fix code fell back to `JWT_SECRET ?? ""` — with the secret unset,
+ * HMAC-SHA256 under an EMPTY key is publicly computable, so the signup_flow
+ * cookie was forgeable for any known requestId and invariant I3 (the cookie
+ * proves which browser submitted the credentials) collapsed. The canonical
+ * `assertUsableSecret` gate now THROWS on a missing/empty/placeholder/short
+ * secret — the flow API fails closed (the signup route 500s rather than
+ * issuing forgeable cookies). Mirrors getSecret() in src/lib/auth/jwt.ts.
+ */
+function flowSecret(): string {
+  return assertUsableSecret("JWT_SECRET", process.env.JWT_SECRET);
+}
+
 /** Sign a requestId into an opaque, unforgeable cookie value. */
 export function signFlowToken(requestId: string): string {
-  const secret = process.env.JWT_SECRET ?? "";
+  const secret = flowSecret();
   const mac = createHmac("sha256", secret).update(`signup_flow:${requestId}`).digest("base64url");
   return `${requestId}.${mac}`;
 }
@@ -62,8 +77,15 @@ export function verifyFlowToken(value: string | undefined | null): string | null
   if (idx <= 0) return null;
   const requestId = value.slice(0, idx);
   const mac = value.slice(idx + 1);
-  const secret = process.env.JWT_SECRET ?? "";
-  const expected = createHmac("sha256", secret).update(`signup_flow:${requestId}`).digest("base64url");
+  let expected: string;
+  try {
+    const secret = flowSecret();
+    expected = createHmac("sha256", secret).update(`signup_flow:${requestId}`).digest("base64url");
+  } catch {
+    // Fail CLOSED: without a usable secret nothing can have been signed
+    // legitimately — every cookie is unverifiable, never accepted.
+    return null;
+  }
   const a = Buffer.from(mac);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
