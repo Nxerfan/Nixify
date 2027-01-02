@@ -170,21 +170,47 @@ export async function processOtpVerifiedJob(job: QueuedJob): Promise<void> {
     // machinery owns genuine re-sends of provably-not-sent failures
     // (STRICT-RECHECK ITEM 21 — skipping a failed row here would silently
     // lose the welcome).
+    //
+    // Re-audit M1 — the `pending` arm is STALENESS-GATED. A pending claim
+    // is only "owned by another in-flight attempt" while it is FRESH
+    // (within PENDING_TAKEOVER_MS). A crash (or persistent DB failure)
+    // between the messaging claim and the provider call used to leave the
+    // welcome row pending forever: every job retry saw `pending`, completed
+    // WITHOUT a send, the messaging layer's purpose-built stale-pending
+    // adoption (bounded by MAX_SEND_ATTEMPTS) was unreachable, the consumed
+    // MESSAGING_EMAILS unit leaked, and the welcome was permanently lost.
+    // Now a STALE pending row falls through to sendTransactionalEmail,
+    // whose single-flight adoption CAS genuinely recovers the send on the
+    // SAME row identity (no duplicate welcome, bounded attempts). A capped
+    // stale row (attempts >= MAX_SEND_ATTEMPTS) replays its pending state
+    // and the job still completes — operator intervention, never an
+    // unbounded auto-retry loop.
     {
       const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+      const { PENDING_TAKEOVER_MS } = await import("@/lib/messaging/service");
       const existingWelcome = await db.emailMessage.findFirst({
         where: {
           userId,
           idempotencyKeyHash: hashIdempotencyKey(welcomeDedupeKey),
         },
-        select: { status: true },
+        select: { status: true, updatedAt: true },
       });
-      if (
-        existingWelcome &&
-        (existingWelcome.status === "sent" || existingWelcome.status === "pending")
-      ) {
-        await completeJob(job.jobId, job.lockedBy);
-        return;
+      if (existingWelcome) {
+        if (existingWelcome.status === "sent") {
+          await completeJob(job.jobId, job.lockedBy);
+          return;
+        }
+        if (
+          existingWelcome.status === "pending" &&
+          Date.now() - existingWelcome.updatedAt.getTime() <= PENDING_TAKEOVER_MS
+        ) {
+          // Fresh pending claim — an in-flight attempt owns the send.
+          await completeJob(job.jobId, job.lockedBy);
+          return;
+        }
+        // failed/rejected always fall through (ITEM 21). Stale pending now
+        // falls through too — the messaging layer's adoption CAS owns the
+        // recovery, single-flight and bounded.
       }
     }
 

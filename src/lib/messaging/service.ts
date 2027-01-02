@@ -185,14 +185,21 @@ export const MAX_SEND_ATTEMPTS = 5;
  * "provably not sent" failures (see ProviderError.retryable): the SMTP
  * provider maps them to the dedicated persisted code "provider_retryable"
  * (connection never established / envelope or message explicitly refused) or
- * a 4xx soft bounce (bounce_soft). Ambiguous failures (provider_error:
- * mid-session socket death), hard bounces, provider rejections,
- * configuration_error terminal outcomes and persistence_error (mail may have
- * been delivered) are NEVER re-attempted.
+ * a 4xx soft bounce (bounce_soft). Re-audit M1 adds "pipeline_retryable": the
+ * claimed-send recovery net finalizes a row that was abandoned by an
+ * unexpected exception STRICTLY BEFORE the provider call (quota check,
+ * delivery-row acquire, suppression recheck) — the send provably never
+ * started, so the existing single-flight re-claim machinery recovers it
+ * (bounded by MAX_SEND_ATTEMPTS, quota refunded on finalize, re-consumed on
+ * the genuine re-attempt). Ambiguous failures (provider_error: mid-session
+ * socket death), hard bounces, provider rejections, configuration_error
+ * terminal outcomes and persistence_error (mail may have been delivered) are
+ * NEVER re-attempted.
  */
 export const REATTEMPTABLE_ERROR_CODES = new Set([
   "provider_retryable",
   "bounce_soft",
+  "pipeline_retryable",
 ]);
 
 /** Row-level predicate for the re-attempt eligibility above. */
@@ -219,7 +226,7 @@ async function tryReclaimFailedRow(
   // NOTE: the literal codes below MUST stay in sync with
   // REATTEMPTABLE_ERROR_CODES — guarded by the unit test
   // "REATTEMPTABLE_ERROR_CODES matches the re-claim SQL contract".
-  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft') AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft', 'pipeline_retryable') AND "attempts" < ${MAX_SEND_ATTEMPTS}`;
   return updated === 1;
 }
 
@@ -253,7 +260,129 @@ async function tryAdoptPendingRow(rowId: number): Promise<boolean> {
   return updated === 1;
 }
 
-/** Minimal shape of an EmailMessage row used by the send pipeline. */
+/**
+ * Re-audit M1 — TELEMETRY-TRACKED CLAIMED-SEND RECOVERY.
+ *
+ * The post-claim pipeline's last-resort net. Historically, an unexpected
+ * exception between the idempotency claim (EmailMessage created pending,
+ * quota unit consumed) and the provider call escaped `sendTransactionalEmail`
+ * and left the claimed row stuck in `pending` forever: replays returned
+ * 202-pending until the 10-minute stale takeover, the consumed
+ * MESSAGING_EMAILS unit was leaked, and nothing recorded WHY the send was
+ * abandoned. This recovery:
+ *
+ *   1. CAS-finalizes the claimed row pending→failed. The CAS means a zombie
+ *      worker or webhook that already finalized the row wins and our write
+ *      matches zero rows (no duplicate finalize, no terminal-state
+ *      corruption). The persisted code is stage-derived truth:
+ *        - pre-send exception  → "pipeline_retryable" (provably not sent;
+ *          the ITEM 21/22 single-flight re-claim machinery genuinely re-sends
+ *          on a bounded retry, quota refunded here, re-consumed there);
+ *        - provider rejected   → the provider's responseClassification
+ *          (nothing was sent; refunded; never re-attempted);
+ *        - provider accepted   → "persistence_error" (mail MAY have been
+ *          delivered; NOT refunded; NEVER re-attempted — same terminal
+ *          contract as Phase B's own persistence-failure handling).
+ *   2. Refunds the consumed unit when nothing was sent (best-effort;
+ *      refundUsage's guarded decrement makes a refund safe even when the
+ *      consumption state is unknowable — it can only return a unit that was
+ *      actually consumed this period, never fabricate quota).
+ *   3. Contains the acquired delivery row for pre-send failures (the queued
+ *      delivery would otherwise dangle; best-effort — the delivery CAS
+ *      consumes the evidence itself).
+ *   4. Emits ONE structured telemetry line per recovery —
+ *      "[messaging] safe_error_code: claimed_send_recovered" with the message
+ *      id, stage and finalize code (no raw error text) — so operators can
+ *      alert on claimed-send abandonments and measure the recovery path.
+ */
+async function recoverClaimedSend(args: {
+  userId: number;
+  row: EmailMessageRow;
+  stage: "pre_send" | "post_send";
+  providerAccepted: boolean | null;
+  providerErrorCode: string | null;
+  quotaConsumed: boolean;
+  deliveryId: number | null;
+}): Promise<void> {
+  const { userId, row, stage, providerAccepted, providerErrorCode, quotaConsumed, deliveryId } = args;
+  const finalizeCode =
+    stage === "pre_send"
+      ? "pipeline_retryable"
+      : providerAccepted === false
+        ? (providerErrorCode ?? "provider_rejected")
+        : "persistence_error";
+  const refundUnit = stage === "pre_send" || providerAccepted === false;
+  try {
+    const finalized = await db.emailMessage.updateMany({
+      where: { id: row.id, status: "pending" },
+      data: {
+        status: "failed",
+        failedAt: new Date(),
+        errorCode: finalizeCode,
+        errorMessage:
+          stage === "pre_send"
+            ? "Claimed send abandoned by an unexpected pre-provider pipeline exception; finalized by recovery."
+            : providerAccepted === false
+              ? "Provider rejected the message; finalized by recovery after a persistence exception."
+              : "Delivery outcome unknown — provider returned but persistence failed; finalized by recovery.",
+      },
+    });
+    if (finalized.count === 0) {
+      // CAS lost — the row already left pending (a concurrent worker or the
+      // webhook state machine finalized it first). Nothing to correct.
+      console.error("[messaging] safe_error_code: claimed_send_recovery_cas_lost", {
+        messageId: row.messageId,
+        stage,
+      });
+    }
+  } catch {
+    // Finalize itself failed (e.g. DB outage — the likely cause of the
+    // pipeline exception). The row stays pending; the 10-minute stale-takeover
+    // machinery is the second recovery layer. Log, never mask the original error.
+    console.error("[messaging] safe_error_code: claimed_send_finalize_failed", {
+      messageId: row.messageId,
+      stage,
+    });
+  }
+  if (refundUnit && quotaConsumed) {
+    try {
+      const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      if (!refunded) {
+        console.error("[messaging] safe_error_code: quota_refund_failed", {
+          messageId: row.messageId,
+          errorCode: finalizeCode,
+        });
+      }
+    } catch {
+      console.error("[messaging] safe_error_code: quota_refund_error", {
+        messageId: row.messageId,
+        errorCode: finalizeCode,
+      });
+    }
+  }
+  if (deliveryId !== null && stage === "pre_send") {
+    try {
+      const evidence = await markDeliveryFailed(userId, deliveryId, finalizeCode);
+      if (evidence && !evidence.changed) {
+        console.error("[messaging] safe_error_code: delivery_cas_lost", {
+          deliveryId,
+          canonicalStatus: evidence.currentStatus,
+        });
+      }
+    } catch {
+      console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
+        deliveryId,
+        errorCode: finalizeCode,
+      });
+    }
+  }
+  console.error("[messaging] safe_error_code: claimed_send_recovered", {
+    messageId: row.messageId,
+    stage,
+    finalizeCode,
+  });
+}
+
 type EmailMessageRow = {
   id: number;
   messageId: string;
@@ -578,397 +707,451 @@ export async function sendTransactionalEmail(
     }
   }
 
-  // ---- 9. MESSAGING_EMAILS consumption (delivery attempt is about to happen) -
-  // checkUsage atomically increments the counter. If quota is exhausted, we
-  // transition the message to "rejected" (NOT failed — rejection is deliberate).
-  const usage = await checkUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
-  if (!usage.allowed) {
-    await db.emailMessage.update({
-      where: { id: messageRow.id },
-      data: {
-        status: "rejected",
-        failedAt: new Date(),
-        errorCode: usage.reason === "rate_limited" ? "rate_limited" : "quota_exhausted",
-        errorMessage: "Messaging quota exhausted.",
-      },
-    });
-    throw new MessagingQuotaError(
-      usage.reason === "rate_limited" ? "rate_limited" : "quota_exhausted",
-      usage.reason === "rate_limited"
-        ? "Messaging rate limit exceeded."
-        : "Monthly messaging quota exceeded.",
-    );
-  }
-
-  // ---- 10. Provider call --------------------------------------------------
-  //
-  // Phase 11: create an EmailDelivery row BEFORE the provider call. This row
-  // is the durable record of the attempt and is updated after the provider
-  // call returns. The idempotency check at step 1 already returned for replays,
-  // so we are guaranteed to be on the first-time send path here — no duplicate
-  // EmailDelivery row is created on replay. BLOCKER #3 requires idempotent
-  // Send replay to check if a delivery already exists before calling provider
-  // again — the EmailMessage idempotency check at step 1 already enforces this
-  // (if an EmailMessage row exists for the idempotency key, we return BEFORE
-  // reaching createDelivery, so no second provider call and no second
-  // EmailDelivery row).
-  //
-  // sourceType="transactional" + emailMessageId correlation lets future
-  // provider webhooks (when a webhook-capable provider is configured) resolve
-  // the delivery row by (provider, providerMessageId). For SMTP, no webhooks.
-  //
-  // STRICT-RECHECK ITEM 21/22 — a re-claimed (provably-not-sent FAILED) or
-  // adopted (stale pending) row re-enters this creation step on its genuine
-  // re-send: acquireDelivery() REUSES + RE-ARMS the existing delivery row
-  // (the DB's partial unique index allows only ONE row per
-  // (userId, emailMessageId)) instead of inserting a second one.
-  const delivery = await acquireDelivery({
-    userId: req.userId,
-    sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
-    emailMessageId: messageRow.messageId,
-    provider: provider.name,
-  });
-
-  // M-Messaging-4 (deep audit) — suppression TOCTOU recheck. The step-3.5
-  // check ran BEFORE the idempotency claim, quota consumption, and delivery
-  // row creation; a complaint/hard-bounce webhook that committed in that
-  // window would be ignored for this send. Re-run the SAME suppression
-  // gate here (inside the message's claimed single-flight — no concurrent
-  // replay can slip past), shrinking the race to the provider call itself.
-  {
-    const recheck = await getActiveSuppressionByEmail(req.userId, toEmail);
-    const recheckReason = recheck.active && recheck.reason ? recheck.reason : null;
-    // Service mail: only the legal-stop deliverability reasons block.
-    // Marketing mail: EVERY active reason blocks (unsubscribe included).
-    const tenantBlocked =
-      recheckReason !== null &&
-      (mailClass === "marketing" ||
-        recheckReason === SUPPRESSION_REASONS.HARD_BOUNCE ||
-        recheckReason === SUPPRESSION_REASONS.COMPLAINT);
-    let crossReason: string | null = null;
-    if (mailClass === "marketing" && !tenantBlocked) {
-      const crossRecheck = await getCrossTenantDeliverabilitySuppression(toEmail);
-      if (crossRecheck) crossReason = crossRecheck;
-    }
-    if (tenantBlocked || crossReason) {
-      // Fail closed — and do NOT leak the claimed row: the EmailMessage was
-      // already created (pending), the quota unit consumed, and the delivery
-      // row queued. Finalize them EXACTLY like a pre-acceptance provider
-      // failure (failed row + delivery failed + quota refund) so a later
-      // re-claim can't resurrect a send the suppression forbids and the
-      // quota accounting stays precise. Best-effort bookkeeping — the
-      // MessagingValidationError below is the outcome callers rely on.
-      try {
-        await db.emailMessage.update({
-          where: { id: messageRow.id },
-          data: {
-            status: "failed",
-            failedAt: new Date(),
-            errorCode: "recipient_suppressed",
-            errorMessage: "Recipient is suppressed (post-claim recheck).",
-          },
-        });
-      } catch (e) {
-        console.error("[messaging] safe_error_code: suppressed_finalize_failed", {
-          messageId: messageRow.messageId,
-        });
-      }
-      try {
-        await markDeliveryFailed(req.userId, delivery.id, "recipient_suppressed");
-      } catch (e) {
-        console.error("[messaging] safe_error_code: suppressed_delivery_fail_failed", {
-          deliveryId: delivery.id,
-        });
-      }
-      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
-      if (!refunded) {
-        console.error("[messaging] safe_error_code: quota_refund_failed", {
-          messageId: messageRow.messageId,
-          errorCode: "recipient_suppressed",
-        });
-      }
-      throw new MessagingValidationError(
-        "recipient_suppressed",
-        "This recipient is suppressed and cannot receive this email.",
+  // ---- 9-12: POST-CLAIM PIPELINE — re-audit M1 telemetry-tracked claimed-send recovery net ----
+  // Everything after the idempotency claim (quota consumption, delivery-row
+  // acquire, suppression TOCTOU recheck, provider call, terminal transition)
+  // runs inside a last-resort safety net. The two delimited scopes below
+  // (provider-call catch, Phase-B persistence catch) already finalize their
+  // own outcomes; the net catches any OTHER unexpected exception, which used
+  // to escape and leave the claimed EmailMessage row stuck in `pending`
+  // forever (202-pending replays until the 10-minute stale takeover), with
+  // the consumed MESSAGING_EMAILS unit leaked and no telemetry of the
+  // abandonment. The net finalizes the claimed row (CAS pending→failed — no
+  // duplicate finalize: a zombie worker or webhook that already finalized
+  // wins the CAS), refunds the consumed unit when the send provably never
+  // started (guarded decrement — safe when consumption state is unknown),
+  // contains the acquired delivery row, emits a structured recovery log, and
+  // re-throws the original error. Deliberate outcome errors (validation /
+  // quota / conflict) pass through untouched — they finalize themselves.
+  let quotaConsumed = false; // set when checkUsage consumed a finite unit
+  let acquiredDeliveryId: number | null = null; // set once the delivery row exists
+  let pipelineStage: "pre_send" | "post_send" = "pre_send"; // provider.send returned?
+  let providerAccepted: boolean | null = null; // null until the provider returns
+  let providerResult: Awaited<ReturnType<EmailProvider["send"]>> | null = null;
+  try {
+    // ---- 9. MESSAGING_EMAILS consumption (delivery attempt is about to happen) -
+    // checkUsage atomically increments the counter. If quota is exhausted, we
+    // transition the message to "rejected" (NOT failed — rejection is deliberate).
+    const usage = await checkUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+    if (!usage.allowed) {
+      await db.emailMessage.update({
+        where: { id: messageRow.id },
+        data: {
+          status: "rejected",
+          failedAt: new Date(),
+          errorCode: usage.reason === "rate_limited" ? "rate_limited" : "quota_exhausted",
+          errorMessage: "Messaging quota exhausted.",
+        },
+      });
+      throw new MessagingQuotaError(
+        usage.reason === "rate_limited" ? "rate_limited" : "quota_exhausted",
+        usage.reason === "rate_limited"
+          ? "Messaging rate limit exceeded."
+          : "Monthly messaging quota exceeded.",
       );
     }
-  }
+      // M1 — the finite unit is consumed exactly here (consumeQuota only
+      // increments when allowed). Recorded for the recovery net's refund
+      // decision; refundUsage's guarded decrement makes a refund safe even
+      // when the consumption state later proves unknowable.
+      quotaConsumed = usage.allowed;
 
-  // Phase A: Provider call (separate catch scope — BLOCKER #2).
-  // Only actual provider/network errors reach this catch. Post-provider
-  // DB persistence failures are handled separately below.
-  let providerResult;
-  try {
-    // STRICT-RECHECK ITEM 19 — marketing-class sends carry RFC 8058 one-click
-    // List-Unsubscribe headers (exactly like broadcast dispatch).
-    const marketingHeaders: Record<string, string> | undefined =
-      mailClass === "marketing" && req.marketingUnsubscribeToken
-        ? {
-            "List-Unsubscribe": buildListUnsubscribeHeader(req.marketingUnsubscribeToken),
-            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-          }
-        : undefined;
-    providerResult = await provider.send({
-      to: toEmail,
-      subject: rendered.subject,
-      html: finalHtml,
-      text: finalText,
-      ...(marketingHeaders ? { headers: marketingHeaders } : {}),
+    // ---- 10. Provider call --------------------------------------------------
+    //
+    // Phase 11: create an EmailDelivery row BEFORE the provider call. This row
+    // is the durable record of the attempt and is updated after the provider
+    // call returns. The idempotency check at step 1 already returned for replays,
+    // so we are guaranteed to be on the first-time send path here — no duplicate
+    // EmailDelivery row is created on replay. BLOCKER #3 requires idempotent
+    // Send replay to check if a delivery already exists before calling provider
+    // again — the EmailMessage idempotency check at step 1 already enforces this
+    // (if an EmailMessage row exists for the idempotency key, we return BEFORE
+    // reaching createDelivery, so no second provider call and no second
+    // EmailDelivery row).
+    //
+    // sourceType="transactional" + emailMessageId correlation lets future
+    // provider webhooks (when a webhook-capable provider is configured) resolve
+    // the delivery row by (provider, providerMessageId). For SMTP, no webhooks.
+    //
+    // STRICT-RECHECK ITEM 21/22 — a re-claimed (provably-not-sent FAILED) or
+    // adopted (stale pending) row re-enters this creation step on its genuine
+    // re-send: acquireDelivery() REUSES + RE-ARMS the existing delivery row
+    // (the DB's partial unique index allows only ONE row per
+    // (userId, emailMessageId)) instead of inserting a second one.
+    const delivery = await acquireDelivery({
+      userId: req.userId,
+      sourceType: DELIVERY_SOURCES.TRANSACTIONAL,
+      emailMessageId: messageRow.messageId,
+      provider: provider.name,
     });
-  } catch (err) {
-    // The provider threw BEFORE any acceptance. The email was not sent.
-    let errorCode = "provider_error";
-    let errorMessage = "Provider delivery failed.";
-    let refundQuotaUnit = false;
-    if (err instanceof ProviderError) {
-      errorCode = err.classification;
-      errorMessage = err.classification === "configuration_error"
-        ? "Email provider configuration error."
-        : "Email provider delivery failed.";
-      // STRICT-RECHECK ITEM 22 — provably-not-sent provider failures get the
-      // dedicated re-attemptable code (bounded re-claim later) and refund
-      // the consumed MESSAGING_EMAILS unit. Soft bounces (4xx) are
-      // re-attemptable but NOT refunded — the recipient's server did real
-      // delivery work refusing them.
-      if (err.retryable === true && err.smtpBounceType !== "soft") {
-        errorCode = "provider_retryable";
-        refundQuotaUnit = true;
+      acquiredDeliveryId = delivery.id;
+
+    // M-Messaging-4 (deep audit) — suppression TOCTOU recheck. The step-3.5
+    // check ran BEFORE the idempotency claim, quota consumption, and delivery
+    // row creation; a complaint/hard-bounce webhook that committed in that
+    // window would be ignored for this send. Re-run the SAME suppression
+    // gate here (inside the message's claimed single-flight — no concurrent
+    // replay can slip past), shrinking the race to the provider call itself.
+    {
+      const recheck = await getActiveSuppressionByEmail(req.userId, toEmail);
+      const recheckReason = recheck.active && recheck.reason ? recheck.reason : null;
+      // Service mail: only the legal-stop deliverability reasons block.
+      // Marketing mail: EVERY active reason blocks (unsubscribe included).
+      const tenantBlocked =
+        recheckReason !== null &&
+        (mailClass === "marketing" ||
+          recheckReason === SUPPRESSION_REASONS.HARD_BOUNCE ||
+          recheckReason === SUPPRESSION_REASONS.COMPLAINT);
+      let crossReason: string | null = null;
+      if (mailClass === "marketing" && !tenantBlocked) {
+        const crossRecheck = await getCrossTenantDeliverabilitySuppression(toEmail);
+        if (crossRecheck) crossReason = crossRecheck;
+      }
+      if (tenantBlocked || crossReason) {
+        // Fail closed — and do NOT leak the claimed row: the EmailMessage was
+        // already created (pending), the quota unit consumed, and the delivery
+        // row queued. Finalize them EXACTLY like a pre-acceptance provider
+        // failure (failed row + delivery failed + quota refund) so a later
+        // re-claim can't resurrect a send the suppression forbids and the
+        // quota accounting stays precise. Best-effort bookkeeping — the
+        // MessagingValidationError below is the outcome callers rely on.
+        try {
+          await db.emailMessage.update({
+            where: { id: messageRow.id },
+            data: {
+              status: "failed",
+              failedAt: new Date(),
+              errorCode: "recipient_suppressed",
+              errorMessage: "Recipient is suppressed (post-claim recheck).",
+            },
+          });
+        } catch (e) {
+          console.error("[messaging] safe_error_code: suppressed_finalize_failed", {
+            messageId: messageRow.messageId,
+          });
+        }
+        try {
+          await markDeliveryFailed(req.userId, delivery.id, "recipient_suppressed");
+        } catch (e) {
+          console.error("[messaging] safe_error_code: suppressed_delivery_fail_failed", {
+            deliveryId: delivery.id,
+          });
+        }
+        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        if (!refunded) {
+          console.error("[messaging] safe_error_code: quota_refund_failed", {
+            messageId: messageRow.messageId,
+            errorCode: "recipient_suppressed",
+          });
+        }
+        throw new MessagingValidationError(
+          "recipient_suppressed",
+          "This recipient is suppressed and cannot receive this email.",
+        );
       }
     }
-    // Synchronous SMTP bounce (RFC 5321 5xx/4xx reject): record a real bounce
-    // event on the delivery state machine. A hard (5xx) reject drives the
-    // same suppression as an async provider bounce webhook would. When the
-    // event is recorded, the EmailDelivery is `bounced`/`deferred` and the
-    // address is suppressed (hard) — markDeliveryFailed is skipped (it would
-    // lose the CAS on the already-transitioned row).
-    const smtpBounceRecorded = await recordSynchronousSmtpBounce(
-      req.userId,
-      delivery,
-      err,
-    );
-    let deliveryFailEvidence: DeliveryTransitionResult | null = null;
-    if (!smtpBounceRecorded.recorded) {
-      // Phase 11 audit — CAS EVIDENCE (no empty catch):
-      // Attempt the queued → failed transition and consume the evidence. If
-      // the CAS lost (another worker/webhook advanced the state), do NOT
-      // pretend the delivery was marked failed — log the canonical state. If
-      // the DB write itself threw, log a safe structured error (no raw DB
-      // text) and continue — the EmailMessage is still recorded as failed
-      // because the provider threw, but the EmailDelivery row state is
-      // observably unknown.
+
+    // Phase A: Provider call (separate catch scope — BLOCKER #2).
+    // Only actual provider/network errors reach this catch. Post-provider
+    // DB persistence failures are handled separately below.
+    try {
+      // STRICT-RECHECK ITEM 19 — marketing-class sends carry RFC 8058 one-click
+      // List-Unsubscribe headers (exactly like broadcast dispatch).
+      const marketingHeaders: Record<string, string> | undefined =
+        mailClass === "marketing" && req.marketingUnsubscribeToken
+          ? {
+              "List-Unsubscribe": buildListUnsubscribeHeader(req.marketingUnsubscribeToken),
+              "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            }
+          : undefined;
+      providerResult = await provider.send({
+        to: toEmail,
+        subject: rendered.subject,
+        html: finalHtml,
+        text: finalText,
+        ...(marketingHeaders ? { headers: marketingHeaders } : {}),
+      });
+    } catch (err) {
+      // The provider threw BEFORE any acceptance. The email was not sent.
+      let errorCode = "provider_error";
+      let errorMessage = "Provider delivery failed.";
+      let refundQuotaUnit = false;
+      if (err instanceof ProviderError) {
+        errorCode = err.classification;
+        errorMessage = err.classification === "configuration_error"
+          ? "Email provider configuration error."
+          : "Email provider delivery failed.";
+        // STRICT-RECHECK ITEM 22 — provably-not-sent provider failures get the
+        // dedicated re-attemptable code (bounded re-claim later) and refund
+        // the consumed MESSAGING_EMAILS unit. Soft bounces (4xx) are
+        // re-attemptable but NOT refunded — the recipient's server did real
+        // delivery work refusing them.
+        if (err.retryable === true && err.smtpBounceType !== "soft") {
+          errorCode = "provider_retryable";
+          refundQuotaUnit = true;
+        }
+      }
+      // Synchronous SMTP bounce (RFC 5321 5xx/4xx reject): record a real bounce
+      // event on the delivery state machine. A hard (5xx) reject drives the
+      // same suppression as an async provider bounce webhook would. When the
+      // event is recorded, the EmailDelivery is `bounced`/`deferred` and the
+      // address is suppressed (hard) — markDeliveryFailed is skipped (it would
+      // lose the CAS on the already-transitioned row).
+      const smtpBounceRecorded = await recordSynchronousSmtpBounce(
+        req.userId,
+        delivery,
+        err,
+      );
+      let deliveryFailEvidence: DeliveryTransitionResult | null = null;
+      if (!smtpBounceRecorded.recorded) {
+        // Phase 11 audit — CAS EVIDENCE (no empty catch):
+        // Attempt the queued → failed transition and consume the evidence. If
+        // the CAS lost (another worker/webhook advanced the state), do NOT
+        // pretend the delivery was marked failed — log the canonical state. If
+        // the DB write itself threw, log a safe structured error (no raw DB
+        // text) and continue — the EmailMessage is still recorded as failed
+        // because the provider threw, but the EmailDelivery row state is
+        // observably unknown.
+        try {
+          deliveryFailEvidence = await markDeliveryFailed(req.userId, delivery.id, errorCode);
+        } catch (dbErr) {
+          // Safe structured logging — no raw DB error text, no swallow.
+          console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
+            deliveryId: delivery.id,
+            errorCode,
+          });
+        }
+        if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
+          // CAS lost — another worker/webhook already advanced the delivery.
+          // Do NOT overwrite. Log the canonical state for observability.
+          console.error("[messaging] safe_error_code: delivery_cas_lost", {
+            deliveryId: delivery.id,
+            canonicalStatus: deliveryFailEvidence.currentStatus,
+          });
+        }
+      }
+      if (smtpBounceRecorded.bounceType) {
+        errorCode = smtpBounceRecorded.bounceType === "hard" ? "bounce_hard" : "bounce_soft";
+        errorMessage =
+          smtpBounceRecorded.bounceType === "hard"
+            ? "Recipient mail server permanently rejected the message (hard bounce)."
+            : "Recipient mail server temporarily rejected the message (soft bounce).";
+        // A server-side refusal (4xx/5xx) is a real delivery attempt — the
+        // consumed quota unit is NOT refunded.
+        refundQuotaUnit = false;
+      }
+      await db.emailMessage.update({
+        where: { id: messageRow.id },
+        data: { status: "failed", failedAt: new Date(), errorCode, errorMessage },
+      });
+      // STRICT-RECHECK ITEM 22 — precise quota accounting: the attempt consumed
+      // one MESSAGING_EMAILS unit at step 9; a provably-not-sent failure gives
+      // it back. Best-effort: a refund failure is logged but never masks the
+      // send outcome (the unit stays consumed — the safe direction).
+      if (refundQuotaUnit) {
+        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        if (!refunded) {
+          console.error("[messaging] safe_error_code: quota_refund_failed", {
+            messageId: messageRow.messageId,
+            errorCode,
+          });
+        }
+      }
+      return {
+        messageId: messageRow.messageId,
+        status: "failed",
+        replay: false,
+        created: true,
+        errorCode,
+        errorMessage,
+      };
+    }
+
+      // M1 — the provider call scope completed WITHOUT throwing: the
+      // provider returned a definitive answer, so everything after
+      // this point is post-send (ambiguous-persistence territory).
+      pipelineStage = "post_send";
+      providerAccepted = providerResult.accepted;
+    // Phase B: Post-provider DB persistence (provider ALREADY returned — may be
+    // accepted OR rejected). Any DB failure here is persistence ambiguity, NOT a
+    // provider failure. The provider side effect is known/possibly committed —
+    // do NOT resend.
+    let deliveryTransition: DeliveryTransitionResult;
+    try {
+      deliveryTransition = await updateDeliveryAfterProviderSend(req.userId, delivery.id, {
+        accepted: providerResult.accepted,
+        messageId: providerResult.messageId,
+        responseClassification: providerResult.responseClassification,
+      });
+    } catch (deliveryPersistErr) {
+      // Provider returned but DB persistence of the delivery state threw.
+      // This is persistence ambiguity — mark the delivery `unknown` (CAS
+      // evidence consumed). Do NOT fall through to `failed` (the provider did
+      // not throw). The EmailMessage is NOT marked `sent`.
+      console.error("[messaging] safe_error_code: delivery_persistence_error", {
+        deliveryId: delivery.id,
+      });
+      let unknownEvidence: DeliveryTransitionResult | null = null;
       try {
-        deliveryFailEvidence = await markDeliveryFailed(req.userId, delivery.id, errorCode);
+        unknownEvidence = await markDeliveryUnknown(req.userId, delivery.id, "persistence_error");
       } catch (dbErr) {
-        // Safe structured logging — no raw DB error text, no swallow.
-        console.error("[messaging] safe_error_code: delivery_mark_failed_error", {
+        console.error("[messaging] safe_error_code: mark_unknown_failed", { deliveryId: delivery.id });
+      }
+      if (unknownEvidence && !unknownEvidence.changed) {
+        // CAS lost — a webhook already advanced the delivery. Log canonical state.
+        console.error("[messaging] safe_error_code: unknown_cas_lost", {
           deliveryId: delivery.id,
-          errorCode,
+          canonicalStatus: unknownEvidence.currentStatus,
         });
       }
-      if (deliveryFailEvidence && !deliveryFailEvidence.changed) {
-        // CAS lost — another worker/webhook already advanced the delivery.
-        // Do NOT overwrite. Log the canonical state for observability.
-        console.error("[messaging] safe_error_code: delivery_cas_lost", {
-          deliveryId: delivery.id,
-          canonicalStatus: deliveryFailEvidence.currentStatus,
-        });
-      }
+      // EmailMessage stays non-sent. Record it as failed with a safe error code
+      // so the caller sees the ambiguous outcome. Do NOT mark `sent`.
+      await db.emailMessage.update({
+        where: { id: messageRow.id },
+        data: {
+          status: "failed",
+          failedAt: new Date(),
+          errorCode: "persistence_error",
+          errorMessage: "Delivery outcome unknown — provider returned but persistence failed.",
+        },
+      });
+      return {
+        messageId: messageRow.messageId,
+        status: "failed",
+        replay: false,
+        created: true,
+        errorCode: "persistence_error",
+        errorMessage: "Delivery outcome unknown — provider returned but persistence failed.",
+      };
     }
-    if (smtpBounceRecorded.bounceType) {
-      errorCode = smtpBounceRecorded.bounceType === "hard" ? "bounce_hard" : "bounce_soft";
-      errorMessage =
-        smtpBounceRecorded.bounceType === "hard"
-          ? "Recipient mail server permanently rejected the message (hard bounce)."
-          : "Recipient mail server temporarily rejected the message (soft bounce).";
-      // A server-side refusal (4xx/5xx) is a real delivery attempt — the
-      // consumed quota unit is NOT refunded.
-      refundQuotaUnit = false;
-    }
-    await db.emailMessage.update({
-      where: { id: messageRow.id },
-      data: { status: "failed", failedAt: new Date(), errorCode, errorMessage },
-    });
-    // STRICT-RECHECK ITEM 22 — precise quota accounting: the attempt consumed
-    // one MESSAGING_EMAILS unit at step 9; a provably-not-sent failure gives
-    // it back. Best-effort: a refund failure is logged but never masks the
-    // send outcome (the unit stays consumed — the safe direction).
-    if (refundQuotaUnit) {
+
+    // Phase 11 audit — accepted=false must NOT be persisted as sent.
+    // A resolved provider promise is NOT the same as provider acceptance.
+    // The provider returned a normalized rejection (accepted=false) — the
+    // EmailDelivery is already `rejected` (via updateDeliveryAfterProviderSend).
+    // Record EmailMessage as `rejected` to match. Do NOT enter the exception
+    // path (this is a normalized rejection, not an error). No duplicate call.
+    if (providerResult.accepted === false) {
+      await db.emailMessage.update({
+        where: { id: messageRow.id },
+        data: {
+          status: "rejected",
+          failedAt: new Date(),
+          provider: providerResult.provider,
+          providerMessageId: providerResult.messageId,
+          errorCode: providerResult.responseClassification,
+          errorMessage: "Provider rejected the message.",
+        },
+      });
+      // STRICT-RECHECK ITEM 22 — the provider explicitly refused the message:
+      // nothing was sent, so the consumed MESSAGING_EMAILS unit is refunded
+      // (best-effort; a failed refund is logged, never masks the outcome).
       const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
       if (!refunded) {
         console.error("[messaging] safe_error_code: quota_refund_failed", {
           messageId: messageRow.messageId,
-          errorCode,
+          errorCode: providerResult.responseClassification,
         });
       }
-    }
-    return {
-      messageId: messageRow.messageId,
-      status: "failed",
-      replay: false,
-      created: true,
-      errorCode,
-      errorMessage,
-    };
-  }
-
-  // Phase B: Post-provider DB persistence (provider ALREADY returned — may be
-  // accepted OR rejected). Any DB failure here is persistence ambiguity, NOT a
-  // provider failure. The provider side effect is known/possibly committed —
-  // do NOT resend.
-  let deliveryTransition: DeliveryTransitionResult;
-  try {
-    deliveryTransition = await updateDeliveryAfterProviderSend(req.userId, delivery.id, {
-      accepted: providerResult.accepted,
-      messageId: providerResult.messageId,
-      responseClassification: providerResult.responseClassification,
-    });
-  } catch (deliveryPersistErr) {
-    // Provider returned but DB persistence of the delivery state threw.
-    // This is persistence ambiguity — mark the delivery `unknown` (CAS
-    // evidence consumed). Do NOT fall through to `failed` (the provider did
-    // not throw). The EmailMessage is NOT marked `sent`.
-    console.error("[messaging] safe_error_code: delivery_persistence_error", {
-      deliveryId: delivery.id,
-    });
-    let unknownEvidence: DeliveryTransitionResult | null = null;
-    try {
-      unknownEvidence = await markDeliveryUnknown(req.userId, delivery.id, "persistence_error");
-    } catch (dbErr) {
-      console.error("[messaging] safe_error_code: mark_unknown_failed", { deliveryId: delivery.id });
-    }
-    if (unknownEvidence && !unknownEvidence.changed) {
-      // CAS lost — a webhook already advanced the delivery. Log canonical state.
-      console.error("[messaging] safe_error_code: unknown_cas_lost", {
-        deliveryId: delivery.id,
-        canonicalStatus: unknownEvidence.currentStatus,
-      });
-    }
-    // EmailMessage stays non-sent. Record it as failed with a safe error code
-    // so the caller sees the ambiguous outcome. Do NOT mark `sent`.
-    await db.emailMessage.update({
-      where: { id: messageRow.id },
-      data: {
-        status: "failed",
-        failedAt: new Date(),
-        errorCode: "persistence_error",
-        errorMessage: "Delivery outcome unknown — provider returned but persistence failed.",
-      },
-    });
-    return {
-      messageId: messageRow.messageId,
-      status: "failed",
-      replay: false,
-      created: true,
-      errorCode: "persistence_error",
-      errorMessage: "Delivery outcome unknown — provider returned but persistence failed.",
-    };
-  }
-
-  // Phase 11 audit — accepted=false must NOT be persisted as sent.
-  // A resolved provider promise is NOT the same as provider acceptance.
-  // The provider returned a normalized rejection (accepted=false) — the
-  // EmailDelivery is already `rejected` (via updateDeliveryAfterProviderSend).
-  // Record EmailMessage as `rejected` to match. Do NOT enter the exception
-  // path (this is a normalized rejection, not an error). No duplicate call.
-  if (providerResult.accepted === false) {
-    await db.emailMessage.update({
-      where: { id: messageRow.id },
-      data: {
+      return {
+        messageId: messageRow.messageId,
         status: "rejected",
-        failedAt: new Date(),
-        provider: providerResult.provider,
-        providerMessageId: providerResult.messageId,
+        replay: false,
+        created: true,
         errorCode: providerResult.responseClassification,
         errorMessage: "Provider rejected the message.",
-      },
-    });
-    // STRICT-RECHECK ITEM 22 — the provider explicitly refused the message:
-    // nothing was sent, so the consumed MESSAGING_EMAILS unit is refunded
-    // (best-effort; a failed refund is logged, never masks the outcome).
-    const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
-    if (!refunded) {
-      console.error("[messaging] safe_error_code: quota_refund_failed", {
-        messageId: messageRow.messageId,
-        errorCode: providerResult.responseClassification,
+      };
+    }
+
+    // accepted=true — provider accepted the envelope. EmailMessage → sent.
+    // The EmailDelivery is already `provider_accepted` (or a webhook advanced it
+    // — deliveryTransition.changed tells us which).
+    if (!deliveryTransition.changed) {
+      // CAS lost — a webhook already advanced the delivery past `queued`.
+      // Log the canonical state. The EmailMessage can still be marked sent
+      // because the provider DID accept.
+      console.error("[messaging] safe_error_code: delivery_cas_lost_on_accept", {
+        deliveryId: delivery.id,
+        canonicalStatus: deliveryTransition.currentStatus,
       });
     }
+
+    // Phase 11 audit — TEST-ONLY fault injection (see test-fault.ts). Fires
+    // AFTER provider acceptance + EmailDelivery persistence, but BEFORE the
+    // EmailMessage→sent update. Proves idempotent replay does NOT re-call the
+    // provider. Structurally unreachable in production (NODE_ENV guard).
+    const fault = __getDeliverabilityTestFault();
+    if (fault === "post-provider-emailmessage-persist-fail") {
+      throw new Error("test fault: post-provider-emailmessage-persist-fail");
+    }
+
+    // Terminal transition CAS-guarded on status=pending. On the normal path the
+    // row was just created pending → the CAS always matches. On the bounded
+    // takeover path this protects against a zombie original worker finishing
+    // first: our CAS matches zero rows and we return the canonical state
+    // instead of double-counting a send.
+    const terminal = await db.emailMessage.updateMany({
+      where: { id: messageRow.id, status: "pending" },
+      data: {
+        status: "sent",
+        provider: providerResult.provider,
+        providerMessageId: providerResult.messageId,
+        sentAt: new Date(),
+      },
+    });
+    if (terminal.count === 0) {
+      // A zombie takeover loser — another worker already completed this row.
+      const fresh = await db.emailMessage.findUnique({
+        where: { id: messageRow.id },
+        select: { status: true },
+      });
+      return {
+        messageId: messageRow.messageId,
+        status: (fresh?.status ?? "sent") as SendResult["status"],
+        replay: true,
+        created: false,
+      };
+    }
+
+    // Contact timeline (best-effort telemetry).
+    await recordContactEvent(req.userId, toEmail, {
+      templateId: detail.id,
+      templateVersion: versionRow.version,
+      messageId: messageRow.messageId,
+    }).catch(() => {
+      // Acceptable per reliability protocol §4.1 (telemetry, not correctness).
+    });
+
     return {
       messageId: messageRow.messageId,
-      status: "rejected",
+      status: "sent",
       replay: false,
       created: true,
-      errorCode: providerResult.responseClassification,
-      errorMessage: "Provider rejected the message.",
     };
-  }
-
-  // accepted=true — provider accepted the envelope. EmailMessage → sent.
-  // The EmailDelivery is already `provider_accepted` (or a webhook advanced it
-  // — deliveryTransition.changed tells us which).
-  if (!deliveryTransition.changed) {
-    // CAS lost — a webhook already advanced the delivery past `queued`.
-    // Log the canonical state. The EmailMessage can still be marked sent
-    // because the provider DID accept.
-    console.error("[messaging] safe_error_code: delivery_cas_lost_on_accept", {
-      deliveryId: delivery.id,
-      canonicalStatus: deliveryTransition.currentStatus,
+  } catch (pipelineErr) {
+    // Re-audit M1 — recovery net (see the opener comment above).
+    if (
+      pipelineErr instanceof MessagingValidationError ||
+      pipelineErr instanceof MessagingQuotaError ||
+      pipelineErr instanceof IdempotencyConflictError
+    ) {
+      throw pipelineErr; // deliberate outcome — it already finalized its own row
+    }
+    await recoverClaimedSend({
+      userId: req.userId,
+      row: messageRow,
+      stage: pipelineStage,
+      providerAccepted,
+      providerErrorCode:
+        pipelineStage === "post_send" && providerResult
+          ? providerResult.responseClassification
+          : null,
+      quotaConsumed,
+      deliveryId: acquiredDeliveryId,
     });
+    throw pipelineErr;
   }
-
-  // Phase 11 audit — TEST-ONLY fault injection (see test-fault.ts). Fires
-  // AFTER provider acceptance + EmailDelivery persistence, but BEFORE the
-  // EmailMessage→sent update. Proves idempotent replay does NOT re-call the
-  // provider. Structurally unreachable in production (NODE_ENV guard).
-  const fault = __getDeliverabilityTestFault();
-  if (fault === "post-provider-emailmessage-persist-fail") {
-    throw new Error("test fault: post-provider-emailmessage-persist-fail");
-  }
-
-  // Terminal transition CAS-guarded on status=pending. On the normal path the
-  // row was just created pending → the CAS always matches. On the bounded
-  // takeover path this protects against a zombie original worker finishing
-  // first: our CAS matches zero rows and we return the canonical state
-  // instead of double-counting a send.
-  const terminal = await db.emailMessage.updateMany({
-    where: { id: messageRow.id, status: "pending" },
-    data: {
-      status: "sent",
-      provider: providerResult.provider,
-      providerMessageId: providerResult.messageId,
-      sentAt: new Date(),
-    },
-  });
-  if (terminal.count === 0) {
-    // A zombie takeover loser — another worker already completed this row.
-    const fresh = await db.emailMessage.findUnique({
-      where: { id: messageRow.id },
-      select: { status: true },
-    });
-    return {
-      messageId: messageRow.messageId,
-      status: (fresh?.status ?? "sent") as SendResult["status"],
-      replay: true,
-      created: false,
-    };
-  }
-
-  // Contact timeline (best-effort telemetry).
-  await recordContactEvent(req.userId, toEmail, {
-    templateId: detail.id,
-    templateVersion: versionRow.version,
-    messageId: messageRow.messageId,
-  }).catch(() => {
-    // Acceptable per reliability protocol §4.1 (telemetry, not correctness).
-  });
-
-  return {
-    messageId: messageRow.messageId,
-    status: "sent",
-    replay: false,
-    created: true,
-  };
 }
-
 // ---- Helpers ---------------------------------------------------------------
 
 /**

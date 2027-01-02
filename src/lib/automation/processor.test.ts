@@ -923,6 +923,101 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
     expect(fresh!.status).toBe("completed");
   });
 
+  // ---- Re-audit M1: the 6c.1 pending short-circuit is STALENESS-GATED ----
+  // A pending welcome claim is only "owned by an in-flight attempt" while it
+  // is FRESH. A crash between the messaging claim and the provider call used
+  // to wedge the welcome forever: every retry saw `pending`, completed
+  // without a send, and the messaging layer's bounded stale-pending adoption
+  // was unreachable (quota unit leaked, welcome permanently lost).
+
+  it("re-audit M1: a FRESH pending welcome claim still completes the job WITHOUT a send (in-flight owner wins)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "m1-fresh-pending-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "m1-fresh@example.com";
+    const contactId = await subscribeContact(userA, email);
+    const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+    // The in-flight attempt's pending claim (fresh updatedAt).
+    await db.emailMessage.create({
+      data: {
+        userId: userA,
+        templateId: tmpl.id,
+        toEmail: email,
+        subject: "Hi!",
+        status: "pending",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: hashIdempotencyKey(`automation:welcome:contact:${contactId}`),
+      },
+    });
+
+    vi.mocked(sendTransactionalEmail).mockClear();
+    const payload = buildPayload({ email });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+    await processOtpVerifiedJob(queuedJob);
+
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed"); // in-flight owner wins
+    expect(vi.mocked(sendTransactionalEmail)).not.toHaveBeenCalled(); // no send
+    expect(
+      await db.emailMessage.count({
+        where: { userId: userA, idempotencyKeyHash: hashIdempotencyKey(`automation:welcome:contact:${contactId}`) },
+      }),
+    ).toBe(1); // no duplicate claim
+  });
+
+  it("re-audit M1: a STALE pending welcome claim falls through → the messaging layer recovers the send (no more lost welcome)", async () => {
+    const tmpl = await createCompatibleTemplate({
+      slug: "m1-stale-pending-" + randomUUID().slice(0, 8),
+    });
+    await upsertAutomationSetting(userA, { enabled: true, templateId: tmpl.id });
+
+    const email = "m1-stale@example.com";
+    const contactId = await subscribeContact(userA, email);
+    const { hashIdempotencyKey } = await import("@/lib/messaging/idempotency");
+    const { PENDING_TAKEOVER_MS } = await import("@/lib/messaging/service");
+    // A pending claim abandoned by a crashed worker (updatedAt beyond the
+    // takeover window).
+    await db.emailMessage.create({
+      data: {
+        userId: userA,
+        templateId: tmpl.id,
+        toEmail: email,
+        subject: "Hi!",
+        status: "pending",
+        attempts: 1,
+        source: "api_v1",
+        environment: "production",
+        idempotencyKeyHash: hashIdempotencyKey(`automation:welcome:contact:${contactId}`),
+        updatedAt: new Date(Date.now() - PENDING_TAKEOVER_MS - 60_000),
+      },
+    });
+
+    vi.mocked(sendTransactionalEmail).mockResolvedValue(sentResult("msg-m1-recovered"));
+    const payload = buildPayload({ email });
+    const { queuedJob, row } = await makeProcessingJob(payload);
+    await processOtpVerifiedJob(queuedJob);
+
+    // The processor handed the recovery to the messaging layer (same
+    // per-contact key, marketing class) instead of silently completing.
+    expect(vi.mocked(sendTransactionalEmail)).toHaveBeenCalledTimes(1);
+    const call = vi.mocked(sendTransactionalEmail).mock.calls[0][0];
+    expect(call.idempotencyKey).toBe(`automation:welcome:contact:${contactId}`);
+    expect(call.mailClass).toBe("marketing");
+    expect(call.to).toBe(email);
+
+    const fresh = await db.jobQueue.findUnique({ where: { id: row.id } });
+    expect(fresh!.status).toBe("completed");
+    expect(
+      await db.emailMessage.count({
+        where: { userId: userA, idempotencyKeyHash: hashIdempotencyKey(`automation:welcome:contact:${contactId}`) },
+      }),
+    ).toBe(1); // adoption recovers the SAME row — never a duplicate claim
+  });
+
   it("messaging failure (status=failed, errorCode=configuration_error) → job FAILED permanently", async () => {
     const tmpl = await createCompatibleTemplate({
       slug: "config-fail-" + randomUUID().slice(0, 8),
