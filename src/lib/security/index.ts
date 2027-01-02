@@ -680,9 +680,16 @@ export async function revokeUserApiKeys(userId: number, reason: string): Promise
  *  invalid (revoked), and REVOKES all API keys (deep-audit H3 — a locked
  *  account must lose programmatic access immediately, not just web sessions).
  *  Unlocking the account later does NOT restore old sessions — the version
- *  already changed. The user must log in again after unlock. */
-export async function adminLockAccount(email: string): Promise<void> {
-  await db.user.updateMany({
+ *  already changed. The user must log in again after unlock.
+ *
+ *  RE-AUDIT (admin lock CAS / false success): returns whether a row was
+ *  actually updated. The pre-fix version ignored the updateMany {count} and
+ *  the route reported "Account <email> locked." (and wrote an
+ *  account_locked_admin audit row) even for a NONEXISTENT email — a false
+ *  success. Callers MUST surface a 404 when `locked` is false.
+ */
+export async function adminLockAccount(email: string): Promise<{ locked: boolean }> {
+  const result = await db.user.updateMany({
     where: { email },
     data: {
       lockedReason: "admin",
@@ -692,6 +699,12 @@ export async function adminLockAccount(email: string): Promise<void> {
       sessionVersion: { increment: 1 },
     },
   });
+  if (result.count === 0) {
+    // Unknown email (or race with deletion): NOTHING was locked — no key
+    // revocation, and NO audit row (the pre-fix code logged a lock event for
+    // accounts that did not exist).
+    return { locked: false };
+  }
   // H3: revoke the account's API keys — a permanently locked account must
   // not keep API access until key expiry.
   const owner = await db.user.findUnique({ where: { email }, select: { id: true } });
@@ -699,20 +712,30 @@ export async function adminLockAccount(email: string): Promise<void> {
     await revokeUserApiKeys(owner.id, "admin_account_lock");
   }
   await logEvent("account_locked_admin", { email });
+  return { locked: true };
 }
 
 /** Admin: manually unlock an account.
  *  Clears the lock state but does NOT reset sessionVersion — old sessions stay
  *  revoked (the version was already bumped when the lock was applied). The user
- *  must log in again after unlock. */
-export async function adminUnlockAccount(email: string): Promise<void> {
-  await db.user.updateMany({
+ *  must log in again after unlock.
+ *
+ *  RE-AUDIT (admin lock CAS / false success): returns whether a row was
+ *  actually updated; the route distinguishes unknown email (404) from a
+ *  known-but-not-locked account.
+ */
+export async function adminUnlockAccount(email: string): Promise<{ unlocked: boolean }> {
+  const result = await db.user.updateMany({
     where: { email },
     // Only clear the lock fields — sessionVersion is monotonically increasing
     // and never reset to 0. Old JWTs remain invalid.
     data: { lockedReason: null, lockedUntil: null, lockedAt: null },
   });
+  if (result.count === 0) {
+    return { unlocked: false };
+  }
   await logEvent("account_unlocked_admin", { email });
+  return { unlocked: true };
 }
 
 // ---------------------------------------------------------------------------

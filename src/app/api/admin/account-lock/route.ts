@@ -45,11 +45,26 @@ export async function POST(req: Request) {
   }
   const [data, err] = await parseBody(req as any, schema);
   if (err) return err;
+  // RE-AUDIT (admin lock CAS / false success): the pre-fix route returned
+  // 200 "Account <email> locked." even for a NONEXISTENT email — the
+  // updateMany {count} was ignored. Now a 0-row update is probed for
+  // existence: unknown email → 404 (the same contract as GET), a known
+  // account that is not locked → truthful no-change response.
   if (data.action === "lock") {
-    await adminLockAccount(data.email);
-    return apiOk({ message: `Account ${data.email} locked.` });
+    const { locked } = await adminLockAccount(data.email);
+    if (!locked) {
+      const exists = await db.user.findUnique({ where: { email: data.email }, select: { id: true } });
+      if (!exists) return apiError(ERROR_CODES.NOT_FOUND, "User not found.", 404);
+      return apiOk({ message: `Account ${data.email} is already locked — nothing changed.`, changed: false });
+    }
+    return apiOk({ message: `Account ${data.email} locked.`, changed: true });
   } else {
-    await adminUnlockAccount(data.email);
-    return apiOk({ message: `Account ${data.email} unlocked.` });
+    const { unlocked } = await adminUnlockAccount(data.email);
+    if (!unlocked) {
+      const exists = await db.user.findUnique({ where: { email: data.email }, select: { id: true } });
+      if (!exists) return apiError(ERROR_CODES.NOT_FOUND, "User not found.", 404);
+      return apiOk({ message: `Account ${data.email} was not locked — nothing changed.`, changed: false });
+    }
+    return apiOk({ message: `Account ${data.email} unlocked.`, changed: true });
   }
 }
