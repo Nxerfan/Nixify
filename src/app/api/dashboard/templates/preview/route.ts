@@ -155,7 +155,16 @@ export async function POST(req: NextRequest) {
 
   return NextResponse.json({
     subject: rendered.subject,
-    html: rendered.html,
+    // Re-audit TP-B2 — the PREVIEW response carries the SAME post-substitution
+    // sanitize as the send path (messaging service step 6 / broadcast
+    // renderer step 3). The stored/inline HTML is sanitized on the way in,
+    // but a VARIABLE VALUE can inject a scheme AFTER substitution
+    // (href="{{u}}" with u="javascript:..."): the send path re-sanitizes the
+    // rendered HTML, the preview used to return it verbatim. The dashboard
+    // renders previews inside a sandboxed iframe, but the API contract must
+    // match the send path — no mail-class-relevant sink serves unsanitized
+    // output.
+    html: sanitizeTemplateHtml(rendered.html),
     text: rendered.text,
     variables,
   });

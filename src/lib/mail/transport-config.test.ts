@@ -195,6 +195,68 @@ describe("STRICT-RECHECK ITEM 23 — transport cache invalidation", () => {
   });
 });
 
+describe("Re-audit SMTP-C2 — CONFIG-VALUE rotation invalidates the caches", () => {
+  beforeEach(() => {
+    createTransportMock.mockClear();
+    for (const k of ENV_KEYS) ENV_BACKUP[k] = process.env[k];
+    for (const [k, v] of Object.entries(BASE_ENV)) process.env[k] = v;
+    delete process.env.MAIL_TRANSPORT;
+    delete process.env.EMAIL_PROVIDER;
+    vi.stubEnv("NODE_ENV", "development");
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    for (const k of ENV_KEYS) {
+      if (ENV_BACKUP[k] === undefined) delete process.env[k];
+      else process.env[k] = ENV_BACKUP[k] as string;
+    }
+    __resetMailTransportCacheForTests();
+    const { __resetProviderCacheForTests } = await import("@/lib/messaging/providers/factory");
+    __resetProviderCacheForTests();
+  });
+
+  it("rotating SMTP_PASS builds a NEW transport (the old cache served the stale credential until restart)", async () => {
+    const { createMailTransportForService } = await import("@/lib/mail/transport");
+    const before = createMailTransportForService("transactional");
+    const again = createMailTransportForService("transactional");
+    expect(again).toBe(before); // unchanged config → pooling preserved
+
+    process.env.SMTP_PASS = "rotated-pass-value"; // config VALUE changed
+    const after = createMailTransportForService("transactional");
+    expect(after).not.toBe(before); // NEW instance — no stale credential
+    expect(createTransportMock).toHaveBeenCalled(); // rebuilt via nodemailer
+  });
+
+  it("rotating the DKIM key builds a NEW transport (signing material is part of the fingerprint)", async () => {
+    const { createMailTransportForService } = await import("@/lib/mail/transport");
+    const { testDkimPrivateKeyPem } = await import("@/lib/messaging/providers/test-dkim-key");
+    const key1 = testDkimPrivateKeyPem();
+    process.env.DKIM_DOMAIN = "mail.test.example.com";
+    process.env.DKIM_SELECTOR = "test";
+    process.env.DKIM_PRIVATE_KEY = key1;
+    const before = createMailTransportForService("transactional");
+
+    // The helper memoizes one key per process — a VALID variant (extra
+    // trailing newline still parses) with a DIFFERENT fingerprint.
+    const key2 = testDkimPrivateKeyPem() + "\n";
+    process.env.DKIM_PRIVATE_KEY = key2;
+    const after = createMailTransportForService("transactional");
+    expect(after).not.toBe(before); // NEW instance — rotated signing key live
+  });
+
+  it("the provider factory also invalidates on config rotation (the provider froze the transport)", async () => {
+    const { getEmailProviderForService, __resetProviderCacheForTests } = await import("@/lib/messaging/providers/factory");
+    __resetProviderCacheForTests();
+    const before = getEmailProviderForService("transactional");
+    const again = getEmailProviderForService("transactional");
+    expect(again).toBe(before);
+
+    process.env.SMTP_PASS = "rotated-pass-value";
+    const after = getEmailProviderForService("transactional");
+    expect(after).not.toBe(before); // NEW provider wrapping a NEW transport
+  });
+});
+
 describe("STRICT-RECHECK ITEM 23 — provider cache invalidation (factory)", () => {
   beforeEach(() => {
     for (const k of [...ENV_KEYS, "EMAIL_PROVIDER"]) ENV_BACKUP[k] = process.env[k];

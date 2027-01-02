@@ -32,13 +32,16 @@
  *
  * Configuration is read at call time (not module load time) so tests can
  * set env vars after import without hitting stale cached values. Cached
- * provider INSTANCES are fine (SMTP pool reuse), but the provider NAME and
- * config are resolved per-call.
+ * provider INSTANCES are fine (SMTP pool reuse), and the cache key now
+ * includes the resolved CONFIG FINGERPRINT (re-audit SMTP-C2), so a config
+ * rotation builds a fresh provider/transport instead of serving stale
+ * credentials — the "resolved per-call" claim below is now actually true.
  */
 
 import { SmtpEmailProvider } from "./smtp";
 import type { EmailProvider } from "./provider";
 import type { EmailService } from "./service-types";
+import { smtpConfigFingerprint } from "@/lib/mail/transport";
 
 const ALLOWED_PROVIDERS = new Set(["smtp"]);
 
@@ -67,8 +70,13 @@ export function getEmailProviderForService(service: EmailService): EmailProvider
     );
   }
 
-  // Cache keyed by (service, selector) — see the cache invalidation note.
-  const cacheKey = `${service}|${providerName}`;
+  // Cache keyed by (service, selector, CONFIG FINGERPRINT) — re-audit
+  // SMTP-C2: the (service, selector) key caught only selector changes; the
+  // provider instance froze the SMTP config inside its transport, so a
+  // rotated SMTP_PASS / DKIM key had no effect until restart. The config
+  // fingerprint (see transport.ts) invalidates on ANY resolved-config
+  // change; unchanged config keeps instance reuse.
+  const cacheKey = `${service}|${providerName}|${smtpConfigFingerprint(service)}`;
   const cached = providerCache.get(cacheKey);
   if (cached) return cached;
 

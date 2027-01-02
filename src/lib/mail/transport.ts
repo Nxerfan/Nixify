@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { createHash } from "crypto";
 import type { Transporter, SendMailOptions } from "nodemailer";
 import type { SmtpAccountConfig, EmailService } from "@/lib/messaging/providers/service-types";
 import { loadSmtpConfig, assertSmtpConfig } from "@/lib/messaging/providers/service-types";
@@ -256,6 +257,28 @@ const transportCache = new Map<string, MailTransport>();
 const VALID_MAIL_TRANSPORTS = new Set(["smtp", "gmail", "console"]);
 
 /**
+ * Re-audit SMTP-C2 — a short hash of the RESOLVED service SMTP config's
+ * material fields (credentials included, but ONLY as hash input — the
+ * fingerprint is never logged or persisted). Exported for the provider
+ * factory so both caches invalidate on config change.
+ */
+export function smtpConfigFingerprint(service: EmailService): string {
+  const config = loadSmtpConfig(service);
+  const material = [
+    config.host,
+    String(config.port),
+    config.user,
+    config.pass,
+    config.from,
+    config.replyTo ?? "",
+    config.dkim?.domainName ?? "",
+    config.dkim?.keySelector ?? "",
+    config.dkim?.privateKey ?? "",
+  ].join("\u0000");
+  return createHash("sha256").update(material).digest("hex").slice(0, 16);
+}
+
+/**
  * Returns the application mail transport for a specific email service.
  *
  * The cache is keyed by EmailService so future service-specific configuration
@@ -273,8 +296,22 @@ export function createMailTransportForService(service: EmailService): MailTransp
       `Unknown MAIL_TRANSPORT='${choice}'. Supported: smtp, gmail, console.`,
     );
   }
-  // Cache keyed by (service, selector) — see the cache invalidation note.
-  const cacheKey = `${service}|${choice}`;
+  // Re-audit SMTP-C2 — the cache key includes a CONFIG FINGERPRINT. The
+  // (service, selector) key caught only SELECTOR changes; the resolved
+  // SMTP config (host/port/user/pass/from/replyTo/DKIM material) was frozen
+  // inside the cached instance for the life of the process — a rotated
+  // SMTP_PASS or DKIM key had NO effect until restart, while assertMailConfig()
+  // (re-read per OTP issue) validated the NEW env: "valid" config, sends
+  // authenticating with the OLD password (EAUTH on every send). The
+  // fingerprint (hashed, never logged) makes any config-value change build
+  // and cache a fresh transport; unchanged config keeps pooling. This also
+  // makes the (previously aspirational) "resolved per-call" factory doc
+  // TRUE. Fail-closed for free: an invalid config now throws on every call
+  // instead of silently reusing a stale transport.
+  const cacheKey =
+    choice === "console"
+      ? `${service}|${choice}`
+      : `${service}|${choice}|${smtpConfigFingerprint(service)}`;
   const cached = transportCache.get(cacheKey);
   if (cached) return cached;
 
