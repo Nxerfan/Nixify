@@ -576,6 +576,62 @@ describe("provider-events auth — dedicated secret + HMAC + replay window (stri
     expect(badSig.ok).toBe(false);
   });
 
+  // RE-AUDIT (trusted-IP parity): provider-events previously extracted the IP
+  // inline — leftmost XFF + unconditional x-real-ip — so the auth-fail
+  // rate-limit bucket was keyed on a fully client-controlled value while the
+  // rest of the platform used the canonical trusted-proxy-aware extractor.
+  // With no trusted proxy (depth 0), a SPOOFED x-real-ip must NOT give the
+  // attacker a per-spoofed-value bucket: every request shares the canonical
+  // "unknown" bucket.
+  it("auth-fail rate-limit bucket uses the CANONICAL trusted IP, not spoofed forwarding headers", async () => {
+    process.env.TRUSTED_PROXY_DEPTH = "0";
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const body = "{}";
+      const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+      await verifyProviderEventAuth(
+        makeReq({
+          "X-Provider-Timestamp": String(ts),
+          "X-Provider-Signature": "v1=deadbeef",
+          "X-Real-IP": "6.6.6.6",
+          "X-Forwarded-For": "7.7.7.7, 8.8.8.8",
+        }),
+        body,
+      );
+      expect(bucketFindUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ key: "provider_auth_fail:unknown" }) }),
+      );
+    } finally {
+      delete process.env.TRUSTED_PROXY_DEPTH;
+    }
+  });
+
+  it("with a trusted proxy configured, the depth-th XFF entry (not the leftmost) keys the bucket", async () => {
+    process.env.TRUSTED_PROXY_DEPTH = "2";
+    try {
+      const ts = Math.floor(Date.now() / 1000);
+      const body = "{}";
+      const { verifyProviderEventAuth } = await import("@/lib/security/provider-events-auth");
+      await verifyProviderEventAuth(
+        makeReq({
+          "X-Provider-Timestamp": String(ts),
+          "X-Provider-Signature": "v1=deadbeef",
+          // client → p1 → p2 → app: 3 entries, depth 2 → the client observed by
+          // the outermost trusted proxy is the 2nd from the RIGHT (2.2.2.2) —
+          // neither the client-controlled leftmost (1.1.1.1) nor the adjacent
+          // proxy's own appended entry (3.3.3.3).
+          "X-Forwarded-For": "1.1.1.1, 2.2.2.2, 3.3.3.3",
+        }),
+        body,
+      );
+      expect(bucketFindUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ key: "provider_auth_fail:2.2.2.2" }) }),
+      );
+    } finally {
+      delete process.env.TRUSTED_PROXY_DEPTH;
+    }
+  });
+
   it("production + missing PROVIDER_EVENTS_SECRET → 500 (NEVER a CRON_SECRET fallback)", async () => {
     delete process.env.PROVIDER_EVENTS_SECRET;
     process.env.CRON_SECRET = "cron-secret-that-must-not-authorize-this-route-0123456789";

@@ -352,6 +352,12 @@ model AdminUser {
   passwordHash       String
   tokenVersion       Int         @default(0)
   createdAt          DateTime    @default(now())
+  // RE-AUDIT round 2 (admin idle timeout): the idle clock for privileged
+  // admin sessions. Set at login, refreshed (throttled) by getAdmin(); a
+  // session idle past ADMIN_IDLE_TIMEOUT_MS is rejected even though its JWT
+  // (8h absolute TTL) is still unexpired. NULL = set on the next login or
+  // first admin request after this migration.
+  lastActiveAt       DateTime?
   // Phase 10: broadcasts reviewed by this admin. Single-column nullable FK on
   // Broadcast.reviewedByAdminId with ON DELETE SET NULL — admin row deletion
   // preserves broadcast audit history.

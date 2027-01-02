@@ -39,6 +39,11 @@ const userRow = vi.hoisted(() => ({
 
 const updateManyCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 
+// RE-AUDIT round 2 (no-sid sunset): the session minted below MUST carry a sid
+// backed by a live UserSession row — sid-less tokens are rejected by
+// verifySession (sunset), so the pre-sid mock shape can no longer authenticate.
+const SID = vi.hoisted(() => "test-sid-plan-expiry-0123456789");
+
 vi.mock("@/lib/db", () => ({
   db: {
     user: {
@@ -50,6 +55,17 @@ vi.mock("@/lib/db", () => ({
         updateManyCalls.push(args);
         return { count: 1 };
       }),
+    },
+    userSession: {
+      // RE-AUDIT round 2: the sid row is authoritative for every session.
+      findUnique: vi.fn(async () => ({
+        sid: SID,
+        userId: 42,
+        revokedAt: null,
+        lastSeenAt: new Date(), // fresh — idle window open
+      })),
+      update: vi.fn(async () => ({ id: 1 })),
+      updateMany: vi.fn(async () => ({ count: 0 })),
     },
   },
 }));
@@ -119,11 +135,14 @@ describe("getAuthenticatedUser — session sees the effective plan", () => {
     process.env.JWT_SECRET = JWT_SECRET;
     vi.stubEnv("NODE_ENV", "test");
     // Inject a valid session cookie value for user 42 (version 0).
+    // RE-AUDIT round 2: the token carries a sid AND a live UserSession row
+    // exists in the mock — sid-less tokens are sunset (rejected).
     const token = await signSession({
       sub: "42",
       email: userRow.email,
       emailVerified: true,
       sessionVersion: 0,
+      sid: SID,
     });
     const { cookies } = await import("next/headers");
     (cookies as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({

@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import { db } from "@/lib/db";
+import { API_KEY_MAX_TENURE_DAYS } from "@/lib/dx/api-keys";
 import { isProductionLikeRuntime } from "@/lib/dx/runtime";
 
 /**
@@ -62,6 +63,10 @@ export async function seedDevApiKey(): Promise<void> {
       environment: "development",
       scopes: "full",
       createdBy: "instrumentation",
+      // RE-AUDIT round 2 (mandatory max expiry): even the well-known dev key
+      // gets the bounded tenure — no creation path mints a never-expiring key
+      // (it is re-seeded on the next startup after expiry in dev runtimes).
+      expiresAt: new Date(Date.now() + API_KEY_MAX_TENURE_DAYS * 24 * 60 * 60 * 1000),
     },
   });
   console.log("[instrumentation] Seeded dev API key: " + WELL_KNOWN_DEV_KEY);

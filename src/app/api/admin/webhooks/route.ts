@@ -26,6 +26,13 @@ export const dynamic = "force-dynamic";
  * handler).
  */
 
+// RE-AUDIT (bounded listing): the endpoint findMany was UNCAPPED (only the
+// nested deliveries were capped at 20). Cap the parent rows at 200 — the
+// repo's inline admin-list cap (admin/ip-blocks, themes/list) — bounding the
+// worst case at 200 endpoints × 20 deliveries. Delivery counts per endpoint
+// stay truthful (take: 20 is a recent-history window, already documented).
+const WEBHOOK_ENDPOINTS_CAP = 200;
+
 /** GET /api/admin/webhooks — list endpoints visible to the caller + 20 most-recent deliveries. */
 export async function GET() {
   const auth = await resolveThemesViewer();
@@ -38,6 +45,7 @@ export async function GET() {
   const endpoints = await db.webhookEndpoint.findMany({
     where,
     orderBy: { createdAt: "desc" },
+    take: WEBHOOK_ENDPOINTS_CAP,
     include: {
       deliveries: {
         orderBy: { createdAt: "desc" },

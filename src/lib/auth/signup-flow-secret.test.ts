@@ -41,6 +41,21 @@ describe("signup-flow token secret — fail-closed", () => {
     expect(() => signFlowToken("req-123")).toThrow();
   });
 
+  // RE-AUDIT round 2 (32-char floor): the flow cookie binds credentials for
+  // account claiming — a higher-value target than a session — so the floor is
+  // 32 chars, NOT the 16-char session gate. A secret that passes the session
+  // gate (17 chars) must still fail closed here; 32 chars exactly is accepted.
+  it("signFlowToken THROWS on a 17-char secret (passes the 16-char session gate, fails the 32-char signup floor)", () => {
+    process.env.JWT_SECRET = "a".repeat(17);
+    expect(() => signFlowToken("req-123")).toThrow(/min 32/);
+  });
+
+  it("signFlowToken ACCEPTS an exactly-32-char secret (boundary)", () => {
+    process.env.JWT_SECRET = "b".repeat(32);
+    const token = signFlowToken("req-123");
+    expect(verifyFlowToken(token)).toBe("req-123");
+  });
+
   it("verifyFlowToken returns null for an EMPTY-KEY forgery when the secret is unset", () => {
     // The exact attacker computation under the pre-fix `?? ""` fallback:
     // an empty-key HMAC over the requestId — publicly computable. The fixed

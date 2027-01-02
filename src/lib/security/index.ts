@@ -650,11 +650,41 @@ export async function checkAccountLock(email: string): Promise<{ locked: boolean
     // Auto-unlock: clear the lock fields. This does NOT reset sessionVersion —
     // old sessions stay revoked (the version was already bumped when the lock
     // was applied). The user must log in again after unlock.
-    await db.user.update({
-      where: { email },
+    //
+    // RE-AUDIT (auto-unlock CAS): the pre-fix update was unconditional on the
+    // row (`where: { email }`) — it could CLOBBER a lock an admin had just
+    // applied between our read and this write (TOCTOU): the expired-brute-force
+    // clear raced the admin's permanent lock and the admin lock silently lost.
+    // The clear is now a CAS on the OBSERVED lock state (lockedUntil +
+    // lockedReason): it only lands while the row still holds exactly the
+    // expired lock we read. A lost CAS means the state changed under us —
+    // re-read and report the fresh state truthfully instead of pretending the
+    // account is unlocked.
+    const cleared = await db.user.updateMany({
+      where: {
+        email,
+        lockedUntil: user.lockedUntil,
+        lockedReason: user.lockedReason,
+      },
       data: { lockedUntil: null, lockedReason: null, lockedAt: null },
-      select: { id: true },
     });
+    if (cleared.count === 0) {
+      // CAS lost — the lock state changed concurrently (e.g. an admin re-lock
+      // or another request's auto-unlock). Re-read ONCE and answer from the
+      // CURRENT row; never fabricate "unlocked".
+      const fresh = await db.user.findUnique({
+        where: { email },
+        select: { lockedUntil: true, lockedReason: true },
+      });
+      if (!fresh || !fresh.lockedReason) return { locked: false };
+      if (!fresh.lockedUntil) return { locked: true, reason: fresh.lockedReason };
+      if (fresh.lockedUntil.getTime() <= Date.now()) {
+        // Still an expired lock (same or replaced) — leave the clearing to the
+        // next check; reporting "locked (expired)" is truthful and safe.
+        return { locked: true, until: fresh.lockedUntil, reason: fresh.lockedReason };
+      }
+      return { locked: true, until: fresh.lockedUntil, reason: fresh.lockedReason };
+    }
     return { locked: false };
   }
   return { locked: true, until: user.lockedUntil, reason: user.lockedReason };
@@ -687,10 +717,29 @@ export async function revokeUserApiKeys(userId: number, reason: string): Promise
  *  the route reported "Account <email> locked." (and wrote an
  *  account_locked_admin audit row) even for a NONEXISTENT email — a false
  *  success. Callers MUST surface a 404 when `locked` is false.
+ *
+ *  RE-AUDIT round 2 (state-predicate CAS): the WHERE was `{ email }` only, so
+ *  re-locking an ALREADY admin-locked account matched the row again — a
+ *  redundant sessionVersion bump (every live session revoked again for
+ *  nothing), a duplicate audit row, and a truthful-looking `locked:true` for
+ *  a no-op. The predicate now matches ONLY accounts that are not already
+ *  admin-locked, with the same positive-inclusion shape PR #73 used for the
+ *  brute-force lock (SQL `<>` excludes NULL, so the plain-NULL state MUST be
+ *  its own arm — `{ lockedReason: null }`):
+ *    - arm 1 `{ lockedReason: null }`   → unlocked accounts (incl. NULL/NULL);
+ *    - arm 2 `{ lockedReason: { not: "admin" } }` → non-NULL non-admin locks
+ *      (e.g. an expired brute-force lock) may be escalated to a permanent
+ *      admin lock.
+ *  An already-admin-locked account matches NEITHER arm → {count: 0} → the
+ *  caller reports `changed:false` with NO sessionVersion bump, NO key
+ *  re-revocation, and NO audit row.
  */
 export async function adminLockAccount(email: string): Promise<{ locked: boolean }> {
   const result = await db.user.updateMany({
-    where: { email },
+    where: {
+      email,
+      OR: [{ lockedReason: null }, { lockedReason: { not: "admin" } }],
+    },
     data: {
       lockedReason: "admin",
       lockedUntil: null, // null = permanent until manual unlock
@@ -723,10 +772,23 @@ export async function adminLockAccount(email: string): Promise<{ locked: boolean
  *  RE-AUDIT (admin lock CAS / false success): returns whether a row was
  *  actually updated; the route distinguishes unknown email (404) from a
  *  known-but-not-locked account.
+ *
+ *  RE-AUDIT round 2 (state-predicate CAS): the WHERE was `{ email }` only, so
+ *  unlocking an ALREADY-UNLOCKED account still matched the row — a no-op
+ *  write reported as `unlocked:true` (the pre-fix security.test.ts even
+ *  pinned that wrong behavior; corrected in-file there). The predicate now
+ *  matches ONLY accounts that are actually locked: an explicit IS NOT NULL
+ *  on either lock field (`{ not: null }` is NULL-SAFE in Prisma, unlike the
+ *  `not: <value>` form which excludes NULL rows). Already-unlocked accounts
+ *  match NEITHER arm → {count: 0} → truthful `unlocked:false`, no phantom
+ *  audit row.
  */
 export async function adminUnlockAccount(email: string): Promise<{ unlocked: boolean }> {
   const result = await db.user.updateMany({
-    where: { email },
+    where: {
+      email,
+      OR: [{ lockedReason: { not: null } }, { lockedUntil: { not: null } }],
+    },
     // Only clear the lock fields — sessionVersion is monotonically increasing
     // and never reset to 0. Old JWTs remain invalid.
     data: { lockedReason: null, lockedUntil: null, lockedAt: null },
@@ -844,8 +906,18 @@ export function getClientIp(req: Request): string {
     // connecting client — the right-most entry. D=2: client→p1→p2→app gives
     // [client, p1] and the client is 2nd from the right.) Everything to the
     // LEFT of it is the client-controlled prefix.
-    const idx = entries.length - depth;
-    return idx >= 0 ? entries[idx] : entries[0];
+    //
+    // RE-AUDIT (short chain never leftmost): the pre-fix fallback took
+    // `entries[0]` when the chain was SHORTER than the configured depth — but
+    // entries[0] is the LEFTMOST, i.e. the one entry that is ALWAYS
+    // client-controlled when it exists at all. A client behind D=2 proxies
+    // could send `X-Forwarded-For: 1.2.3.4` with one entry and get its spoofed
+    // value selected as the "client" for rate limits / lockouts. A chain
+    // shorter than the trusted depth means the request did NOT traverse the
+    // full trusted path — no entry can be attributed to the client, so the
+    // honest answer is "unknown" (shared, visible, rate-limited bucket).
+    if (entries.length < depth) return "unknown";
+    return entries[entries.length - depth];
   }
   return "unknown";
 }

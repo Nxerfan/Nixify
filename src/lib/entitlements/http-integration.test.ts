@@ -33,14 +33,28 @@ import { SignJWT } from "jose";
 
 const BASE = process.env.ENTITLEMENTS_HTTP_BASE ?? "http://localhost:3000";
 
-/** Sign a USER session JWT exactly as src/lib/auth/jwt.ts issues them. */
+/**
+ * Sign a USER session JWT exactly as src/lib/auth/jwt.ts issues them AND
+ * persist the matching UserSession row.
+ *
+ * RE-AUDIT round 2 (no-sid sunset): verifySession rejects sid-less JWTs (they
+ * cannot be individually revoked and shared one idle clock), so the hand-minted
+ * legacy-style token can no longer authenticate. A real session is a sid
+ * claim + a live UserSession registry row — the helper now creates both (the
+ * user row deletion in afterAll cascades the session rows).
+ */
 async function signUserSession(userId: number, email: string, sessionVersion = 0): Promise<string> {
+  const { db } = await import("@/lib/db");
+  const { randomUUID } = await import("crypto");
+  const sid = randomUUID();
   const secret = new TextEncoder().encode(process.env.JWT_SECRET ?? "test");
-  return new SignJWT({ sub: userId.toString(), email, emailVerified: true, sessionVersion })
+  const token = await new SignJWT({ sub: userId.toString(), email, emailVerified: true, sessionVersion, sid })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime("1h")
     .sign(secret);
+  await db.userSession.create({ data: { userId, sid } });
+  return token;
 }
 
 function sessionCookie(token: string): string {
@@ -115,6 +129,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ appName: "Test", primaryColor: "#059669" }),
     });
@@ -131,6 +147,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: proCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ appName: "Test Pro", primaryColor: "#059669" }),
     });
@@ -151,6 +169,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ templateId: "minimal", language: "fa" }),
     });
@@ -165,6 +185,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ templateId: "minimal" }),
     });
@@ -181,6 +203,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({
         name: "H18 free branding attempt",
@@ -202,6 +226,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ id: freeThemeId, purpose: "signup" }),
     });

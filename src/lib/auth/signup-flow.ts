@@ -39,7 +39,7 @@ import { createHmac, timingSafeEqual, randomBytes } from "crypto";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/password";
 import { isLocalDevelopmentRuntime } from "@/lib/dx/runtime";
-import { assertUsableSecret } from "@/lib/security/secret-strength";
+import { assertUsableSecret, SIGNUP_SECRET_MIN_LENGTH } from "@/lib/security/secret-strength";
 
 /** httpOnly, SameSite=Lax cookie binding the verify request to the browser
  *  that submitted the signup credentials. Short-lived (matches the OTP TTL). */
@@ -58,9 +58,15 @@ export const SIGNUP_FLOW_GC_MS = 24 * 60 * 60 * 1000;
  * `assertUsableSecret` gate now THROWS on a missing/empty/placeholder/short
  * secret — the flow API fails closed (the signup route 500s rather than
  * issuing forgeable cookies). Mirrors getSecret() in src/lib/auth/jwt.ts.
+ *
+ * RE-AUDIT round 2 (32-char floor): the flow cookie binds CREDENTIALS for
+ * account claiming — a strictly higher-value target than an ordinary session
+ * — so the floor here is SIGNUP_SECRET_MIN_LENGTH (32), not the 16-char
+ * session floor. A 17-char JWT_SECRET that passes the session gate now fails
+ * closed for the signup flow.
  */
 function flowSecret(): string {
-  return assertUsableSecret("JWT_SECRET", process.env.JWT_SECRET);
+  return assertUsableSecret("JWT_SECRET", process.env.JWT_SECRET, SIGNUP_SECRET_MIN_LENGTH);
 }
 
 /** Sign a requestId into an opaque, unforgeable cookie value. */

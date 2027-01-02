@@ -46,7 +46,14 @@ export async function POST(req: Request) {
           // "if an account exists" shape (the complaint blocks delivery
           // either way; the user cannot be told apart from a nonexistent
           // account for enumeration safety).
-          return apiOk({ message: "If an account exists, a reset code has been sent." }, 200);
+          // RE-AUDIT round 2 (uniform message): this branch previously used a
+          // slightly DIFFERENT string ("...a reset code has been sent.") than
+          // the default path ("...for that email, a reset code has been
+          // sent.") — a byte-level oracle distinguishing a complained address
+          // from a clean one. The canonical default message is used here too.
+          return apiOk({
+            message: "If an account exists for that email, a reset code has been sent.",
+          }, 200);
         }
         // Rate limit / lockout / SMTP config: still return 200 to avoid leaking
         // state, but log a BOUNDED safe diagnostic. Internal branching may inspect

@@ -48,6 +48,37 @@ export async function POST(req: Request) {
     return apiError(ERROR_CODES.VALIDATION_FAILED, "Unknown template.", 400);
   }
 
+  // ---- RE-AUDIT L3: ownership resolves BEFORE any entitlement gate ----
+  // The UPDATE path previously ran the EMAIL_CONTENT/BRANDING_VISUAL gates
+  // FIRST and only probed ownership afterwards, so a foreign/nonexistent
+  // theme id returned a gate-first 403 ("Custom branding is not available on
+  // your plan") instead of the uniform ownership-404 the API guarantees —
+  // and the gate's existence leaked before ownership was proven. Ordering
+  // ONLY: the gate logic below is unchanged, and legitimately-owned
+  // non-entitled users still get the exact same gate 403s after the probe.
+  let existing: { userId: number | null; config: string } | null = null;
+  if (data.id) {
+    existing = await db.emailTheme.findUnique({ where: { id: data.id } });
+    if (!existing) {
+      return apiError(ERROR_CODES.NOT_FOUND, "Theme not found.", 404);
+    }
+    if (!auth.canModify(existing.userId)) {
+      return apiError(ERROR_CODES.FORBIDDEN, "You do not own this theme.", 403);
+    }
+  }
+
+  // ---- Fetch existing config (for update path) ----
+  // Reuses the ownership row fetched above (same value the old separate
+  // `select: { config: true }` read returned — one query instead of two).
+  let existingConfig: Record<string, unknown> | null = null;
+  if (existing) {
+    try {
+      existingConfig = JSON.parse(existing.config);
+    } catch {
+      existingConfig = null;
+    }
+  }
+
   // Entitlement: separate checks for text content vs. visual branding.
   // All plans can edit text content (title, subtitle, etc.);
   // Visual branding (colors, logo, company name) is PRO+ only.
@@ -77,22 +108,6 @@ export async function POST(req: Request) {
       if (!oldConfig) return true; // create path: any non-empty copy counts
       return v !== oldContent[field];
     });
-  }
-
-  // ---- Fetch existing config (for update path) ----
-  let existingConfig: Record<string, unknown> | null = null;
-  if (data.id) {
-    const existing = await db.emailTheme.findUnique({
-      where: { id: data.id },
-      select: { config: true },
-    });
-    if (existing) {
-      try {
-        existingConfig = JSON.parse(existing.config);
-      } catch {
-        existingConfig = null;
-      }
-    }
   }
 
   // ---- Check content access (if user changed text content) ----
@@ -127,15 +142,9 @@ export async function POST(req: Request) {
     }
   }
 
-  // UPDATE path — enforce ownership.
+  // UPDATE path — ownership already enforced above (L3 ordering: the probe
+  // and its 404/403 precede the gates; see the block after template parsing).
   if (data.id) {
-    const existing = await db.emailTheme.findUnique({ where: { id: data.id } });
-    if (!existing) {
-      return apiError(ERROR_CODES.NOT_FOUND, "Theme not found.", 404);
-    }
-    if (!auth.canModify(existing.userId)) {
-      return apiError(ERROR_CODES.FORBIDDEN, "You do not own this theme.", 403);
-    }
     const updated = await db.emailTheme.update({
       where: { id: data.id },
       data: {

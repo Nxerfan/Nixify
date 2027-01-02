@@ -121,9 +121,21 @@ describe("getClientIp — trusted-proxy-aware extraction (M-Auth-4)", () => {
     expect(a).toBe("203.0.113.9");
   });
 
-  it("a chain shorter than the declared depth falls back to the left-most valid entry", () => {
+  // RE-AUDIT ROUND-2 CORRECTION (the old assertion cemented the spoof as
+  // intended behavior): a chain SHORTER than the declared depth used to fall
+  // back to the left-most entry — the one entry that is ALWAYS
+  // client-controlled. A client could send a single forged XFF entry behind a
+  // depth-3 deployment and have the spoof selected as the rate-limit/lockout
+  // identity. A short chain means the request never traversed the full
+  // trusted path, so no entry can be attributed: the honest answer is
+  // "unknown" (shared, visible, rate-limited bucket).
+  it("a chain shorter than the declared depth yields 'unknown' — never the client-controlled left-most entry", () => {
     process.env.TRUSTED_PROXY_DEPTH = "3";
     const ip = getClientIp(reqWith({ "x-forwarded-for": "203.0.113.42" }));
-    expect(ip).toBe("203.0.113.42");
+    expect(ip).toBe("unknown");
+    // Exactly-depth chains still resolve to the depth-th entry from the right.
+    process.env.TRUSTED_PROXY_DEPTH = "3";
+    const full = getClientIp(reqWith({ "x-forwarded-for": "203.0.113.42, 10.0.0.1, 10.0.0.2" }));
+    expect(full).toBe("203.0.113.42");
   });
 });

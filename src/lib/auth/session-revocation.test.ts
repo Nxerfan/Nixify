@@ -152,18 +152,23 @@ describe("sessionVersion semantics (source inspection of real files)", () => {
   it("ordinary logout revokes the session server-side (RE-AUDIT: per-session contract)", () => {
     // CORRECTION HISTORY: deep-audit L12 pinned "logout bumps sessionVersion"
     // (a stolen cookie died, but SO DID EVERY OTHER DEVICE). The re-audit
-    // contract is per-session: a sid-bearing token (all new logins — backed
-    // by a UserSession registry row) revokes EXACTLY its own session row;
-    // other devices stay logged in. The generational bump survives ONLY for
-    // legacy sid-less tokens, which have no registry row to revoke.
+    // contract is per-session: a sid-bearing token (all logins — backed by a
+    // UserSession registry row) revokes EXACTLY its own session row; other
+    // devices stay logged in.
+    // RE-AUDIT ROUND 2 (no-sid sunset): the legacy branch (no-sid JWT →
+    // generational bump) is GONE — verifySession rejects sid-less tokens
+    // outright, so they can never reach this route authenticated. The old
+    // assertion demanded a legacy branch; it is replaced by pinning that the
+    // ONLY revocation is the registry row (no hidden generational bump).
     const src = read("src/app/api/auth/logout/route.ts");
     // The per-session path must revoke by sid…
     expect(src).toMatch(/revokeSessionBySid\(userId, session\.sid\)/);
-    // …and the generational bump must exist ONLY inside the legacy branch.
-    const legacyBranch = src.split("} else {")[1]?.split("await clearSessionCookie")[0] ?? "";
-    expect(legacyBranch).toContain("sessionVersion: { increment: 1 }");
-    const matches = src.match(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/g);
-    expect(matches?.length).toBe(1);
+    // …and NO generational bump may exist anywhere in the route (the sunset
+    // removed the legacy branch — a bump here would log out every device for
+    // a session that can no longer exist).
+    expect(src).not.toMatch(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/);
+    // And the sid guard must gate the revocation call.
+    expect(src).toMatch(/session\.sid\)\s*\{/);
   });
 
   it("RE-AUDIT: logout-all revokes the registry rows alongside the generational bump", () => {

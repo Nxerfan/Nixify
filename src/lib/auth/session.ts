@@ -190,14 +190,18 @@ export async function getAuthenticatedUser() {
   }
 
   // 4. SESSION IDLE TIMEOUT (deep-audit L12; RE-AUDIT: per session).
-  //    - sid-bearing sessions (all new logins): the idle clock is the
-  //      session's OWN lastSeenAt — one active device no longer refreshes
-  //      every other device's window, and logout revokes exactly this row.
-  //      A missing/revoked/stale row rejects the session.
-  //    - Legacy JWTs (no sid claim): the pre-re-audit global semantics —
-  //      User.lastActiveAt with NULL treated as active until first write.
+  //    RE-AUDIT round 2 (legacy no-sid SUNSET): the pre-fix `else` branch kept
+  //    accepting JWTs WITHOUT a sid claim forever (global User.lastActiveAt
+  //    semantics). That branch was the remaining per-session hole: sid-less
+  //    tokens cannot be individually revoked by the session row (only the
+  //    blunt generation-wide sessionVersion), their idle clock was shared
+  //    across every device, and logout/logout-all could not target them. All
+  //    sid-bearing sessions have existed since the per-session migration; any
+  //    remaining no-sid JWTs predate it and are now SUNSET — they are rejected
+  //    and the holder must log in again. The sid row is authoritative.
   const now = Date.now();
-  if (session.sid) {
+  if (!session.sid) return null;
+  {
     const row = await db.userSession.findUnique({ where: { sid: session.sid } });
     if (!row || row.userId !== user.id || row.revokedAt) return null;
     if (now - row.lastSeenAt.getTime() > SESSION_IDLE_TIMEOUT_MS) {
@@ -213,26 +217,11 @@ export async function getAuthenticatedUser() {
       db.userSession
         .update({ where: { sid: session.sid }, data: { lastSeenAt: new Date() }, select: { id: true } })
         .catch(() => {});
-      // Keep the user-level marker fresh as well (legacy tokens and any
-      // consumers of lastActiveAt still read it).
+      // Keep the user-level marker fresh (analytics/audit consumers).
       db.user
         .update({ where: { id: user.id }, data: { lastActiveAt: new Date() }, select: { id: true } })
         .catch(() => {});
     }
-  } else if (
-    user.lastActiveAt &&
-    now - user.lastActiveAt.getTime() > SESSION_IDLE_TIMEOUT_MS
-  ) {
-    return null;
-  } else if (!user.lastActiveAt || now - user.lastActiveAt.getTime() > LAST_ACTIVE_WRITE_INTERVAL_MS) {
-    // Throttled best-effort refresh (at most one write per minute per user).
-    db.user
-      .update({
-        where: { id: user.id },
-        data: { lastActiveAt: new Date() },
-        select: { id: true },
-      })
-      .catch(() => {});
   }
 
   return user;
