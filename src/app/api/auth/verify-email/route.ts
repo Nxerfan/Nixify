@@ -128,27 +128,36 @@ export async function POST(req: Request) {
     // not a stale lookup. This is the issuance contract: the JWT's
     // sessionVersion must equal the DB value at the moment of issuance.
     // Flow credentials (when resolved) are applied in the SAME atomic update.
-    const updated = await db.user.update({
-      where: { id: user.id },
-      data: {
-        emailVerified: true,
-        ...(flow
-          ? {
-              passwordHash: flow.passwordHash,
-              ...(flow.fullName !== null ? { fullName: flow.fullName } : {}),
-            }
-          : {}),
-      },
-      select: { id: true, email: true, sessionVersion: true },
+    // Re-audit B8-obs — the credential APPLY and the flow CONSUME are ONE
+    // transaction. Previously the apply committed first and the consume ran
+    // separately: a crash (or transient failure) between the two left the
+    // flow record consumable while the credentials were already applied — a
+    // replay re-applied the same credentials (idempotent, but the one-time
+    // apply contract was broken for the crash window). Both writes now
+    // commit atomically; the interactive $transaction maps to a single DB
+    // transaction like the surrounding consent machinery.
+    let updated;
+    const consumedId = flow ? verifyFlowToken(flowCookie) : null;
+    await db.$transaction(async (tx) => {
+      updated = await tx.user.update({
+        where: { id: user.id },
+        data: {
+          emailVerified: true,
+          ...(flow
+            ? {
+                passwordHash: flow.passwordHash,
+                ...(flow.fullName !== null ? { fullName: flow.fullName } : {}),
+              }
+            : {}),
+        },
+        select: { id: true, email: true, sessionVersion: true },
+      });
+      // One-time apply: mark the consumed flow record IN THE SAME TRANSACTION
+      // so it can never be re-applied (e.g. by a later verification replay).
+      if (flow && consumedId) {
+        await consumeSignupFlow(consumedId, tx);
+      }
     });
-
-    // One-time apply: mark the consumed flow record so it can never be
-    // re-applied (e.g. by a later verification replay).
-    let verifyRes: ReturnType<typeof apiOk>;
-    if (flow) {
-      const consumedId = verifyFlowToken(flowCookie);
-      if (consumedId) await consumeSignupFlow(consumedId);
-    }
 
     // RE-AUDIT: per-session sid + UserSession row (per-session logout/idle).
     await setSessionCookie(
@@ -161,7 +170,7 @@ export async function POST(req: Request) {
       { ip, userAgent: (req as any).headers?.get?.("user-agent") ?? null },
     );
 
-    verifyRes = apiOk({ message: "Email verified. Welcome!" });
+    const verifyRes = apiOk({ message: "Email verified. Welcome!" });
     if (flow) clearSignupFlowCookie(verifyRes as unknown as import("next/server").NextResponse);
     return verifyRes;
 

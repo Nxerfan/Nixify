@@ -184,6 +184,10 @@ export function resolveMigrationPlan(env) {
 export function redactConnectionDetails(text, hosts = []) {
   let out = String(text);
   out = out.replace(/postgres(ql)?:\/\/[^\s'"`]+/gi, "postgresql://[REDACTED]");
+  // Re-audit B5 — the URL regex only covers full connection strings; prisma
+  // error text can name the USER alone (Supabase shared-pooler usernames
+  // embed the project ref). Redact user@host fragments too.
+  out = out.replace(/(?:user\s+)?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\.[A-Za-z]{2,}/g, "[REDACTED-USER]");
   for (const host of hosts) {
     if (!host) continue;
     out = out.split(host).join("[REDACTED-HOST]");
@@ -221,11 +225,26 @@ function runMigrateDeploy(databaseUrl) {
   } catch {
     /* prisma not installed here — fall through to the package managers */
   }
-  attempts.push({ cmd: "bunx", args: ["prisma", "migrate", "deploy"] });
-  attempts.push({ cmd: "npx", args: ["prisma", "migrate", "deploy"] });
+  // Re-audit B3 — the package-manager fallbacks are PINNED to the locked
+  // prisma version: unpinned `bunx prisma` / `npx prisma` fetched LATEST from
+  // npm and ran it against the PRODUCTION database (a newer major could
+  // change migrate behavior). If the exact pinned version cannot resolve,
+  // the runner fails closed instead of executing an unknown tool.
+  attempts.push({ cmd: "bunx", args: ["prisma@6.19.3", "migrate", "deploy"] });
+  attempts.push({ cmd: "npx", args: ["-y", "prisma@6.19.3", "migrate", "deploy"] });
 
   for (const attempt of attempts) {
-    const result = spawnSync(attempt.cmd, attempt.args, { env, encoding: "utf8" });
+    // Re-audit B4 — BOUNDED runtime: a hung `prisma migrate deploy` (advisory
+    // lock held elsewhere, network black hole) used to block the production
+    // build until the platform build ceiling (an extended no-new-deploy
+    // window). 15 minutes is far above any real migration; the kill is
+    // surfaced as a failure (result.signal), never as success.
+    const result = spawnSync(attempt.cmd, attempt.args, {
+      env,
+      encoding: "utf8",
+      timeout: 15 * 60 * 1000,
+      killSignal: "SIGKILL",
+    });
     if (result.error) continue; // command not available — try the next candidate
     return result;
   }

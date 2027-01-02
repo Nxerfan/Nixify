@@ -155,8 +155,14 @@ export async function resolveSignupFlowForVerify(params: {
 }
 
 /** Mark a flow record consumed (one-time apply) + clear stale records. */
-export async function consumeSignupFlow(requestId: string): Promise<void> {
-  await db.signupFlowCredential.updateMany({
+export async function consumeSignupFlow(
+  requestId: string,
+  tx?: Parameters<Parameters<typeof db.$transaction>[0]>[0],
+): Promise<void> {
+  // Re-audit B8-obs — optional transaction client so the verify-email route
+  // can commit the credential APPLY and the one-time CONSUME atomically.
+  const client = tx ?? db;
+  await client.signupFlowCredential.updateMany({
     where: { requestId, consumedAt: null },
     data: { consumedAt: new Date() },
   });

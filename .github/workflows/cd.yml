@@ -127,10 +127,14 @@ jobs:
             # (verified empirically) — the SHA is matched client-side below,
             # and the environment param filters to production deployments.
             deployments=$(
-              gh api "repos/${REPO}/deployments?environment=Production&per_page=30" \
-                --jq "[.[] | select(.sha == \"${SHA}\") | .id]" 2>/dev/null || echo '[]'
+              # Re-audit A6 - PAGINATED lookup. The listing is newest-first;
+              # when more than 30 Production deployments were created during
+              # the 20-minute window, our SHA could fall off page 1 and the
+              # gate would time out against a perfectly READY deployment.
+              { for p in 1 2 3; do gh api "repos/${REPO}/deployments?environment=Production&per_page=30&page=$p" \
+                  --jq ".[] | select(.sha == \"${SHA}\") | .id" 2>/dev/null || true; done; } | sort -u
             )
-            for id in $(printf '%s' "$deployments" | jq -r '.[]'); do
+            for id in $deployments; do
               states=$(
                 gh api "repos/${REPO}/deployments/${id}/statuses?per_page=100" \
                   --jq '[.[].state]' 2>/dev/null || echo '[]'

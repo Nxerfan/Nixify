@@ -84,6 +84,25 @@ export interface DateRange {
 
 export function resolveRange(range: TimeRange, from?: string, to?: string): DateRange {
   const now = new Date();
+  // Re-audit A-1.2 — BOUNDED CUSTOM WINDOWS. The custom branch accepted
+  // ARBITRARY client dates (1970→2030 loaded entire OtpEvent partitions into
+  // server memory in every analytics aggregate — a memory/CPU DoS on a
+  // high-volume tenant via one GET). Custom windows are clamped to a bounded
+  // span (92 days) and a bounded lookback (start no earlier than 366 days
+  // ago); every other branch is already bounded by construction.
+  const MAX_WINDOW_MS = 92 * 24 * 60 * 60 * 1000;
+  const MIN_FROM = new Date(now.getTime() - 366 * 24 * 60 * 60 * 1000);
+  const clamp = (r: { from: Date; to: Date }): DateRange => {
+    let from = r.from < MIN_FROM ? new Date(MIN_FROM) : r.from;
+    let to = r.to > now ? new Date(now) : r.to;
+    if (to.getTime() - from.getTime() > MAX_WINDOW_MS) {
+      from = new Date(to.getTime() - MAX_WINDOW_MS);
+    }
+    if (from > to) {
+      from = new Date(to.getTime() - 24 * 60 * 60 * 1000);
+    }
+    return { from, to };
+  };
   switch (range) {
     case "today": {
       const start = new Date(now);
@@ -95,10 +114,10 @@ export function resolveRange(range: TimeRange, from?: string, to?: string): Date
     case "30d":
       return { from: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000), to: now };
     case "custom":
-      return {
+      return clamp({
         from: from ? new Date(from) : new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
         to: to ? new Date(to) : now,
-      };
+      });
     default:
       return { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now };
   }

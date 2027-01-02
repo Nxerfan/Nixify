@@ -15,6 +15,7 @@ import {
 } from "@/lib/imports";
 import { getGroup } from "@/lib/groups";
 import * as XLSX from "xlsx";
+import { MAX_ROWS, MAX_COLUMNS } from "@/lib/imports/limits";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -112,6 +113,24 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       { error: { code: "feature_not_available", message: "Contact Import is not available on your current account." } },
       { status: 403 },
+    );
+  }
+
+  // Re-audit F-C5 — reject oversized BODIES before formData() buffers them.
+  // The file.size cap ran after the whole multipart body had already been
+  // materialized in memory (self-hosted has no platform 4.5MiB cap). The
+  // declared Content-Length is checked first (multipart overhead allowance);
+  // chunked/absent lengths still hit the per-file cap after parsing.
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (contentLength > MAX_UPLOAD_SIZE + 64 * 1024) {
+    return NextResponse.json(
+      {
+        error: {
+          code: "file_too_large",
+          message: `Upload is ${(contentLength / 1024 / 1024).toFixed(2)} MiB — max is ${(MAX_UPLOAD_SIZE / 1024 / 1024).toFixed(0)} MiB.`,
+        },
+      },
+      { status: 413 },
     );
   }
 
@@ -320,6 +339,23 @@ async function parseXlsxBytes(bytes: Uint8Array): Promise<ParseResult> {
   const sheet = workbook.Sheets[sheetName];
   if (!sheet) {
     throw new Error("First worksheet is empty.");
+  }
+
+  // Re-audit F-C4 — REJECT AN INFLATED DECLARED RANGE before walking it.
+  // hasFormulaCells + sheet_to_json iterate the full !ref the file DECLARES:
+  // a crafted workbook passing the structural zip preflight with
+  // dimension ref="A1:XFD1048576" and two real cells forced ~1.7e10
+  // encode_cell+lookup iterations (minutes of CPU per request). The declared
+  // range must already fit the row/column caps; sparse files are unaffected.
+  if (sheet["!ref"]) {
+    const declared = XLSX.utils.decode_range(sheet["!ref"]);
+    const declaredRows = declared.e.r - declared.s.r + 1;
+    const declaredCols = declared.e.c - declared.s.c + 1;
+    if (declaredRows > MAX_ROWS || declaredCols > MAX_COLUMNS) {
+      throw new Error(
+        `Spreadsheet declares ${declaredRows}x${declaredCols} cells — max is ${MAX_ROWS}x${MAX_COLUMNS}.`,
+      );
+    }
   }
 
   // Reject formula cells — strict (whole-file rejection).

@@ -976,3 +976,35 @@ describe("M-SC-4 — constructor validates baseUrl (https only; localhost for de
     }
   });
 });
+
+// ---- Re-audit B-1.2: synchronous client-side field validation ---------------
+
+describe("re-audit B-1.2 — OTP convenience methods validate fields synchronously", () => {
+  const { Nixify, NixifyError } = require("../index.js");
+
+  it("otp.send({}) throws invalid_params (never reaches the wire)", () => {
+    const nixify = new Nixify("mg_live_test123");
+    expect(() => nixify.otp.send({})).toThrow(NixifyError);
+    expect(() => nixify.otp.send({})).toThrow(/params\.email/);
+  });
+
+  it("otp.send with a non-string email throws invalid_params", () => {
+    const nixify = new Nixify("mg_live_test123");
+    expect(() => nixify.otp.send({ email: 42 })).toThrow(/params\.email/);
+  });
+
+  it("otp.verify without a code throws invalid_params", () => {
+    const nixify = new Nixify("mg_live_test123");
+    expect(() => nixify.otp.verify({ email: "user@example.com" })).toThrow(/params\.code/);
+  });
+
+  it("otp.resend with an unknown purpose throws invalid_params", () => {
+    const nixify = new Nixify("mg_live_test123");
+    expect(() => nixify.otp.resend({ email: "user@example.com", purpose: "banana" })).toThrow(/purpose/);
+  });
+
+  it("the API key is stored TRIMMED (no trailing-newline Bearer garbage)", () => {
+    const nixify = new Nixify("mg_live_test123\n");
+    expect(nixify.apiKey).toBe("mg_live_test123");
+  });
+});

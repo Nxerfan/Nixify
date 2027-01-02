@@ -734,6 +734,27 @@ export async function sendTransactionalEmail(
     // transition the message to "rejected" (NOT failed — rejection is deliberate).
     const usage = await checkUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
     if (!usage.allowed) {
+      // Re-audit F-B2 — the engine's fail-closed OUTAGE signal ("db_error")
+      // used to be collapsed into quota_exhausted: the claimed row was
+      // marked rejected/quota_exhausted (a LIE — nothing was consumed) and
+      // the caller saw a commercial gate instead of an outage. A database
+      // outage finalizes the row truthfully as failed/db_error and surfaces
+      // as a service-unavailable error.
+      if (usage.reason === "db_error") {
+        await db.emailMessage.update({
+          where: { id: messageRow.id },
+          data: {
+            status: "failed",
+            failedAt: new Date(),
+            errorCode: "db_error",
+            errorMessage: "Entitlement service unavailable — the send was not attempted.",
+          },
+        });
+        throw new MessagingQuotaError(
+          "db_error",
+          "Entitlement service unavailable. Please retry shortly.",
+        );
+      }
       await db.emailMessage.update({
         where: { id: messageRow.id },
         data: {

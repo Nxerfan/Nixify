@@ -99,6 +99,14 @@ export async function issueOtp(opts: IssueOtpOptions): Promise<IssueOtpResult> {
     const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
     const usage = await checkUsage(userId, FK.OTP_EMAILS);
     if (!usage.allowed) {
+      // Re-audit F-B2 — the engine's fail-closed OUTAGE signal ("db_error")
+      // used to be collapsed into "quota_exceeded": during a DB outage users
+      // were told their quota was exhausted (a LIE — nothing was consumed)
+      // and operators saw phantom quota errors instead of an outage. A
+      // database outage is a SERVICE_UNAVAILABLE, never a commercial gate.
+      if (usage.reason === "db_error") {
+        throw new Error("service_unavailable");
+      }
       const err = new Error(
         usage.reason === "rate_limited" ? "rate_limited" : "quota_exceeded",
       );

@@ -375,7 +375,18 @@ async function apiRequest(cfg, method, urlPath, body, opts = {}) {
       const reqPart = requestId ? ` (request_id: ${requestId})` : "";
       throw new Error(`${msg}${code}${reqPart}`);
     }
-    return json ?? {};
+    // Re-audit B-1.1 — 2xx WITHOUT a valid JSON body is a FAILURE, not an
+    // empty success. A 200 with an HTML body (captive portal, proxy
+    // interstitial, wrong content-type) or unparseable JSON used to resolve
+    // as `{}` with exit code 0 — a script would treat the operation as done
+    // when nothing happened. Mirrors the SDK's M-SC-2 invalid_response
+    // contract (sdk/nodejs/index.js).
+    if (json === null) {
+      throw new Error(
+        `Invalid response from the Nixify API: HTTP ${res.status} without a valid JSON body`,
+      );
+    }
+    return json;
   } finally {
     clearTimeout(timer);
   }
