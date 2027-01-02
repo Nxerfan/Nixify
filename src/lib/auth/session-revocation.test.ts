@@ -149,16 +149,41 @@ describe("sessionVersion semantics (source inspection of real files)", () => {
     expect(dataBlock, "auto-unlock data block must NOT set sessionVersion").not.toMatch(/sessionVersion/);
   });
 
-  it("ordinary logout DOES revoke the session server-side (deep-audit L12 — corrected contract)", () => {
-    // CORRECTION (deep-audit L12): the old contract pinned "logout only
-    // clears the cookie" — which left a stolen/copied cookie server-valid
-    // for up to 7 days. The corrected contract: logout bumps sessionVersion
-    // so every outstanding JWT for the user fails the authoritative version
-    // check immediately.
+  it("ordinary logout revokes the session server-side (RE-AUDIT: per-session contract)", () => {
+    // CORRECTION HISTORY: deep-audit L12 pinned "logout bumps sessionVersion"
+    // (a stolen cookie died, but SO DID EVERY OTHER DEVICE). The re-audit
+    // contract is per-session: a sid-bearing token (all new logins — backed
+    // by a UserSession registry row) revokes EXACTLY its own session row;
+    // other devices stay logged in. The generational bump survives ONLY for
+    // legacy sid-less tokens, which have no registry row to revoke.
     const src = read("src/app/api/auth/logout/route.ts");
-    expect(src).toMatch(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/);
+    // The per-session path must revoke by sid…
+    expect(src).toMatch(/revokeSessionBySid\(userId, session\.sid\)/);
+    // …and the generational bump must exist ONLY inside the legacy branch.
+    const legacyBranch = src.split("} else {")[1]?.split("await clearSessionCookie")[0] ?? "";
+    expect(legacyBranch).toContain("sessionVersion: { increment: 1 }");
     const matches = src.match(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/g);
     expect(matches?.length).toBe(1);
+  });
+
+  it("RE-AUDIT: logout-all revokes the registry rows alongside the generational bump", () => {
+    const src = read("src/app/api/auth/logout-all/route.ts");
+    expect(src).toMatch(/revokeAllUserSessions\(user\.id\)/);
+    // The generational bump is still present (exactly once).
+    const matches = src.match(/sessionVersion:\s*\{\s*increment:\s*1\s*\}/g);
+    expect(matches?.length).toBe(1);
+  });
+
+  it("RE-AUDIT: session issuance mints a UserSession row (per-session registry)", () => {
+    const src = read("src/lib/auth/session.ts");
+    expect(src).toMatch(/db\.userSession\.create/);
+    expect(src).toMatch(/sid = randomUUID\(\)/);
+    // The authoritative check validates the sid row: existence, owner
+    // binding, and revocation state.
+    expect(src).toMatch(/row\.userId !== user\.id \|\| row\.revokedAt/);
+    // Per-session idle clock (NOT the user-level lastActiveAt) drives
+    // sid-bearing sessions.
+    expect(src).toMatch(/row\.lastSeenAt\.getTime\(\) > SESSION_IDLE_TIMEOUT_MS/);
   });
 
   it("logout-all atomically increments sessionVersion exactly once", () => {

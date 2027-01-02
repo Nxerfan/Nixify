@@ -150,12 +150,16 @@ export async function POST(req: Request) {
       if (consumedId) await consumeSignupFlow(consumedId);
     }
 
-    await setSessionCookie({
-      sub: updated.id.toString(),
-      email: updated.email,
-      emailVerified: true,
-      sessionVersion: updated.sessionVersion,
-    });
+    // RE-AUDIT: per-session sid + UserSession row (per-session logout/idle).
+    await setSessionCookie(
+      {
+        sub: updated.id.toString(),
+        email: updated.email,
+        emailVerified: true,
+        sessionVersion: updated.sessionVersion,
+      },
+      { ip, userAgent: (req as any).headers?.get?.("user-agent") ?? null },
+    );
 
     verifyRes = apiOk({ message: "Email verified. Welcome!" });
     if (flow) clearSignupFlowCookie(verifyRes as unknown as import("next/server").NextResponse);

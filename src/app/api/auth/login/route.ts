@@ -117,12 +117,18 @@ export async function POST(req: Request) {
     // Issue a session with the user's current DB sessionVersion. The
     // authoritative auth check (getAuthenticatedUser) will compare this claim
     // to the DB value on every subsequent protected request.
-    await setSessionCookie({
-      sub: user.id.toString(),
-      email: user.email,
-      emailVerified: true,
-      sessionVersion: user.sessionVersion,
-    });
+    // RE-AUDIT: the issued session carries a per-session sid backed by a
+    // UserSession row (per-session logout + idle), with bounded issuance
+    // metadata for the operator's session list.
+    await setSessionCookie(
+      {
+        sub: user.id.toString(),
+        email: user.email,
+        emailVerified: true,
+        sessionVersion: user.sessionVersion,
+      },
+      { ip, userAgent: (req as any).headers?.get?.("user-agent") ?? null },
+    );
 
     return apiOk({
       message: "Logged in",

@@ -32,6 +32,10 @@ export interface SessionPayload extends JWTPayload {
   emailVerified: boolean;
   /** Session-version claim (numeric). Absent on legacy JWTs (treated as 0). */
   sessionVersion?: number;
+  /** RE-AUDIT: per-session identity — matches a UserSession.sid row.
+   *  Absent on legacy JWTs (they keep the global sessionVersion/idle
+   *  semantics until they expire). */
+  sid?: string;
 }
 
 /**
@@ -51,6 +55,10 @@ export interface IssuancePayload {
   email: string;
   emailVerified: boolean;
   sessionVersion: number;
+  /** RE-AUDIT: optional per-session identity. setSessionCookie mints and
+   *  persists one automatically; call sites that issue sessions MUST go
+   *  through setSessionCookie so the sid row always exists. */
+  sid?: string;
 }
 
 /**
