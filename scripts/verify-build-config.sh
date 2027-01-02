@@ -100,7 +100,10 @@ elif [ -z "$POS_MIGRATE" ] || [ -z "$POS_NEXT" ] || [ "$POS_MIGRATE" -ge "$POS_N
   WIRING_OK=0
 elif ! grep -q 'VERCEL_ENV === "production"' "$MIGRATE_SCRIPT"; then
   WIRING_OK=0
-elif [ "$(node -p 'JSON.stringify(require("./vercel.json"))' 2>/dev/null)" != '{"buildCommand":"npm run build"}' ]; then
+elif [ "$(node -p 'JSON.stringify(require("./vercel.json"))' 2>/dev/null)" != "$(node -p 'JSON.stringify({buildCommand:"npm run build",crons:[{path:"/api/internal/imports/process",schedule:"*/2 * * * *"},{path:"/api/internal/imports/purge",schedule:"0 3 * * *"}]})' 2>/dev/null)" ]; then
+  # RE-AUDIT round 2: vercel.json now ALSO declares the in-repo import
+  # process/purge crons (staged import PII previously had no scheduler); the
+  # buildCommand pin is unchanged.
   WIRING_OK=0
 elif [ -z "$(ls -A prisma/migrations 2>/dev/null)" ]; then
   WIRING_OK=0
