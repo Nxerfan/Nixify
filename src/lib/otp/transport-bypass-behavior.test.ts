@@ -193,7 +193,7 @@ describe("injected transport bypasses SMTP configuration (behavioral)", () => {
 
     expect(vi.mocked(checkUsage)).toHaveBeenCalledWith(42, "otp_emails");
     expect(vi.mocked(refundUsage)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(refundUsage)).toHaveBeenCalledWith(42, "otp_emails");
+    expect(vi.mocked(refundUsage)).toHaveBeenCalledWith(42, "otp_emails", undefined);
   });
 
   it("successful send → NO refund (the unit was earned)", async () => {

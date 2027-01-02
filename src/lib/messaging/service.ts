@@ -606,7 +606,14 @@ async function recoverClaimedSend(args: {
   }
   if (refundUnit && quotaConsumed && finalizeWon) {
     try {
-      const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      // RE-AUDIT round 2: period-of-consumption (the unit was consumed when
+      // the ORIGINAL claimed send ran — row.createdAt) + idempotency token
+      // (row-scoped: a retried recovery, stale takeover or racing path
+      // cannot double-refund the same consumed unit).
+      const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS, {
+        consumedAt: row.createdAt,
+        refundToken: `m1-recovery:${row.id}`,
+      });
       if (!refunded) {
         console.error("[messaging] safe_error_code: quota_refund_failed", {
           messageId: row.messageId,
@@ -700,7 +707,12 @@ async function recoverAdoptedSend(userId: number, row: EmailMessageRow, err: unk
     }
     if (finalizeWon) {
       try {
-        const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        // RE-AUDIT round 2: consumedAt = the adopted row's consumption time;
+        // row-scoped token (see site 1) — exactly-once refunds.
+        const refunded = await refundUsage(userId, FEATURE_KEYS.MESSAGING_EMAILS, {
+          consumedAt: row.createdAt,
+          refundToken: `m1-adopted:${row.id}`,
+        });
         if (!refunded) {
           console.error("[messaging] safe_error_code: quota_refund_failed", {
             messageId: row.messageId,
@@ -747,6 +759,9 @@ type EmailMessageRow = {
   errorCode: string | null;
   attempts: number;
   updatedAt: Date;
+  // RE-AUDIT round 2: consumption timestamp for period-of-consumption
+  // refunds (every construction site returns the full Prisma row).
+  createdAt: Date;
 };
 
 // ---- The main send function -----------------------------------------------
@@ -1107,7 +1122,12 @@ export async function sendTransactionalEmail(
             deliveryId: delivery.id,
           });
         }
-        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        // RE-AUDIT round 2: delivery-scoped idempotency token — the suppressed
+        // recipient can be replayed by several paths; exactly one refund.
+        // Consumption happened in THIS request (default period).
+        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS, {
+          refundToken: `m1-suppressed:${delivery.id}`,
+        });
         if (!refunded) {
           console.error("[messaging] safe_error_code: quota_refund_failed", {
             messageId: messageRow.messageId,
@@ -1262,7 +1282,11 @@ export async function sendTransactionalEmail(
       // send outcome (the unit stays consumed — the safe direction). Gated on
       // winning the finalize CAS (M1-2 rule — a CAS loser never refunds).
       if (refundQuotaUnit) {
-        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+        // RE-AUDIT round 2: delivery-scoped token (the attempts-cap loop
+        // cannot double-refund); consumption is THIS request (default period).
+        const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS, {
+          refundToken: `m1-attempt:${delivery.id}`,
+        });
         if (!refunded) {
           console.error("[messaging] safe_error_code: quota_refund_failed", {
             messageId: messageRow.messageId,
@@ -1388,7 +1412,11 @@ export async function sendTransactionalEmail(
       // STRICT-RECHECK ITEM 22 — the provider explicitly refused the message:
       // nothing was sent, so the consumed MESSAGING_EMAILS unit is refunded
       // (best-effort; a failed refund is logged, never masks the outcome).
-      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS);
+      // RE-AUDIT round 2: delivery-scoped token — exactly-once refunds across
+      // replayed requests; consumption is THIS request (default period).
+      const refunded = await refundUsage(req.userId, FEATURE_KEYS.MESSAGING_EMAILS, {
+        refundToken: `m1-rejected:${delivery.id}`,
+      });
       if (!refunded) {
         console.error("[messaging] safe_error_code: quota_refund_failed", {
           messageId: messageRow.messageId,

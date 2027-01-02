@@ -146,7 +146,7 @@ const {
   releaseOtpSendLimits: _releaseOtpSendLimits,
   otpSendLimitKeys: _otpSendLimitKeys,
 } = await import("@/lib/ratelimit").then((m) => m as typeof import("@/lib/ratelimit"));
-void _RATE_LIMITS;
+const RATE_LIMITS = _RATE_LIMITS;
 const enforceOtpSendLimits = _enforceOtpSendLimits;
 const releaseOtpSendLimits = _releaseOtpSendLimits;
 const otpSendLimitKeys = _otpSendLimitKeys;
@@ -165,10 +165,18 @@ describe("OTP send limiter — purpose fairness + bucket rollback (OTP-L2)", () 
   }
 
   beforeAll(async () => {
-    await db.rateLimitBucket.deleteMany({ where: { key: { contains: CLEAN_PREFIX } } });
+    // Match the file-level availability contract: when the DB probe failed
+    // (generic no-DB job), every hook must be a no-op, not a throw.
+    if (!dbAvailable) return;
+    try {
+      await db.rateLimitBucket.deleteMany({ where: { key: { contains: CLEAN_PREFIX } } });
+    } catch {
+      dbAvailable = false;
+    }
   });
 
   afterAll(async () => {
+    if (!dbAvailable) return;
     try {
       await db.rateLimitBucket.deleteMany({ where: { key: { contains: CLEAN_PREFIX } } });
     } catch {

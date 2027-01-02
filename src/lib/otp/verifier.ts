@@ -142,7 +142,16 @@ async function refundOtpQuotaUnit(userId: number, requestId?: string): Promise<v
   try {
     const { refundUsage } = await import("@/lib/entitlements/engine");
     const { FEATURE_KEYS: FK } = await import("@/lib/entitlements/config");
-    const refunded = await refundUsage(userId, FK.OTP_EMAILS);
+    const refunded = await refundUsage(
+      userId,
+      FK.OTP_EMAILS,
+      // RE-AUDIT round 2: requestId-scoped idempotency token — replayed
+      // verify/failed-send paths can only ever give the unit back once. The
+      // issueOtp failure path (no requestId exists yet — the id is minted
+      // inside issueOtpAfterQuota) is single-fire by construction and keeps
+      // the legacy un-deduped contract.
+      requestId !== undefined ? { refundToken: `otp-quota:${requestId}` } : undefined,
+    );
     if (!refunded) {
       console.error("[otp] safe_error_code: quota_refund_failed", {
         requestId: requestId ?? null,

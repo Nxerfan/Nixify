@@ -360,15 +360,63 @@ async function findOrCreateUsageRow(
  * returns false unexpectedly, but a refund failure must never mask the
  * original send outcome — the caller's send result stands on its own.
  */
+export interface RefundUsageOptions {
+  /**
+   * RE-AUDIT round 2 (period-of-consumption): WHEN the unit being refunded
+   * was consumed. The refund decrements THAT period's row — a consumption at
+   * 23:59 on the last day of a month, refunded after the boundary, must give
+   * the unit back to the OLD period (whose quota it burdened), never silently
+   * decrement (or fabricate credit in) the new one. Defaults to the current
+   * period — correct for refunds issued in the same request as the
+   * consumption (attempt-failure paths).
+   */
+  consumedAt?: Date;
+  /**
+   * RE-AUDIT round 2 (refund idempotency): a stable token identifying THIS
+   * refund (e.g. `m1-recovery:<rowId>`, `otp-quota:<requestId>`). The token is
+   * claimed in a RefundLedger unique index BEFORE the decrement — a second
+   * call with the same token (retry loop, concurrent recovery paths, webhook
+   * replay) is a truthful no-op returning false, never a second decrement.
+   * Omitting the token keeps the legacy un-deduped behavior (guarded decrement
+   * only) for call sites that have no stable identity.
+   */
+  refundToken?: string;
+}
+
 export async function refundUsage(
   userId: number,
   featureKey: string,
+  opts?: RefundUsageOptions,
 ): Promise<boolean> {
   // No plan lookup is needed: the guarded decrement can only ever return a
-  // unit that was actually consumed this billing period (a feature whose
+  // unit that was actually consumed in the target period (a feature whose
   // quota is unlimited or never-gated has no finite-consumption row to match,
   // so the update is a no-op returning false).
-  const { periodStart } = getBillingPeriod();
+  const periodStart = getBillingPeriodAt(opts?.consumedAt ?? new Date()).periodStart;
+
+  // Idempotency claim BEFORE the decrement (exactly-once refunds): losing the
+  // unique-index race means another path already refunded this unit.
+  let claimed = false;
+  if (opts?.refundToken !== undefined) {
+    try {
+      await db.refundLedger.create({
+        data: { userId, featureKey, periodStart, token: opts.refundToken },
+        select: { id: true },
+      });
+      claimed = true;
+    } catch (err) {
+      if ((err as { code?: string }).code === "P2002") {
+        // Duplicate refund (retry/replay/racing path) — truthful no-op.
+        return false;
+      }
+      // Ledger write failed for another reason (e.g. outage). FALL BACK to the
+      // un-deduped guarded decrement rather than losing the refund entirely —
+      // the safe direction (returning a legitimately consumed unit) matches
+      // the legacy contract; the retry risk profile is unchanged from pre-ledger.
+      claimed = false;
+    }
+  }
+
   try {
     const updated = await db.usageTracking.updateMany({
       where: {
@@ -379,10 +427,27 @@ export async function refundUsage(
       },
       data: { count: { decrement: 1 } },
     });
-    return updated.count === 1;
+    if (updated.count !== 1) {
+      // Nothing was consumed in the target period (row missing or already at
+      // zero): the claim above must be RELEASED so a corrected retry (e.g.
+      // with the right consumedAt) is not blocked by a stale token.
+      if (claimed && opts?.refundToken !== undefined) {
+        await db.refundLedger
+          .deleteMany({ where: { token: opts.refundToken } })
+          .catch(() => {});
+      }
+      return false;
+    }
+    return true;
   } catch {
     // DB error — the unit stays consumed (the safe direction for the
-    // platform; the alternative would be fabricating quota). Caller logs.
+    // platform; the alternative would be fabricating quota). Release the
+    // claim (best-effort) so the token is reusable after the outage; caller logs.
+    if (claimed && opts?.refundToken !== undefined) {
+      await db.refundLedger
+        .deleteMany({ where: { token: opts.refundToken } })
+        .catch(() => {});
+    }
     return false;
   }
 }
@@ -452,6 +517,15 @@ function getLimits(featureKey: string, plan: Plan): FeatureLimit | null {
   const config = FEATURE_LIMITS[featureKey as FeatureKey];
   if (!config) return null;
   return config[plan];
+}
+
+/** Returns the billing period CONTAINING `at` (1st of month → 1st of next
+ *  month, UTC — see getBillingPeriod for the timezone rationale). Used by
+ *  refundUsage to attribute a refund to the period OF CONSUMPTION. */
+export function getBillingPeriodAt(at: Date): { periodStart: Date; periodEnd: Date } {
+  const periodStart = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1));
+  const periodEnd = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1));
+  return { periodStart, periodEnd };
 }
 
 /** Returns the current billing period (1st of month → 1st of next month). */

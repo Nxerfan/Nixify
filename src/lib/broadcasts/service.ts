@@ -1673,7 +1673,11 @@ async function processRecipient(
       });
       if (requeued.count === 1) {
         if (errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE) {
-          const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+          // RE-AUDIT round 2: recipient-scoped idempotency token — a requeued
+        // recipient retried by another sweep cannot double-refund.
+        const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS, {
+          refundToken: `bc-requeue:${recipientId}`,
+        });
           if (!refunded) {
             console.error("[broadcast] safe_error_code: quota_refund_failed", {
               recipientId,
@@ -1691,7 +1695,12 @@ async function processRecipient(
       // Attempts cap reached on a provably-not-sent failure: the unit was
       // consumed but nothing was sent and nothing will be — refund it.
       if (errorCode === SEND_ERROR_CODES.PROVIDER_RETRYABLE) {
-        const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+        // RE-AUDIT round 2: recipient+stage-scoped idempotency token — the
+        // cap path fires once per recipient; a requeued retry cannot
+        // double-refund this consumption.
+        const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS, {
+          refundToken: `bc-cap-retryable:${recipientId}`,
+        });
         if (!refunded) {
           console.error("[broadcast] safe_error_code: quota_refund_failed", {
             recipientId,
@@ -1755,7 +1764,11 @@ async function processRecipient(
       // STRICT-RECHECK ITEM 20 — the provider explicitly refused: nothing was
       // sent, so the consumed BROADCAST_EMAILS unit is refunded (best-effort,
       // structured logging on failure — never masks the outcome).
-      const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS);
+      // RE-AUDIT round 2: recipient-scoped idempotency token — replayed
+      // provider rejections refund exactly once.
+      const refunded = await refundUsage(recipient.userId, FEATURE_KEYS.BROADCAST_EMAILS, {
+        refundToken: `bc-rejected:${recipientId}`,
+      });
       if (!refunded) {
         console.error("[broadcast] safe_error_code: quota_refund_failed", {
           recipientId,
