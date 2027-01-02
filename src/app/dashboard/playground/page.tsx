@@ -97,6 +97,12 @@ interface HistoryItem {
   ts: number;
 }
 
+/**
+ * RE-AUDIT round 2 — bounded request window for playground sends (the fetch
+ * AbortController aborts at this deadline; see the sendRequest comment).
+ */
+const PLAYGROUND_REQUEST_TIMEOUT_MS = 30_000;
+
 export default function PlaygroundPage() {
   const router = useRouter();
   const { toast } = useToast();
@@ -160,6 +166,13 @@ export default function PlaygroundPage() {
       ? (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `pg-${Date.now()}-${Math.random().toString(36).slice(2)}`)
       : null;
     if (requestIdempotencyKey) setIdempotencyKey(requestIdempotencyKey);
+    // RE-AUDIT round 2 — SEND TIMEOUT/ABORT: the pre-fix fetch had NO
+    // AbortController, so a stalled request hung the spinner forever
+    // (`sending` never cleared; the form stayed disabled until reload).
+    // Abort after PLAYGROUND_REQUEST_TIMEOUT_MS and surface a truthful
+    // timeout error; the finally-block still releases the disabled state.
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), PLAYGROUND_REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(endpoint.path, {
         method: endpoint.method,
@@ -169,6 +182,7 @@ export default function PlaygroundPage() {
           ...(requestIdempotencyKey ? { "Idempotency-Key": requestIdempotencyKey } : {}),
         },
         body: parsedBody ? JSON.stringify(parsedBody) : undefined,
+        signal: controller.signal,
       });
       const text = await res.text();
       const durationMs = Date.now() - start;
@@ -190,12 +204,22 @@ export default function PlaygroundPage() {
       setHistorySeq((n) => n + 1);
     } catch (err) {
       const durationMs = Date.now() - start;
+      const aborted = err instanceof DOMException && err.name === "AbortError";
       setResponse({
-        status: null, statusText: t("dashboard.playground.networkError"), durationMs, headers: {}, body: "",
-        error: err instanceof Error ? err.message : String(err),
+        status: null,
+        statusText: aborted ? t("dashboard.playground.requestTimeout") : t("dashboard.playground.networkError"),
+        durationMs,
+        headers: {},
+        body: "",
+        error: aborted ? t("dashboard.playground.requestTimeout") : err instanceof Error ? err.message : String(err),
       });
-      toast({ title: t("dashboard.playground.requestFailed"), description: err instanceof Error ? err.message : t("dashboard.playground.networkError"), variant: "destructive" });
+      toast({
+        title: aborted ? t("dashboard.playground.requestTimeout") : t("dashboard.playground.requestFailed"),
+        description: aborted ? t("dashboard.playground.requestTimeout") : err instanceof Error ? err.message : t("dashboard.playground.networkError"),
+        variant: "destructive",
+      });
     } finally {
+      clearTimeout(abortTimer);
       setSending(false);
     }
   }

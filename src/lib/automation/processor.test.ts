@@ -268,7 +268,13 @@ describe.skipIf(!RUN)("Automation Processor — DB integration", () => {
         failedAt: null,
         lastError: null,
         lockedAt: new Date(),
-        lockedBy: "test-worker-retry",
+        // CORRECTION (test harness): must match the lockedBy on the row
+        // SNAPSHOT this test passes to the processor (queuedJob.lockedBy =
+        // "test-worker"). Production claimJobs re-reads the row so its
+        // lockedBy is always fresh; the harness must not invent a new one or
+        // completeJob's (status=processing, lockedBy) CAS matches 0 rows and
+        // the job would stay processing forever.
+        lockedBy: "test-worker",
       },
     });
   }

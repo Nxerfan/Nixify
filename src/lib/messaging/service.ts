@@ -415,7 +415,11 @@ async function tryReclaimFailedRow(
   // REATTEMPTABLE_ERROR_CODES + isReattemptableFailure — guarded by the unit
   // test "REATTEMPTABLE_ERROR_CODES matches the re-claim SQL contract" and
   // the A8a sync test (rejected quota/rate arm).
-  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "attempts" < ${MAX_SEND_ATTEMPTS} AND (
+  // RE-AUDIT round 2: the re-attempt starts CLEAN — errorCode/errorMessage
+  // describe the PREVIOUS attempt and must not survive into the pending state
+  // (a row that later SENT would otherwise still carry the stale failure code
+  // — a lie in the admin view and in replay outcomes).
+  const updated = await db.$executeRaw`UPDATE "EmailMessage" SET "status" = 'pending', "errorCode" = NULL, "errorMessage" = NULL, "attempts" = "attempts" + 1, "updatedAt" = NOW() WHERE "id" = ${rowId} AND "attempts" < ${MAX_SEND_ATTEMPTS} AND (
     ("status" = 'failed' AND "errorCode" IN ('provider_retryable', 'bounce_soft', 'pipeline_retryable'))
     OR
     ("status" = 'rejected' AND "errorCode" IN ('quota_exhausted', 'rate_limited'))

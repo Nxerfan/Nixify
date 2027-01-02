@@ -236,22 +236,31 @@ describe("OTP send limiter — purpose fairness + bucket rollback (OTP-L2)", () 
   it("releaseOtpSendLimits: a LATER-STAGE denial (issueOtp quota gate) refunds ALL four buckets", async () => {
     // FAIL-OLD: there was no rollback API at all — a request the entitlements
     // quota gate denied still kept its OTP-send limiter slots consumed.
+    //
+    // CORRECTION (test math): the globalHour/globalDay buckets are PLATFORM-
+    // WIDE — they carry residue from every other test (and every other send)
+    // sharing this DB, so ABSOLUTE counts cannot be asserted for them. The
+    // per-email buckets (fresh email via beforeEach) are absolute-assertable;
+    // the global buckets assert DELTAS around each phase.
     const keys = otpSendLimitKeys(purposeEmail, "reset");
+    const ghBefore = (await bucketCount(keys.globalHour)) ?? 0;
+    const gdBefore = (await bucketCount(keys.globalDay)) ?? 0;
+
     const firstPass = await enforceOtpSendLimits(purposeEmail, "reset");
     expect(firstPass.allowed).toBe(true); // all four buckets consumed
 
     expect(await bucketCount(keys.min)).toBe(1);
     expect(await bucketCount(keys.hour)).toBe(1);
-    expect(await bucketCount(keys.globalHour)).toBe(1);
-    expect(await bucketCount(keys.globalDay)).toBe(1);
+    expect((await bucketCount(keys.globalHour)) ?? 0).toBe(ghBefore + 1);
+    expect((await bucketCount(keys.globalDay)) ?? 0).toBe(gdBefore + 1);
 
     // The route wired this release into the quota-denial catch.
     await releaseOtpSendLimits(purposeEmail, "reset");
 
     expect(await bucketCount(keys.min)).toBe(0);
     expect(await bucketCount(keys.hour)).toBe(0);
-    expect(await bucketCount(keys.globalHour)).toBe(0);
-    expect(await bucketCount(keys.globalDay)).toBe(0);
+    expect((await bucketCount(keys.globalHour)) ?? 0).toBe(ghBefore); // refunded exactly +1
+    expect((await bucketCount(keys.globalDay)) ?? 0).toBe(gdBefore); // refunded exactly +1
 
     // The freed capacity is real: the same purpose can pass again.
     const secondPass = await enforceOtpSendLimits(purposeEmail, "reset");

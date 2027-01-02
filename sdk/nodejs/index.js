@@ -136,8 +136,27 @@ class Nixify {
       });
     }
     this.baseUrl = baseUrl;
-    this.timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
-    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    // RE-AUDIT round 2 — validate timeout/retries up front. The pre-fix
+    // constructor stored them unvalidated: `maxRetries: Infinity` silently
+    // armed an UNBOUNDED 429 retry loop, `timeout: Infinity`/NaN broke the
+    // abort timer (never fires / fires immediately), and negatives made no
+    // sense. Fail loudly at construction, never at request time.
+    const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
+    if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 1) {
+      throw new NixifyError(
+        `Invalid timeout: ${String(options.timeout)}. Use a finite number of milliseconds >= 1 (default ${DEFAULT_TIMEOUT_MS}).`,
+        { code: "invalid_timeout", status: 0 },
+      );
+    }
+    const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (typeof maxRetries !== "number" || !Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10) {
+      throw new NixifyError(
+        `Invalid maxRetries: ${String(options.maxRetries)}. Use an integer between 0 and 10 (default ${DEFAULT_MAX_RETRIES}).`,
+        { code: "invalid_max_retries", status: 0 },
+      );
+    }
+    this.timeout = timeout;
+    this.maxRetries = maxRetries;
     this.logger = normalizeLogger(options.logger);
   }
 
@@ -280,7 +299,20 @@ class Nixify {
             throw errorObj;
           }
           this._log({ method, path, status: res.status, durationMs, attempt, requestId });
-          result = json ?? {};
+          // RE-AUDIT round 2 — a 2xx body that parses to a SCALAR (`123`,
+          // `"ok"`, `true`) is not a valid Nixify API response. Treating it as
+          // success made `sendOtp()` resolve `123` and `verifyOtp()` pass
+          // verification on a garbage/proxy response. Require a non-null
+          // plain OBJECT exactly like every real endpoint returns.
+          if (json === null || typeof json !== "object" || Array.isArray(json)) {
+            const errorObj = new NixifyError(
+              `Invalid response from the Nixify API: HTTP ${res.status} with a non-object JSON body (got ${json === null ? "null" : Array.isArray(json) ? "array" : typeof json}).`,
+              { code: "invalid_response", status: res.status, requestId },
+            );
+            this._log({ method, path, status: res.status, durationMs, attempt, requestId, error: errorObj });
+            throw errorObj;
+          }
+          result = json;
         } else {
           // Build the error from the API error shape:
           // { error: { code, message, doc_url }, request_id }

@@ -303,6 +303,16 @@ async function findOrCreateUsageRow(
   });
 
   if (!usage) {
+    // RE-AUDIT round 2 (P2002 SAVEPOINT — DB-proven): the loser of a
+    // concurrent first-use race hit the unique constraint INSIDE this
+    // interactive transaction. On real Postgres a constraint failure ABORTS
+    // the whole transaction — every subsequent statement (including the
+    // re-read below) fails with "current transaction is aborted", so the
+    // legitimate first use was denied as a spurious db_error. Wrap the
+    // create in an explicit SAVEPOINT: a P2002 rolls back TO the savepoint
+    // (transaction still usable), the re-read sees the winner's row, and the
+    // guarded increment proceeds. DB proof: the concurrent-first-use test.
+    await tx.$executeRawUnsafe(`SAVEPOINT usage_row_create`);
     try {
       // Create the row for this billing period.
       usage = await tx.usageTracking.create({
@@ -314,10 +324,13 @@ async function findOrCreateUsageRow(
           periodEnd,
         },
       });
+      await tx.$executeRawUnsafe(`RELEASE SAVEPOINT usage_row_create`);
     } catch (err) {
       if ((err as { code?: string }).code === "P2002") {
-        // A concurrent creator won — re-read and continue with the guarded
-        // increment (which re-checks the cap atomically).
+        // A concurrent creator won — un-abort this transaction and re-read,
+        // then continue with the guarded increment (which re-checks the cap
+        // atomically).
+        await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT usage_row_create`);
         usage = await tx.usageTracking.findUniqueOrThrow({
           where: {
             userId_featureKey_periodStart: {

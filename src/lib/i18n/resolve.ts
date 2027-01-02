@@ -113,15 +113,21 @@ export function resolveLocale(opts: ResolveLocaleInput): ResolvedLocale {
   const { request } = opts;
   const searchParams = opts.searchParams ?? new URL(request.url).searchParams;
 
-  // 1. Authenticated user's explicit preference.
-  if (opts.userPreference && isSupportedLocale(opts.userPreference)) {
-    return { locale: opts.userPreference, source: "user_preference" };
-  }
-
-  // 2. Explicit `?locale=fa` URL param.
+  // 1. EXPLICIT `?locale=fa` URL param (RE-AUDIT round 2 — the required
+  //    precedence contract: an explicit URL locale is a per-request OVERRIDE
+  //    and must beat the stored preference. The pre-fix order (preference
+  //    > URL) made a shared link render in each viewer's saved locale instead
+  //    of the locale the link itself declares — and left `?locale=` useless
+  //    for signed-in users. The LocaleSwitcher PATCHes the preference, so
+  //    switching still persists; the resolver ordering itself is the fix.)
   const urlLocale = readUrlLocale(searchParams);
   if (urlLocale) {
     return { locale: urlLocale, source: "url" };
+  }
+
+  // 2. Authenticated user's explicit preference.
+  if (opts.userPreference && isSupportedLocale(opts.userPreference)) {
+    return { locale: opts.userPreference, source: "user_preference" };
   }
 
   // 3. First-party `mg_locale` cookie (read from the `cookie` HTTP header).
