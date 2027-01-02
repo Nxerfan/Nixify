@@ -115,6 +115,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ appName: "Test", primaryColor: "#059669" }),
     });
@@ -131,6 +133,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: proCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ appName: "Test Pro", primaryColor: "#059669" }),
     });
@@ -151,6 +155,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ templateId: "minimal", language: "fa" }),
     });
@@ -165,6 +171,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ templateId: "minimal" }),
     });
@@ -181,6 +189,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({
         name: "H18 free branding attempt",
@@ -202,6 +212,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Entitlement HTTP Integration Te
       headers: {
         "Content-Type": "application/json",
         Cookie: freeCookie,
+        // RE-AUDIT round 2: the CSRF layer is fail-closed for cookie mutations without origin headers — a real same-origin browser always sends Origin; the suite models that.
+        Origin: BASE,
       },
       body: JSON.stringify({ id: freeThemeId, purpose: "signup" }),
     });
