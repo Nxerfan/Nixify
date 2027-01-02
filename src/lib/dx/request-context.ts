@@ -16,6 +16,24 @@ export const SYSTEM_KEY_PER_MINUTE = 300;
 export const SYSTEM_KEY_PER_HOUR = 6_000;
 
 /**
+ * USER-KEY budgets (re-audit: API key rate). USER-owned keys previously had
+ * NO per-key bucket at all — only per-IP limits + the monthly entitlement.
+ * The monthly quota bounds VOLUME but not RATE: a leaked/stolen key (or a
+ * runaway integration) could burn the owner's entire monthly allowance in
+ * seconds and hammer downstream providers. Burst + hourly per-KEY buckets
+ * via the same shared DB-backed limiter; env-tunable for heavy integrations
+ * (garbage values fall back to the documented defaults — never throws).
+ */
+export const USER_KEY_PER_MINUTE = (() => {
+  const n = Number(process.env.USER_KEY_PER_MINUTE);
+  return Number.isInteger(n) && n > 0 ? n : 120;
+})();
+export const USER_KEY_PER_HOUR = (() => {
+  const n = Number(process.env.USER_KEY_PER_HOUR);
+  return Number.isInteger(n) && n > 0 ? n : 2_000;
+})();
+
+/**
  * v1 API request context — handles API key auth, request ID generation, and
  * request logging. Every v1 route handler wraps its logic in `withApiKey()`.
  */
@@ -139,6 +157,42 @@ export function withApiKey(
       reason?: string;
     };
     if (apiKey.userId) {
+      // RE-AUDIT (API key rate): per-KEY budget for user-owned keys — the
+      // monthly entitlement bounds volume, not rate. A leaked key or runaway
+      // integration could previously drain the owner's monthly allowance in
+      // seconds (per-IP limits do not constrain a fixed-source attacker and
+      // are shared with legitimate traffic from the same NAT). Burst +
+      // hourly DB-backed buckets keyed by the key id, mirroring the M-Auth-5
+      // system-key contract.
+      const { rateLimit } = await import("@/lib/ratelimit");
+      const burst = await rateLimit(`userkey_min:${apiKey.keyId}`, USER_KEY_PER_MINUTE, 60_000);
+      if (!burst.allowed) {
+        logger.warn("user_key_rate_limited", { component: "dx", keyId: apiKey.keyId, window: "minute" });
+        const res = errorResponse(
+          requestId,
+          429,
+          "rate_limited",
+          "API key rate limit exceeded. Please slow down.",
+          req,
+          apiKey.keyId,
+        );
+        res.headers.set("Retry-After", String(burst.retryAfterSeconds ?? 60));
+        return res;
+      }
+      const hourly = await rateLimit(`userkey_hour:${apiKey.keyId}`, USER_KEY_PER_HOUR, 3_600_000);
+      if (!hourly.allowed) {
+        logger.warn("user_key_rate_limited", { component: "dx", keyId: apiKey.keyId, window: "hour" });
+        const res = errorResponse(
+          requestId,
+          429,
+          "rate_limited",
+          "API key hourly rate limit exceeded.",
+          req,
+          apiKey.keyId,
+        );
+        res.headers.set("Retry-After", String(hourly.retryAfterSeconds ?? 60));
+        return res;
+      }
       entitlement = await checkUsage(apiKey.userId, FEATURE_KEYS.API_MESSAGES);
     } else {
       // SYSTEM KEY (no owner) — M-Auth-5 (deep audit): previously these keys

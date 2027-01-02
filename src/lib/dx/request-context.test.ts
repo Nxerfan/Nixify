@@ -52,6 +52,15 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 
+// RE-AUDIT (API key rate): user-owned keys now carry per-KEY burst/hourly
+// buckets through the shared DB-backed limiter. Mocked allowed here so the
+// unit environment never touches the real limiter; the budget behavior has
+// its own dedicated assertions below.
+const keyRateLimitState = { allowed: true, retryAfterSeconds: 30 };
+vi.mock("@/lib/ratelimit", () => ({
+  rateLimit: vi.fn(async () => ({ ...keyRateLimitState, count: 1, limit: 120 })),
+}));
+
 // Preserve the REAL hasScope + newRequestId — the scope gate uses real
 // hasScope so its behavior is the production code path.
 vi.mock("@/lib/dx/api-keys", async (importOriginal) => {
@@ -77,7 +86,7 @@ vi.mock("@/lib/entitlements/config", () => ({
   },
 }));
 
-import { withApiKey } from "@/lib/dx/request-context";
+import { withApiKey, USER_KEY_PER_MINUTE, USER_KEY_PER_HOUR } from "@/lib/dx/request-context";
 
 const { verifyApiKey, hasScope } = await import("@/lib/dx/api-keys");
 const { checkUsage } = await import("@/lib/entitlements/engine");
@@ -443,6 +452,44 @@ describe("withApiKey v1 request correlation + safe logging", () => {
     expect(serialized).not.toContain("mg_live_testkey");
     // The raw Authorization key/value must be redacted if present at all.
     expect(serialized).not.toMatch(/"authorization"\s*:\s*"Bearer/);
+  });
+
+  // RE-AUDIT (API key rate — exact bypass path): user-owned keys previously
+  // had NO per-key budget — the monthly entitlement bounds VOLUME, not RATE,
+  // so a leaked key could drain the owner's monthly allowance in seconds.
+  // The per-KEY burst/hourly buckets below FAIL against the pre-fix code
+  // (no rateLimit call, no 429, no Retry-After).
+  it("RE-AUDIT: user-owned keys are rate-limited PER KEY (bucket keyed by keyId, 429 + Retry-After on burst)", async () => {
+    const { rateLimit } = await import("@/lib/ratelimit");
+    vi.mocked(rateLimit).mockClear();
+    const wrapped = withApiKey("full", okHandler, { securityBucket: "generic" });
+    const res = await wrapped(makeReq("/api/v1/contacts"));
+    expect(res.status).toBe(200);
+    const calls = vi.mocked(rateLimit).mock.calls;
+    // Burst + hourly buckets, both keyed by the API KEY id (not the owner's
+    // userId — a stolen key is constrained by ITS budget, and revoking the
+    // key ends the constraint without touching the owner's other keys).
+    expect(calls.some(([k]) => k === "userkey_min:99")).toBe(true);
+    expect(calls.some(([k]) => k === "userkey_hour:99")).toBe(true);
+    expect(calls.find(([k]) => k === "userkey_min:99")?.[1]).toBe(USER_KEY_PER_MINUTE);
+    expect(calls.find(([k]) => k === "userkey_hour:99")?.[1]).toBe(USER_KEY_PER_HOUR);
+  });
+
+  it("RE-AUDIT: a tripped per-key burst bucket → 429 rate_limited with Retry-After", async () => {
+    const { rateLimit } = await import("@/lib/ratelimit");
+    vi.mocked(rateLimit).mockResolvedValueOnce({
+      allowed: false, count: 121, limit: USER_KEY_PER_MINUTE, retryAfterSeconds: 45,
+    } as any);
+    const wrapped = withApiKey("full", okHandler, { securityBucket: "generic" });
+    const res = await wrapped(makeReq("/api/v1/contacts"));
+    expect(res.status).toBe(429);
+    const data = await res.json();
+    expect(data.error.code).toBe("rate_limited");
+    expect(res.headers.get("Retry-After")).toBe("45");
+    // The hourly bucket is never consulted once the burst denies.
+    const keys = vi.mocked(rateLimit).mock.calls.map(([k]) => k);
+    expect(keys).toContain("userkey_min:99");
+    expect(keys).not.toContain("userkey_hour:99");
   });
 
   it("RequestLog persistence failure does NOT change a successful API response", async () => {
