@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "fs";
 
 /**
@@ -129,6 +129,16 @@ import { cleanupDevApiKey, wellKnownDevKeyHash, WELL_KNOWN_DEV_KEY } from "@/lib
 describe("cleanupDevApiKey (startup cleanup, strict recheck item 5)", () => {
   beforeEach(() => {
     updateManyMock.mockReset();
+    // HERMETIC RUNTIME PIN: cleanup is gated on a production-like runtime.
+    // Without this pin, a concurrently-loaded file on the same worker thread
+    // that leaves NODE_ENV=development behind flips the gate and the cleanup
+    // no-ops (order-dependent flake). The suite owns its runtime context.
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("VERCEL_ENV", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("revokes pre-existing dev-key rows by well-known hash AND instrumentation-seeded dev keys", async () => {

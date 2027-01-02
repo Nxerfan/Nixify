@@ -301,7 +301,6 @@ describe("resolveLocale — URL locale OVERRIDES stored preference (round 2)", (
       request: req,
       searchParams: new URL(req.url).searchParams,
       userPreference: "en",
-      cookieLocale: null,
     });
     // FAIL-OLD: the pre-fix order returned user_preference (en) — a signed-in
     // user following an explicitly-fa link got the wrong edition.
@@ -311,12 +310,13 @@ describe("resolveLocale — URL locale OVERRIDES stored preference (round 2)", (
 
   it("no URL param → stored preference still applies (fallback unchanged)", async () => {
     const { resolveLocale } = await import("@/lib/i18n/resolve");
-    const req = new Request("https://nixify.ir/dashboard");
+    const req = new Request("https://nixify.ir/dashboard", {
+      headers: { cookie: "mg_locale=fa" },
+    });
     const res = resolveLocale({
       request: req,
       searchParams: new URL(req.url).searchParams,
       userPreference: "en",
-      cookieLocale: "fa",
     });
     expect(res.locale).toBe("en");
     expect(res.source).toBe("user_preference");
